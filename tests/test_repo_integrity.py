@@ -1929,11 +1929,47 @@ def test_r5_carbon_remaining_whole_build_carry_status_and_composite_cartline(
 
 def test_r9_all_six_build_tools_safe_repr_contract() -> None:
     import importlib.util
+    from fractions import Fraction
 
-    # CARBON-R8-7 / NEON-R8-6: enforce portfolio-wide _safe_repr contract across all 6 build tools
+    # CARBON-R8-7 / NEON-R8-6 / NEON-R9-7 / CARBON-R9-6 / OPUS-R9-4:
+    # enforce portfolio-wide _safe_repr contract across all 6 build tools including raising
+    # float, int, list, dict, tuple, set, frozenset, and Fraction subclasses.
     class _BadRepr:
         def __repr__(self) -> str:
             raise RuntimeError("boom repr")
+
+    class _BadFloat(float):
+        def __repr__(self) -> str:
+            raise RuntimeError("boom float")
+
+    class _BadInt(int):
+        def __repr__(self) -> str:
+            raise RuntimeError("boom int")
+
+    class _BadList(list):
+        def __iter__(self):
+            raise RuntimeError("boom list")
+
+    class _BadDict(dict):
+        def items(self):
+            raise RuntimeError("boom dict")
+
+    class _BadTuple(tuple):
+        def __iter__(self):
+            raise RuntimeError("boom tuple")
+
+    class _BadSet(set):
+        def __iter__(self):
+            raise RuntimeError("boom set")
+
+    class _BadFrozenSet(frozenset):
+        def __iter__(self):
+            raise RuntimeError("boom frozenset")
+
+    class _BadFraction(Fraction):
+        @property
+        def numerator(self) -> int:
+            raise RuntimeError("boom fraction")
 
     huge = 10**5000
     tool_helpers = (
@@ -1944,16 +1980,86 @@ def test_r9_all_six_build_tools_safe_repr_contract() -> None:
         ("builds/amazinghand/tools/so101_hand_bridge.py", "_safe_repr"),
         ("builds/xlerobot/tools/omni_kinematics.py", "_safe_repr"),
     )
-    for idx, (rel_path, fn_name) in enumerate(tool_helpers):
-        spec = importlib.util.spec_from_file_location(f"r9_tool_{idx}", ROOT / rel_path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = mod
-        spec.loader.exec_module(mod)
-        helper = getattr(mod, fn_name)
-        assert helper(_BadRepr()) == "<_BadRepr>", rel_path
-        huge_repr = helper(huge)
-        assert "4300" not in huge_repr and len(huge_repr) < 64, (rel_path, huge_repr)
+    loaded: dict[str, object] = {}
+    created_names: list[str] = []
+    try:
+        for idx, (rel_path, fn_name) in enumerate(tool_helpers):
+            mod_name = f"r9_tool_{idx}"
+            spec = importlib.util.spec_from_file_location(mod_name, ROOT / rel_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            created_names.append(mod_name)
+            spec.loader.exec_module(mod)
+            loaded[rel_path] = mod
+            helper = getattr(mod, fn_name)
+            assert helper(_BadRepr()) == "<_BadRepr>", rel_path
+            assert helper(_BadFloat(1.0)) == "<_BadFloat>", rel_path
+            assert helper(_BadInt(1)) == "<_BadInt>", rel_path
+            assert helper(_BadList([1])) == "<_BadList>", rel_path
+            assert helper(_BadDict({1: 2})) == "<_BadDict>", rel_path
+            assert helper(_BadTuple((1,))) == "<_BadTuple>", rel_path
+            assert helper(_BadSet({1})) == "<_BadSet>", rel_path
+            assert helper(_BadFrozenSet({1})) == "<_BadFrozenSet>", rel_path
+            assert helper(_BadFraction(1, 2)) == "<_BadFraction>", rel_path
+            huge_repr = helper(huge)
+            assert "4300" not in huge_repr and len(huge_repr) < 64, (rel_path, huge_repr)
+
+        # Public validator end-to-end checks across all 6 build tools with raising subclasses
+        vs = loaded["builds/so-101/tools/verify_servos.py"]
+        rep = vs.validate_manifest(
+            {
+                "revision": _BadList([1]),
+                "driver_boards": _BadDict({1: 2}),
+                "power_supplies_5v": _BadInt(9999),
+                "psu_voltage_v": _BadFloat(12.0),
+                "usb_camera": False,
+                "counts": {"C001": 7, "C044": 2, "C046": 3},
+            }
+        )
+        assert not rep.ok
+        joined = " ".join(i.message for i in rep.issues)
+        assert "<_BadList>" in joined and "<_BadDict>" in joined and "<_BadInt>" in joined and "<_BadFloat>" in joined
+
+        rb = loaded["builds/rocky-desk/host/rocky_brain.py"]
+        with pytest.raises(TypeError, match="<_BadList>"):
+            rb.RockyBrain(allow_wake_on_command=_BadList([1]))
+        with pytest.raises(ValueError, match="<_BadFloat>"):
+            rb.CostProfile("bad", "cloud", _BadFloat(-1.0), 0.0, 0.0, 0.0, "")
+
+        hs = loaded["builds/hexapods/tools/hexapod_sim.py"]
+        with pytest.raises(TypeError, match="<_BadList>"):
+            hs.stability_margin([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], com=_BadList([1]))
+        with pytest.raises(TypeError, match="<_BadList>"):
+            hs.stability_margin([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], com=_BadList(["x", "y"]))
+        with pytest.raises(ValueError, match="3 coordinates"):
+            hs.body_to_leg(hs.default_hexapod().legs[0], _BadList([1, 2]))
+        with pytest.raises(TypeError, match="<_BadDict>"):
+            hs.body_to_leg(hs.default_hexapod().legs[0], _BadDict({1: 2}))
+        with pytest.raises(ValueError, match="<_BadFloat>"):
+            hs.ServoModel(min_v=_BadFloat(8.0), nominal_v=6.0, max_v=7.2)
+
+        rc = loaded["builds/stringman/tools/room_calculator.py"]
+        with pytest.raises(ValueError, match="<_BadList>"):
+            rc.RoomSpec(length_m=_BadList([1]), width_m=3.0, height_m=2.5)
+        with pytest.raises(ValueError, match="<_BadFloat>"):
+            rc.RoomSpec(length_m=_BadFloat(999.0), width_m=3.0, height_m=2.5)
+
+        ah = loaded["builds/amazinghand/tools/so101_hand_bridge.py"]
+        with pytest.raises(ah.RailVoltageError, match="<_BadList>"):
+            ah.validate_supply_voltage(_BadList([1]))
+        with pytest.raises(ValueError, match="<_BadInt>"):
+            ah.scs_ticks_to_deg(_BadInt(10**9))
+
+        ok = loaded["builds/xlerobot/tools/omni_kinematics.py"]
+        with pytest.raises(ValueError, match="<_BadFloat>"):
+            ok.OmniBaseGeometry(wheel_radius_m=_BadFloat(1e-9))
+        with pytest.raises(TypeError, match="<_BadDict>"):
+            ok.ChassisTwist(_BadDict({1: 2}), 0.0, 0.0)
+    finally:
+        for mod_name in created_names:
+            sys.modules.pop(mod_name, None)
+
 
 
 

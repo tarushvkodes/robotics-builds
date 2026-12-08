@@ -92,14 +92,19 @@ def _safe_repr(
         _budget = [32]
     if _seen is None:
         _seen = set()
-    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
-        digits = int(value.bit_length() * 0.30103) + 1
-        return f"<int (~{digits} digits)>"
+    if isinstance(value, int) and not isinstance(value, bool):
+        bits = int.bit_length(value)
+        if bits > 1024:
+            digits = int(bits * 0.30103) + 1
+            return f"<int (~{digits} digits)>"
     if isinstance(value, Fraction):
-        return (
-            f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
-            f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
-        )
+        try:
+            return (
+                f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
+                f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+            )
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
     if isinstance(value, (tuple, list, set, frozenset, dict)):
         obj_id = id(value)
         if obj_id in _seen or _budget[0] <= 0:
@@ -128,12 +133,14 @@ def _safe_repr(
                 items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
             if isinstance(value, tuple):
                 inner = ", ".join(items)
-                return f"({inner},)" if len(value) == 1 and items != ["..."] else f"({inner})"
+                return f"({inner},)" if len(items) == 1 and items != ["..."] else f"({inner})"
             if isinstance(value, list):
                 return "[" + ", ".join(items) + "]"
             if isinstance(value, set):
-                return "set()" if not value else "{" + ", ".join(items) + "}"
-            return "frozenset()" if not value else "frozenset({" + ", ".join(items) + "})"
+                return "set()" if not items else "{" + ", ".join(items) + "}"
+            return "frozenset()" if not items else "frozenset({" + ", ".join(items) + "})"
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
         finally:
             _seen.discard(obj_id)
     try:
@@ -260,8 +267,8 @@ class RoomSpec:
             )
         if self.anchor_z_m <= self.gripper_rod_m:
             raise ValueError(
-                f"anchor height {self.anchor_z_m:.2f} m leaves no room to hang the "
-                f"{self.gripper_rod_m:.2f} m gripper rod"
+                f"anchor height {float(self.anchor_z_m):.2f} m leaves no room to hang the "
+                f"{float(self.gripper_rod_m):.2f} m gripper rod"
             )
 
     @property
@@ -719,11 +726,13 @@ def solve_hub(
         if not _is_finite_real(coord):
             raise ValueError(f"{name} must be a finite number, got {_safe_repr(coord)}")
     if not (0.0 <= x <= spec.length_m):
-        raise ValueError(f"hub x={_safe_repr(x)} is outside room bounds [0, {spec.length_m}]")
+        raise ValueError(f"hub x={_safe_repr(x)} is outside room bounds [0, {_safe_repr(spec.length_m)}]")
     if not (0.0 <= y <= spec.width_m):
-        raise ValueError(f"hub y={_safe_repr(y)} is outside room bounds [0, {spec.width_m}]")
+        raise ValueError(f"hub y={_safe_repr(y)} is outside room bounds [0, {_safe_repr(spec.width_m)}]")
     if not (0.0 <= z < spec.anchor_z_m):
-        raise ValueError(f"hub z={_safe_repr(z)} is outside valid height [0, {spec.anchor_z_m})")
+        raise ValueError(
+            f"hub z={_safe_repr(z)} is outside valid height [0, {_safe_repr(spec.anchor_z_m)})"
+        )
     if payload_kg is None:
         payload = spec.payload_kg
     else:

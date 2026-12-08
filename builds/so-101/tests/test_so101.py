@@ -2792,6 +2792,216 @@ def test_r9_servo_accessory_head_noun_and_ws25514_bundles(tmp_path: Path) -> Non
         )
 
 
+def test_r10_psu_fail_closed_min_amps_and_negation_tightening(tmp_path: Path) -> None:
+    # OPUS-R9-1 / NEON-R9-3 / CARBON-R9-1: fail-closed min(output_amps), non-output amp stripping,
+    # and tightened _NEGATED_VOLT_RE reject all under-rated 2A/4A and dual-rail 12V supplies.
+    for idx, (item, exp_code) in enumerate(
+        (
+            ("5V 2A DC Power Supply (5A fuse)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Power Supply (5A peak surge)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Power Supply (5A rated cable)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Power Supply (2A/5A selectable)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Power Supply (Rev 5A)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Power Supply Model 5A", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V DC Power Supply (5A fuse)", "MISSING_PSU_CURRENT"),
+            ("5V DC Power Supply (Rev 5A)", "MISSING_PSU_CURRENT"),
+            ("5V DC Power Supply (5A max peak)", "MISSING_PSU_CURRENT"),
+            ("5V 2A PSU (5A peak)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 4A PSU (5A peak)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU with 5A barrel cable", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, 5A fuse inside", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, NOT 12V rated 5A", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, NOT 12V (rated 5A)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, NOT 12V, max. 5A", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, NOT 12V version (5A)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, NOT the 12V model, which is 5A", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, 3A or 5A", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU (2A or 5A)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, NOT 12V; that one is 5A", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, NOT 12V~5A", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, NOT 12V output 5A", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, NOT 12V, rated at 5A", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A PSU, NOT 12V at max 5A", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V DC PSU, NOT 12V (5A max)", "MISSING_PSU_CURRENT"),
+            ("5V 2A DC Power Supply (NOT 12V/24V 5A adapter)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Power Supply (NOT 12V or 24V 5A adapter)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V DC Power Supply (NOT 12V or 24V 5A PSU)", "MISSING_PSU_CURRENT"),
+            ("5V 2A DC Power Supply (NOT 12V 60W at 5A)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Power Supply (NOT 12V 60W @ 5A)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Power Supply (NOT 12V - up to 5A)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Power Supply (NOT 12V / max 5A)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Power Supply (NOT 12V: at 5A)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 5A DC Power Supply, NOT 9V 2A / 12V 5A Dual-Rail", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A DC Power Supply, NOT 9V 2A, 12V 5A", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A / no 3.3V 1A / 12V 2A Multi-Rail Power Supply", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A PSU (NOT 9V / 12V dual output)", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A PSU \u2014 NOT 9V 2A / 12V 5A barrel", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A DC Power Supply + NOT 9V AND 12V AUXILIARY RAIL", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A DC Power Supply + NOT 9V AND 12V SWITCHING BUCK", "WRONG_PSU_VOLTAGE"),
+        )
+    ):
+        rows = _load_repo_bom_rows()
+        rows[4][2] = item
+        rows[4][3] = "PSU-TEST"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r10_psu_bad_{idx}.csv", rows))
+        assert not rep.ok, (item, rep.issues)
+        assert exp_code in {i.code for i in rep.issues}, (item, exp_code, rep.issues)
+
+    # Valid controls: parenthetical AND/UNSUPPORTED negations, AC-mains input current, and 5V/5A pass
+    for idx, ok_item in enumerate(
+        (
+            "5V 5A DC Power Supply (NOT 12V 2A and 24V 3A)",
+            "5V 5A DC Power Supply (12V/24V UNSUPPORTED)",
+            "5V 5A DC Power Supply (100-240VAC 1.5A input)",
+            "5V 5A DC Power Supply (AC 100-240V, 50/60Hz, 1.5A max)",
+            "5V 5A DC Power Supply (Input 1.5A max, 100-240VAC)",
+            "5V 5A DC Power Supply (6A peak)",
+            "5V 5A DC Power Supply (10A fuse)",
+            "5V/5A DC Power Supply",
+            "5V 5A PSU, NOT 12V 5A",
+        )
+    ):
+        rows = _load_repo_bom_rows()
+        rows[4][2] = ok_item
+        rows[4][3] = "PSU-OK"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r10_psu_ok_{idx}.csv", rows))
+        assert rep.ok, (ok_item, rep.issues)
+
+
+@pytest.mark.parametrize(
+    ("bad_item", "pn"),
+    [
+        # NEON-R9-1: CJK/Katakana/diacritic PD trigger bypasses and cm/m barrel bounds
+        ("USB-C Data Cable 20V \u8bf1\u9a97\u5668", "USBC-20V"),
+        ("USB-C Data Cable 20V \u7535\u6e90", "USBC-20V"),
+        ("USB-C Data Cable 20V (\u30c8\u30ea\u30ac\u30fc)", "USBC-20V"),
+        ("USB-C Data Cable 20V (1m)", "USBC-\u7535\u6e90-20V"),
+        ("USB-C Data Cable 20V d\u00e9clencheur", "USBC-20V"),
+        ("USB-C Data Cable 20V (0.55cm)", "USBC-20V"),
+        ("USB-C Data Cable 20V (0,55cm)", "USBC-20V"),
+        ("USB-C to C 20V Data Cable (0.0055m)", "USBC-20V"),
+        ("USB-C to C 20V Data Cable (0,0055m)", "USBC-20V"),
+        # CARBON-R9-3: active UART/serial/TTL converters and cm/m barrel bounds
+        ("USB-C UART Serial Data Cable 20V 5A", "USBC-DATA"),
+        ("USB-C Serial Telemetry Data Cable 48V", "USBC-DATA"),
+        ("USB-C TTL Data Cable 20V", "USBC-DATA"),
+        ("USB-C FTDI Data Cable 20V", "USBC-DATA"),
+        ("USB-C CH340 Data Cable 20V", "USBC-DATA"),
+        ("USB-C CP2102 Data Cable 20V", "USBC-DATA"),
+        ("USB-C PL2303 Data Cable 20V", "USBC-DATA"),
+        ("USB-C Data Cable 0.55 cm 20V", "USBC-DATA"),
+        ("USB-C Data Cable 0.0055 m 20V", "USBC-DATA"),
+        # OPUS-R9-3: endpoint-word bypasses after with/for/on/and/,
+        ("USB-C PD 20V data cable with serial port", "CBL-TEST"),
+        ("USB-C 20V data cable with charging port", "CBL-TEST"),
+        ("USB-C PD 48V data cable for serial telemetry", "CBL-TEST"),
+        ("USB-C PD 20V data cable with UART port", "CBL-TEST"),
+        ("USB-C 20V data cable, host port, serial port", "CBL-TEST"),
+        ("USB-C 20V data cable on serial port", "CBL-TEST"),
+        ("USB-C 20V data cable and serial UART", "CBL-TEST"),
+    ],
+)
+def test_r10_usbc_unicode_metric_bounds_serial_and_endpoint_rejections(
+    tmp_path: Path, bad_item: str, pn: str
+) -> None:
+    assert not vs._is_passive_usb_data_cable(bad_item, pn), (bad_item, pn)
+    rows = _load_repo_bom_rows()
+    for row in rows:
+        if row[0] == "SO101-WIR-01":
+            row[2] = bad_item
+            row[3] = pn
+    rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / "r10_bad_usbc.csv", rows))
+    assert not rep.ok, (bad_item, pn, rep.issues)
+    assert "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (bad_item, pn, rep.issues)
+
+
+@pytest.mark.parametrize(
+    ("good_item", "pn"),
+    [
+        ("USB-C to C Right Angle 20V Data Cable", "USBC-20V"),
+        ("USB-C 2.0 Data Cable 20V 3A 1m", "CBL-TEST"),
+        ("USB-C to USB-C 2.0 Data Cable 60W 20V", "CBL-TEST"),
+        ("USB-C to USB-C Data Cable (5V 3A, 1 m)", "ANKER-A8432"),
+        ("USB-C to USB-C Data Cable (5V 3A, 1 m)", "UGREEN-US287"),
+        ("USB-C Data Cable 20V (5cm)", "USBC-20V"),
+        ("USB-C Data Cable 20V (0.05m)", "USBC-20V"),
+    ],
+)
+def test_r10_usbc_valid_right_angle_usb2_and_sku_cables_pass(
+    tmp_path: Path, good_item: str, pn: str
+) -> None:
+    # NEON-R9-1 / CARBON-R9-3 / OPUS-R9-3: valid right-angle, USB-C 2.0, and SKU-tagged 5V 3A cables
+    assert vs._is_passive_usb_data_cable(good_item, pn), (good_item, pn)
+    assert not vs._is_psu_row(good_item, pn), (good_item, pn)
+    rows = _load_repo_bom_rows()
+    for row in rows:
+        if row[0] == "SO101-WIR-01":
+            row[2] = good_item
+            row[3] = pn
+    rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / "r10_good_usbc.csv", rows))
+    assert rep.ok, (good_item, pn, rep.issues)
+
+
+def test_r10_head_noun_first_servo_detection_and_ws25514_bundles(tmp_path: Path) -> None:
+    # NEON-R9-2 / CARBON-R9-2 / OPUS-R9-2: head-noun-first _is_servo_row catches all miscategorized
+    # servos (including parentheticals, &, comma, for-application, PN CAB- prefix, and WS-25514 kits).
+    for idx, (cat, pn, item) in enumerate(
+        (
+            ("hardware", "STS3215-C001", "STS3215-C001 Servo for Camera Mount"),
+            ("hardware", "STS3215-C044", "STS3215-C044 Servo for Gimbal"),
+            ("hardware", "STS3215-C001", "STS3215-C001 Servo (1/345, metal horn, M3 screws)"),
+            ("hardware", "STS3215-C046", "STS3215-C046 Servo (1/147, metal horn, bracket)"),
+            ("vision", "STS3215-C001", "STS3215-C001 Pan/Tilt Servo for Camera Mount"),
+            ("hardware", "STS3215-C001", "Feetech STS3215-C001 7.4V Servo (1/345, metal horn)"),
+            ("hardware", "STS3215-C001", "Feetech STS3215-C001 Smart Bus Servo, Metal Horn & Screws"),
+            ("hardware", "STS3215-C001", "Feetech STS3215-C001 Smart Bus Servo (Metal Horn, Bracket, 3-Pin Cable)"),
+            ("electronics", "ST3215", "Waveshare ST3215 Serial Bus Servo & Metal Servo Horn"),
+            ("electronics", "WS-25514", "Waveshare WS-25514 Bus Servo Adapter + 6x STS3215-C001 Servo Kit"),
+            ("electronics", "WS-25514", "Waveshare WS-25514 Bus Servo Adapter + 6x STS3215 Servo Kit"),
+            ("electronics", "WS-25514", "Waveshare Bus Servo Adapter (A) + STS3215-C013 Servo Kit"),
+            ("electronics", "WS-25514", "Waveshare WS-25514 Bus Servo Adapter + 6x SCS0009 Servo Kit"),
+            ("electronics", "ST3215", "Waveshare ST3215 Serial Bus Servo & metal horn"),
+            ("electronics", "ST3215", "Waveshare ST3215 Serial Bus Servo and metal horn"),
+            ("electronics", "ST3215", "Waveshare ST3215 Serial Bus Servo, metal horn & cable included"),
+            ("electronics", "ST3215", "Waveshare ST3215 Serial Bus Servo; horn, screws, cable"),
+            ("hardware", "ST3215", "Waveshare ST3215 Serial Bus Servo (metal horn, cable)"),
+            ("hardware", "ST3215", "ST3215 Servo Motor, 30kg, metal horns"),
+            ("hardware", "STS3215", "Feetech STS3215 Servo (bracket bundle)"),
+            ("hardware", "CAB-STS3215", "STS3215 Servo Motor"),
+            ("hardware", "ST3215", "Waveshare ST3215 Serial Bus Servo / metal horn kit"),
+            ("hardware", "ST3215", "Waveshare ST3215 Serial Bus Servo - metal horn and cable"),
+            ("hardware", "STS3215", "STS3215 for Camera Mount"),
+            ("hardware", "ST3215", "ST3215 (1/345, metal horn, M3 screws)"),
+            ("hardware", "STS3215", "STS3215 & horn"),
+            ("hardware", "STS3215", "STS3215, bracket"),
+        )
+    ):
+        assert vs._is_servo_row(item, pn), (item, pn)
+        rows = _load_repo_bom_rows() + [
+            [
+                f"SO101-R10-SRV-{idx}",
+                cat,
+                item,
+                pn,
+                "1",
+                "19.99",
+                "19.99",
+                "Shop",
+                "https://example.com/srv",
+                "5",
+                "not_ordered",
+                "",
+                "R10 servo detection",
+            ]
+        ]
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r10_srv_{idx}.csv", rows))
+        codes = {i.code for i in rep.issues}
+        assert not rep.ok, (item, rep.issues)
+        assert "MISCATEGORIZED_ROW" in codes, (item, codes)
+        assert "WRONG_PSU_VOLTAGE" not in codes, (item, codes)
+
+
+
 
 
 

@@ -1075,4 +1075,56 @@ def test_r9_raising_repr_never_escapes_public_validators() -> None:
         validate_supply_voltage(_BadRepr())  # type: ignore[arg-type]
 
 
+def test_r10_project_pose_extreme_params_and_raising_subclasses() -> None:
+    from ..tools import so101_hand_bridge as hb
+
+    # NEON-R9-6: extreme DifferentialKinematicsParams never raises OverflowError in finger_to_servos
+    p_extreme = DifferentialKinematicsParams(
+        k_flex=1e-180,
+        k_abd=1.0,
+        flex_min_deg=-1e180,
+        flex_max_deg=2e182,
+        abd_min_deg=-25.0,
+        abd_max_deg=25.0,
+    )
+    pair = finger_to_servos(1.5e182, 0.0, params=p_extreme, hand_side="right", clamp=True)
+    assert pair.clamped is True
+    assert math.isfinite(pair.servo_a_deg) and math.isfinite(pair.servo_b_deg)
+    assert pair.servo_a_deg == pytest.approx(p_extreme.servo_max_deg, abs=1e-6)
+    assert pair.servo_b_deg == pytest.approx(-p_extreme.servo_max_deg, abs=1e-6)
+
+    # OPUS-R9-4 / NEON-R9-7 / CARBON-R9-6: raising int/float/container subclasses never escape validators
+    class _BadInt(int):
+        def __repr__(self) -> str:
+            raise RuntimeError("boom int")
+
+    class _BadFloat(float):
+        def __repr__(self) -> str:
+            raise RuntimeError("boom float")
+
+    class _BadList(list):
+        def __iter__(self):
+            raise RuntimeError("boom list")
+
+    class _BadDict(dict):
+        def items(self):
+            raise RuntimeError("boom dict")
+
+    with pytest.raises(ValueError, match="<_BadInt>"):
+        scs_ticks_to_deg(_BadInt(10**9))
+    with pytest.raises(ValueError, match="<_BadInt>"):
+        deg_to_scs_ticks(0.0, center_tick=_BadInt(5000))
+    with pytest.raises(ValueError, match="<_BadInt>"):
+        allocate_hand_ids("right", start_id=_BadInt(999))
+    with pytest.raises(RailVoltageError, match="<_BadList>"):
+        validate_supply_voltage(_BadList([1]))  # type: ignore[arg-type]
+    with pytest.raises(RailVoltageError, match="<_BadDict>"):
+        validate_supply_voltage(_BadDict({1: 2}))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="<_BadFloat>"):
+        FingerPose(_BadFloat(math.nan), 0.0)
+    assert hb._safe_repr(_BadList([1])) == "<_BadList>"
+    assert hb._safe_repr(_BadDict({1: 2})) == "<_BadDict>"
+
+
+
 

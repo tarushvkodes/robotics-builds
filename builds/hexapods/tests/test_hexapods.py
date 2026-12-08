@@ -1998,6 +1998,32 @@ def test_r9_ik_cutoff_post_kink_steps_invariance_and_transform_det3_guards() -> 
     assert not hs.is_reachable(leg0, (1.5e308, 1.5e308, 0.0))
 
 
+def test_r10_extreme_scale_convex_hull_stability_margin_clip_and_torque_overflow() -> None:
+    # NEON-R9-4 / CARBON-R9-5: normalized hull, stability_margin, and ray clipping never overflow to +inf
+    tri_big = [(0.0, 0.0), (2e160, 0.0), (1e160, 2e160)]
+    m_outside_big = hs.stability_margin(tri_big, (-1e159, 5e159))
+    assert math.isfinite(m_outside_big) and m_outside_big < 0.0, m_outside_big
+    assert hs._clip_u_to_convex_hull(tri_big, (-1e159, 5e159), (0.0, 1e159)) is None
+
+    collinear_155 = [(0.0, 0.0), (1e155, 1e155), (2e155, 2e155)]
+    assert len(hs.convex_hull(collinear_155)) == 2
+    assert hs.stability_margin(collinear_155, (0.0, 0.0)) == -math.inf
+
+    collinear_308 = [(1.5e308, -1.5e308), (-1.5e308, 1.5e308), (0.0, 0.0)]
+    assert len(hs.convex_hull(collinear_308)) == 2
+    assert hs.stability_margin(collinear_308, (100.0, 100.0)) == -math.inf
+
+    tri_left_308 = [(0.0, 0.0), (-1.5e308, 1.5e308), (-1.5e308, -1.5e308)]
+    m_outside_308 = hs.stability_margin(tri_left_308, (100.0, 0.0))
+    assert math.isfinite(m_outside_308) and m_outside_308 < 0.0, m_outside_308
+
+    # CARBON-R9-5: static_joint_torques raises ValueError on IEEE-754 overflow instead of (inf, inf)
+    leg0 = hs.default_hexapod().legs[0]
+    with pytest.raises(ValueError, match="overflowed"):
+        hs.static_joint_torques(leg0, hs.JointAngles(0.0, -0.2, -1.0), 1.5e308)
+
+
+
 
 
 

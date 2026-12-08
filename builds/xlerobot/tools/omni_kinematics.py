@@ -64,14 +64,19 @@ def _safe_repr(
         _budget = [32]
     if _seen is None:
         _seen = set()
-    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
-        digits = int(value.bit_length() * 0.30103) + 1
-        return f"<int (~{digits} digits)>"
+    if isinstance(value, int) and not isinstance(value, bool):
+        bits = int.bit_length(value)
+        if bits > 1024:
+            digits = int(bits * 0.30103) + 1
+            return f"<int (~{digits} digits)>"
     if isinstance(value, Fraction):
-        return (
-            f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
-            f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
-        )
+        try:
+            return (
+                f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
+                f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+            )
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
     if isinstance(value, (tuple, list, set, frozenset, dict)):
         obj_id = id(value)
         if obj_id in _seen or _budget[0] <= 0:
@@ -100,12 +105,14 @@ def _safe_repr(
                 items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
             if isinstance(value, tuple):
                 inner = ", ".join(items)
-                return f"({inner},)" if len(value) == 1 and items != ["..."] else f"({inner})"
+                return f"({inner},)" if len(items) == 1 and items != ["..."] else f"({inner})"
             if isinstance(value, list):
                 return "[" + ", ".join(items) + "]"
             if isinstance(value, set):
-                return "set()" if not value else "{" + ", ".join(items) + "}"
-            return "frozenset()" if not value else "frozenset({" + ", ".join(items) + "})"
+                return "set()" if not items else "{" + ", ".join(items) + "}"
+            return "frozenset()" if not items else "frozenset({" + ", ".join(items) + "})"
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
         finally:
             _seen.discard(obj_id)
     try:
@@ -168,7 +175,7 @@ def rpm_to_rad_s(rpm: float) -> float:
     val = _require_finite("rpm", rpm)
     out = val * (2.0 * math.pi / 60.0)
     if not math.isfinite(out):
-        raise ValueError(f"rpm={rpm!r} overflows finite rad/s.")
+        raise ValueError(f"rpm={_safe_repr(rpm)} overflows finite rad/s.")
     return out
 
 
@@ -177,7 +184,7 @@ def rad_s_to_rpm(rad_s: float) -> float:
     val = _require_finite("rad_s", rad_s)
     out = val * (60.0 / (2.0 * math.pi))
     if not math.isfinite(out):
-        raise ValueError(f"rad_s={rad_s!r} overflows finite RPM.")
+        raise ValueError(f"rad_s={_safe_repr(rad_s)} overflows finite RPM.")
     return out
 
 
@@ -264,26 +271,26 @@ class OmniBaseGeometry:
         base_r = _require_finite_positive("base_radius_m", self.base_radius_m)
         if wheel_r < 1e-6:
             raise ValueError(
-                f"wheel_radius_m={self.wheel_radius_m!r} m is below minimum physical radius 1e-6 m."
+                f"wheel_radius_m={_safe_repr(self.wheel_radius_m)} m is below minimum physical radius 1e-6 m."
             )
         if wheel_r > _MAX_SUPPORTED_RADIUS_M:
             raise ValueError(
-                f"wheel_radius_m={self.wheel_radius_m!r} m exceeds maximum supported physical "
+                f"wheel_radius_m={_safe_repr(self.wheel_radius_m)} m exceeds maximum supported physical "
                 f"scale {_MAX_SUPPORTED_RADIUS_M:.1f} m (check meters vs millimeters)."
             )
         if base_r < 1e-6:
             raise ValueError(
-                f"base_radius_m={self.base_radius_m!r} m is below minimum physical radius 1e-6 m."
+                f"base_radius_m={_safe_repr(self.base_radius_m)} m is below minimum physical radius 1e-6 m."
             )
         if base_r > _MAX_SUPPORTED_RADIUS_M:
             raise ValueError(
-                f"base_radius_m={self.base_radius_m!r} m exceeds maximum supported physical "
+                f"base_radius_m={_safe_repr(self.base_radius_m)} m exceeds maximum supported physical "
                 f"scale {_MAX_SUPPORTED_RADIUS_M:.1f} m (check meters vs millimeters)."
             )
         max_w = _require_finite_positive("max_wheel_rad_s", self.max_wheel_rad_s)
         if max_w > _MAX_SUPPORTED_WHEEL_RAD_S:
             raise ValueError(
-                f"max_wheel_rad_s={self.max_wheel_rad_s!r} rad/s exceeds maximum supported "
+                f"max_wheel_rad_s={_safe_repr(self.max_wheel_rad_s)} rad/s exceeds maximum supported "
                 f"limit {_MAX_SUPPORTED_WHEEL_RAD_S:.1f} rad/s."
             )
         if isinstance(self.wheel_azimuths_rad, (str, bytes)) or not isinstance(
@@ -411,13 +418,13 @@ class OmniBaseGeometry:
         r_lo, r_hi = _PLAUSIBLE_WHEEL_RADIUS_M
         if not (r_lo <= self.wheel_radius_m <= r_hi):
             warnings.append(
-                f"wheel_radius_m={self.wheel_radius_m} m is outside plausible omni-wheel "
+                f"wheel_radius_m={_safe_repr(self.wheel_radius_m)} m is outside plausible omni-wheel "
                 f"range [{r_lo:.2f}, {r_hi:.2f}] m (verify meters vs millimeters)."
             )
         l_lo, l_hi = _PLAUSIBLE_BASE_RADIUS_M
         if not (l_lo <= self.base_radius_m <= l_hi):
             warnings.append(
-                f"base_radius_m={self.base_radius_m} m is outside plausible cart-base "
+                f"base_radius_m={_safe_repr(self.base_radius_m)} m is outside plausible cart-base "
                 f"range [{l_lo:.2f}, {l_hi:.2f}] m (verify meters vs millimeters)."
             )
         return tuple(warnings)
@@ -620,7 +627,7 @@ class PowerProfile:
         ):
             val = _require_finite(label, duty)
             if not (0.0 <= val <= 1.0):
-                raise ValueError(f"{label} must be within [0.0, 1.0] (got {duty!r}).")
+                raise ValueError(f"{label} must be within [0.0, 1.0] (got {_safe_repr(duty)}).")
         _require_finite_non_negative("sbc_load_w", self.sbc_load_w)
         cams = _require_int_min("camera_count", self.camera_count, 0)
         if cams > _MAX_CAMERA_COUNT:
@@ -693,13 +700,13 @@ class BatterySpec:
         v_nom = _require_finite_positive("nominal_voltage_v", self.nominal_voltage_v)
         if v_nom > _MAX_BATTERY_VOLTAGE_V:
             raise ValueError(
-                f"nominal_voltage_v={self.nominal_voltage_v!r} V exceeds supported limit "
+                f"nominal_voltage_v={_safe_repr(self.nominal_voltage_v)} V exceeds supported limit "
                 f"{_MAX_BATTERY_VOLTAGE_V:.1f} V."
             )
         cap_ah = _require_finite_positive("capacity_ah", self.capacity_ah)
         if cap_ah > _MAX_BATTERY_CAPACITY_AH:
             raise ValueError(
-                f"capacity_ah={self.capacity_ah!r} Ah exceeds supported limit "
+                f"capacity_ah={_safe_repr(self.capacity_ah)} Ah exceeds supported limit "
                 f"{_MAX_BATTERY_CAPACITY_AH:.1f} Ah."
             )
         for label, cur in (
@@ -713,13 +720,13 @@ class BatterySpec:
             val = _require_finite_positive(label, cur)
             if val > _MAX_CURRENT_RATING_A:
                 raise ValueError(
-                    f"{label}={cur!r} A exceeds supported limit {_MAX_CURRENT_RATING_A:.1f} A."
+                    f"{label}={_safe_repr(cur)} A exceeds supported limit {_MAX_CURRENT_RATING_A:.1f} A."
                 )
         for label, rail_v in (("servo_rail_v", self.servo_rail_v), ("logic_rail_v", self.logic_rail_v)):
             val = _require_finite_positive(label, rail_v)
             if val < _MIN_RAIL_VOLTAGE_V or val > _MAX_BATTERY_VOLTAGE_V:
                 raise ValueError(
-                    f"{label}={rail_v!r} V must be within [{_MIN_RAIL_VOLTAGE_V:.1f}, "
+                    f"{label}={_safe_repr(rail_v)} V must be within [{_MIN_RAIL_VOLTAGE_V:.1f}, "
                     f"{_MAX_BATTERY_VOLTAGE_V:.1f}] V."
                 )
             min_in_v = val + _MIN_BUCK_DROPOUT_V
@@ -731,7 +738,7 @@ class BatterySpec:
         coil_w = _require_finite_non_negative("contactor_coil_w", self.contactor_coil_w)
         if coil_w > _MAX_CONTACTOR_COIL_W:
             raise ValueError(
-                f"contactor_coil_w={self.contactor_coil_w!r} W exceeds supported limit "
+                f"contactor_coil_w={_safe_repr(self.contactor_coil_w)} W exceeds supported limit "
                 f"{_MAX_CONTACTOR_COIL_W:.1f} W."
             )
         buck_n = _require_int_min("servo_buck_count", self.servo_buck_count, 1)
@@ -748,7 +755,7 @@ class BatterySpec:
         ):
             val = _require_finite(label, frac)
             if not (0.0 < val <= 1.0):
-                raise ValueError(f"{label} must be finite and in (0, 1] (got {frac!r}).")
+                raise ValueError(f"{label} must be finite and in (0, 1] (got {_safe_repr(frac)}).")
 
         if not math.isfinite(self.nominal_wh) or not math.isfinite(self.usable_wh):
             raise ValueError("Battery energy calculation overflowed to non-finite Wh.")

@@ -108,14 +108,19 @@ def _safe_repr(
         _budget = [32]
     if _seen is None:
         _seen = set()
-    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
-        digits = int(value.bit_length() * 0.30103) + 1
-        return f"<int (~{digits} digits)>"
+    if isinstance(value, int) and not isinstance(value, bool):
+        bits = int.bit_length(value)
+        if bits > 1024:
+            digits = int(bits * 0.30103) + 1
+            return f"<int (~{digits} digits)>"
     if isinstance(value, Fraction):
-        return (
-            f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
-            f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
-        )
+        try:
+            return (
+                f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
+                f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+            )
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
     if isinstance(value, (tuple, list, set, frozenset, dict)):
         obj_id = id(value)
         if obj_id in _seen or _budget[0] <= 0:
@@ -144,12 +149,14 @@ def _safe_repr(
                 items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
             if isinstance(value, tuple):
                 inner = ", ".join(items)
-                return f"({inner},)" if len(value) == 1 and items != ["..."] else f"({inner})"
+                return f"({inner},)" if len(items) == 1 and items != ["..."] else f"({inner})"
             if isinstance(value, list):
                 return "[" + ", ".join(items) + "]"
             if isinstance(value, set):
-                return "set()" if not value else "{" + ", ".join(items) + "}"
-            return "frozenset()" if not value else "frozenset({" + ", ".join(items) + "})"
+                return "set()" if not items else "{" + ", ".join(items) + "}"
+            return "frozenset()" if not items else "frozenset({" + ", ".join(items) + "})"
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
         finally:
             _seen.discard(obj_id)
     try:
@@ -299,7 +306,8 @@ def clamp_tilt(tilt_deg: float) -> float:
 
 
 _IDIOMATIC_RIGHT_RE = re.compile(
-    r"(?:,\s*(?:all\s+)?right\s*\??(?=\s|$|[.!?])|\ball\s+right\b|\bright\s+(?:now|away|here|there)\b)",
+    r"(?:,\s*(?:all\s+)?right\s*\??(?=\s|$|[.!?])|\ball\s+right\b|"
+    r"(?<![-\u2010-\u2015\u2212])\bright\s+(?:now|away|here|there)\b)",
     re.IGNORECASE,
 )
 _CLAUSE_BREAK_DASHES: frozenset[str] = frozenset(
@@ -379,30 +387,43 @@ _HYPHEN_DIR_COMPOUND_RE = re.compile(
     re.IGNORECASE,
 )
 _SPATIAL_MODIFIER_RE = re.compile(
-    r"\b(?:(?P<hand>left|right)-hand|"
-    r"(?:top|upper|bottom|lower|far|hard|extreme)-(?P<pos>left|right)|"
+    r"\b(?:(?P<hand>left|right)-hand(?P<hand_side>-side)?|"
+    r"(?:top|upper|bottom|lower|far|hard|extreme)-(?P<pos>left|right)(?:-hand)?(?P<pos_side>-side)?|"
     r"(?P<approx>left|right)-(?:most|ish))\b",
     re.IGNORECASE,
 )
+_COMMAND_PREFIX_BODY = (
+    r"[\s,;:.!?]*(?:(?:(?:hey|hi|ok|okay|yo|hello|well|sorry|wait|actually|alright|all\s+right|um|uh)\s*,?\s+)?"
+    r"(?:rocky\s*,?\s+)?)?"
+    r"(?:(?:please|now|just|then|first|(?:it(?:'s|\s+is)\s+)?time\s+to|"
+    r"(?:ready|need|want|going|about)\s+to|can\s+you|could\s+you|"
+    r"would\s+you|will\s+you|go\s+ahead\s+and)\s*,?\s+)*"
+)
+_TEMPORAL_LEAD = (
+    r"(?:(?:in|after)\s+(?:a|an|\d+(?:\.\d+)?)\s+"
+    r"(?:seconds?|secs?|minutes?|mins?|moments?|bit)\s*,?\s+)?"
+)
+_DIR_VERB_PREFIX_RE = re.compile(
+    rf"^(?:{_COMMAND_PREFIX_BODY}{_TEMPORAL_LEAD}{_COMMAND_PREFIX_BODY}|"
+    rf"\d+(?:\.\d+)?\s+{_COMMAND_PREFIX_BODY})$",
+    re.IGNORECASE,
+)
 _SPATIAL_PREFIX_RE = re.compile(
-    r"\b(?:look|turn|glance|pan|face|tilt|point)\b"
+    rf"^{_COMMAND_PREFIX_BODY}"
+    r"(?:look|turn|glance|pan|face|tilt|point)\b"
     r"(?:\s+(?:over|back|slightly|a\s+bit|a\s+little|straight))*"
     r"(?:\s+(?:to|toward|towards|at))?"
     r"(?:\s+(?:the|your))?\s*$",
     re.IGNORECASE,
 )
 _COMMAND_PREFIX_RE = re.compile(
-    r"^[\s,;:.!?]*(?:(?:(?:hey|hi|ok|okay|yo|hello|well|sorry|wait|actually|alright|all\s+right)\s*,?\s+)?"
-    r"(?:rocky\s*,?\s+)?)?"
-    r"(?:(?:please|now|just|(?:it(?:'s|\s+is)\s+)?time\s+to|"
-    r"(?:ready|need|want|going|about)\s+to|can\s+you|could\s+you|"
-    r"would\s+you|go\s+ahead\s+and)\s*,?\s+)*$",
+    rf"^{_COMMAND_PREFIX_BODY}$",
     re.IGNORECASE,
 )
 _POLITE_TAIL = (
     r"(?:[\s,;:-]*(?:please|now|right\s+(?:now|away)|rocky|thanks|thank\s+you)\b)*"
 )
-_NUM_DEG_TOKEN = r"-?\d+(?:,\d{3})*(?:[.,]\d+)?(?:\s*(?:deg|degs|degree|degrees)\b)?"
+_NUM_DEG_TOKEN = r"-?\d+(?:,\d{3})*(?:[.,]\d+)?(?:\s*(?:(?:deg|degs|degree|degrees)\b|°))?"
 _NON_DIR_COMMAND_SUFFIX_RE = re.compile(
     rf"^{_POLITE_TAIL}[\s!?.]*$",
     re.IGNORECASE,
@@ -416,7 +437,7 @@ _SPATIAL_SUFFIX_RE = re.compile(
     rf"(?:\s+(?:by\s+)?{_NUM_DEG_TOKEN}(?![:\d]))?{_POLITE_TAIL}[\s!?.]*$"
     rf"|{_POLITE_TAIL}\s+(?:and|then)\s+(?:hold|stay|pause|wait|stop|freeze|keep|thank(?:s|\s+you)|blink|smile)\b[\s!?.]*$"
     rf"|\s+(?:at|toward|towards|to)\s+(?:the|my|your)\s+(?:desk|floor|ceiling|sky|corner|window|door|monitor|screen|wall|shelf)\b[\s!?.]*$"
-    rf"|\s+(?:corner|side)\b{_POLITE_TAIL}[\s!?.]*$"
+    rf"|\s+(?:corner|side|monitor|screen|window|door|wall|shelf|desk)\b{_POLITE_TAIL}[\s!?.]*$"
     rf")",
     re.IGNORECASE,
 )
@@ -453,8 +474,14 @@ def _resolve_spatial_modifiers(text: str) -> str:
 
     def _replace(match: re.Match[str]) -> str:
         prefix = text[: match.start()]
-        if _SPATIAL_PREFIX_RE.search(prefix):
-            return match.group("hand") or match.group("pos") or match.group("approx") or match.group(0)
+        suffix = text[match.end() :]
+        if _SPATIAL_PREFIX_RE.search(prefix) and _SPATIAL_SUFFIX_RE.search(suffix):
+            direction = match.group("hand") or match.group("pos") or match.group("approx")
+            if not direction:
+                return match.group(0)
+            if match.group("hand_side") or match.group("pos_side"):
+                return f"{direction} side"
+            return direction
         return match.group(0)
 
     return _SPATIAL_MODIFIER_RE.sub(_replace, text)
@@ -619,6 +646,17 @@ _DIRECTION_TOKEN_RE = re.compile(
 _PRE_TOKEN_CONTRAST_RE = re.compile(
     r"\b(?:not|but\s+not|leave)\s+(?:to\s+)?(?:the\s+|your\s+)?$"
 )
+_NEGATED_CONTRAST_CLAUSE_RE = re.compile(
+    r"\b(?:but\s+not|not|leave)\s+"
+    r"(?:(?:to\s+)?(?:the\s+|your\s+)?)?"
+    r"(?:"
+    r"(?:left(?:wards?)?|right(?:wards?)?|up(?:wards?)?|down(?:wards?)?|ceiling|sky|desk|floor)"
+    r"(?:\s+(?:by\s+)?-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees)\b)?)?"
+    r"|(?:by\s+)?-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees)\b)?"
+    r"(?:\s+(?:left(?:wards?)?|right(?:wards?)?|up(?:wards?)?|down(?:wards?)?))?"
+    r")\b",
+    re.IGNORECASE,
+)
 _BARE_DIRECTION_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
     (
         Intent.LOOK_LEFT,
@@ -654,7 +692,7 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
     verb_match = _MOTION_VERB_RE.search(dir_norm)
     if verb_match is not None:
         pre_verb = dir_norm[: verb_match.start()]
-        if re.search(r"\bnot\s+$", pre_verb):
+        if re.search(r"\bnot\s+$", pre_verb) or not _DIR_VERB_PREFIX_RE.search(pre_verb):
             return None
         verb = verb_match.group(1)
         after = dir_norm[verb_match.end() :]
@@ -721,17 +759,21 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
                     confidence=confidence,
                 )
 
-    # Strip idiomatic non-directional "right" phrases before positional direction scanning.
-    dir_raw = _IDIOMATIC_RIGHT_RE.sub(" ", raw.strip().lower()).lstrip(" ,;:.-")
+    # Strip idiomatic non-directional "right" phrases (plus any following clause-break dash)
+    # before positional direction scanning and angle extraction.
+    _lead_strip = " ,;:.-" + "".join(_CLAUSE_BREAK_DASHES) + "".join(_EXTRA_HYPHEN_CHARS)
+    dir_raw = _IDIOMATIC_RIGHT_RE.sub(" ", raw.strip().lower()).lstrip(_lead_strip)
     dir_norm = _normalize_text(dir_raw)
     resolved = _resolve_directional_intent(dir_norm)
     if resolved is not None:
         intent, confidence = resolved
+        angle_source = _NEGATED_CONTRAST_CLAUSE_RE.sub(" ", dir_norm)
+        dir_angle_deg = _extract_angle_deg(angle_source)
         return ParsedIntent(
             intent=intent,
             raw_text=raw,
             normalized_text=normalized,
-            requested_angle_deg=angle_deg,
+            requested_angle_deg=dir_angle_deg,
             confidence=confidence,
         )
 

@@ -97,14 +97,19 @@ def _safe_repr(
         _budget = [32]
     if _seen is None:
         _seen = set()
-    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
-        digits = int(value.bit_length() * 0.30103) + 1
-        return f"<int (~{digits} digits)>"
+    if isinstance(value, int) and not isinstance(value, bool):
+        bits = int.bit_length(value)
+        if bits > 1024:
+            digits = int(bits * 0.30103) + 1
+            return f"<int (~{digits} digits)>"
     if isinstance(value, Fraction):
-        return (
-            f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
-            f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
-        )
+        try:
+            return (
+                f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
+                f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+            )
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
     if isinstance(value, (tuple, list, set, frozenset, dict)):
         obj_id = id(value)
         if obj_id in _seen or _budget[0] <= 0:
@@ -133,12 +138,14 @@ def _safe_repr(
                 items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
             if isinstance(value, tuple):
                 inner = ", ".join(items)
-                return f"({inner},)" if len(value) == 1 and items != ["..."] else f"({inner})"
+                return f"({inner},)" if len(items) == 1 and items != ["..."] else f"({inner})"
             if isinstance(value, list):
                 return "[" + ", ".join(items) + "]"
             if isinstance(value, set):
-                return "set()" if not value else "{" + ", ".join(items) + "}"
-            return "frozenset()" if not value else "frozenset({" + ", ".join(items) + "})"
+                return "set()" if not items else "{" + ", ".join(items) + "}"
+            return "frozenset()" if not items else "frozenset({" + ", ".join(items) + "})"
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
         finally:
             _seen.discard(obj_id)
     try:
@@ -203,7 +210,9 @@ def _check_finite_json_tree(value: Any, path: str = "$") -> None:
     """Reject any overflowed float (inf/-inf/nan) or oversized int anywhere in a decoded JSON tree."""
     if isinstance(value, float):
         if not math.isfinite(value):
-            raise ValueError(f"invalid design JSON: non-finite number at {path}: {value!r}")
+            raise ValueError(
+                f"invalid design JSON: non-finite number at {path}: {_safe_repr(value)}"
+            )
     elif isinstance(value, int) and not isinstance(value, bool):
         try:
             out = float(value)
@@ -964,20 +973,44 @@ def convex_hull(points: Iterable[Sequence[float]]) -> list[tuple[float, float]]:
     if len(pts) <= 2:
         return pts
 
-    def cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
-        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    # Overflow-free midpoint shift + bit-exact power-of-2 scaling via frexp/ldexp when coordinates
+    # approach IEEE-754 extremes so cross products never overflow to inf - inf = nan.
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    x_min, x_max = min(xs), max(xs)
+    y_min, y_max = min(ys), max(ys)
+    max_abs = max(abs(x_min), abs(x_max), abs(y_min), abs(y_max))
+    cx = 0.5 * x_min + 0.5 * x_max
+    cy = 0.5 * y_min + 0.5 * y_max
+    span = max(max(abs(x - cx), abs(y - cy)) for x, y in pts)
+    if span == 0.0:
+        return [pts[0]]
+    if max_abs > 1e100 or span < 1e-100:
+        _, exp = math.frexp(span)
+        work = [(math.ldexp(x - cx, -exp), math.ldexp(y - cy, -exp)) for x, y in pts]
+    else:
+        work = pts
 
-    lower: list[tuple[float, float]] = []
-    for p in pts:
-        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0.0:
+    def cross(oi: int, ai: int, bi: int) -> float:
+        ox, oy = work[oi]
+        ax, ay = work[ai]
+        bx, by = work[bi]
+        val = (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
+        if not math.isfinite(val):
+            raise ValueError("convex_hull orientation predicate overflowed to non-finite float")
+        return val
+
+    lower: list[int] = []
+    for idx in range(len(pts)):
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], idx) <= 0.0:
             lower.pop()
-        lower.append(p)
-    upper: list[tuple[float, float]] = []
-    for p in reversed(pts):
-        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0.0:
+        lower.append(idx)
+    upper: list[int] = []
+    for idx in range(len(pts) - 1, -1, -1):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], idx) <= 0.0:
             upper.pop()
-        upper.append(p)
-    return lower[:-1] + upper[:-1]
+        upper.append(idx)
+    return [pts[i] for i in lower[:-1] + upper[:-1]]
 
 
 def stability_margin(
@@ -990,7 +1023,14 @@ def stability_margin(
     than three non-collinear feet give ``-inf`` (no support area). Any non-finite foot
     or CoM coordinate returns ``nan`` (fail-closed; never treated as positive).
     """
-    if len(com) != 2 or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in com):
+    if (
+        isinstance(com, (str, bytes))
+        or not isinstance(com, Sequence)
+        or len(com) != 2
+        or isinstance(com[0], bool)
+        or isinstance(com[1], bool)
+        or not (isinstance(com[0], (int, float)) and isinstance(com[1], (int, float)))
+    ):
         raise TypeError(f"com must be a 2-tuple of numbers, got {_safe_repr(com)}")
     pts: list[tuple[float, float]] = []
     for idx, p in enumerate(points):
@@ -1004,15 +1044,45 @@ def stability_margin(
         return math.nan
     if any(not (math.isfinite(x) and math.isfinite(y)) for x, y in pts):
         return math.nan
-    hull = convex_hull(pts)
+    try:
+        hull = convex_hull(pts)
+    except ValueError:
+        return math.nan
     if len(hull) < 3:
         return -math.inf
+    max_coord = max(max(abs(cx), abs(cy)), *(max(abs(x), abs(y)) for x, y in hull))
+    if max_coord == 0.0:
+        return -math.inf
+    _, exp = math.frexp(max_coord)
     best = math.inf
+    n_hull = len(hull)
     for i, (ax, ay) in enumerate(hull):
-        bx, by = hull[(i + 1) % len(hull)]
-        ex, ey = bx - ax, by - ay
-        best = min(best, (ex * (cy - ay) - ey * (cx - ax)) / math.hypot(ex, ey))
-    return best
+        bx, by = hull[(i + 1) % n_hull]
+        ex_s = math.ldexp(bx, -exp) - math.ldexp(ax, -exp)
+        ey_s = math.ldexp(by, -exp) - math.ldexp(ay, -exp)
+        len_s = math.hypot(ex_s, ey_s)
+        if not math.isfinite(len_s) or len_s <= 0.0:
+            return math.nan
+        ux, uy = ex_s / len_s, ey_s / len_s
+        dcx, dcy = cx - ax, cy - ay
+        if math.isfinite(dcx) and math.isfinite(dcy):
+            dist = ux * dcy - uy * dcx
+        else:
+            dist = math.nan
+        if not math.isfinite(dist):
+            dist_s = ux * (math.ldexp(cy, -exp) - math.ldexp(ay, -exp)) - uy * (
+                math.ldexp(cx, -exp) - math.ldexp(ax, -exp)
+            )
+            if not math.isfinite(dist_s):
+                return math.nan
+            try:
+                dist = math.ldexp(dist_s, exp)
+            except OverflowError:
+                dist = -math.inf if dist_s < 0.0 else math.nan
+        if math.isnan(dist):
+            return math.nan
+        best = min(best, dist)
+    return best if (math.isfinite(best) or best < 0.0) else math.nan
 
 
 def _solve3(m: Sequence[Sequence[float]], b: Sequence[float]) -> tuple[float, float, float]:
@@ -1171,7 +1241,14 @@ def static_joint_torques(leg: Leg, angles: JointAngles, vertical_force_n: float)
     rho, _ = _planar(leg, clean)
     femur_arm_mm = abs(rho - leg.coxa)
     tibia_arm_mm = abs(leg.tibia * math.cos(clean.femur + clean.tibia))
-    return force * femur_arm_mm / 1000.0, force * tibia_arm_mm / 1000.0
+    tau_femur = force * femur_arm_mm / 1000.0
+    tau_tibia = force * tibia_arm_mm / 1000.0
+    if not (math.isfinite(tau_femur) and math.isfinite(tau_tibia)):
+        raise ValueError(
+            f"static_joint_torques overflowed to non-finite torque for "
+            f"vertical_force_n={_safe_repr(vertical_force_n)}"
+        )
+    return tau_femur, tau_tibia
 
 
 # --------------------------------------------------------------------------------------
@@ -1206,8 +1283,8 @@ class ServoModel:
         _require_positive("servo.max_v", self.max_v)
         if not (self.min_v <= self.nominal_v <= self.max_v) or self.min_v >= self.max_v:
             raise ValueError(
-                f"servo voltage bounds must satisfy min_v ({self.min_v}) <= nominal_v "
-                f"({self.nominal_v}) <= max_v ({self.max_v}) with min_v < max_v"
+                f"servo voltage bounds must satisfy min_v ({_safe_repr(self.min_v)}) <= nominal_v "
+                f"({_safe_repr(self.nominal_v)}) <= max_v ({_safe_repr(self.max_v)}) with min_v < max_v"
             )
         _require_non_negative("servo.idle_a", self.idle_a)
         _require_non_negative("servo.hold_a", self.hold_a)
@@ -1217,8 +1294,8 @@ class ServoModel:
         if not (self.idle_a <= self.hold_a <= self.run_avg_a <= self.run_peak_a <= self.stall_a):
             raise ValueError(
                 "servo currents must be non-decreasing: idle_a <= hold_a <= run_avg_a <= "
-                f"run_peak_a <= stall_a (got {self.idle_a}, {self.hold_a}, {self.run_avg_a}, "
-                f"{self.run_peak_a}, {self.stall_a})"
+                f"run_peak_a <= stall_a (got {_safe_repr(self.idle_a)}, {_safe_repr(self.hold_a)}, "
+                f"{_safe_repr(self.run_avg_a)}, {_safe_repr(self.run_peak_a)}, {_safe_repr(self.stall_a)})"
             )
         _require_positive("servo.stall_torque_kgf_cm", self.stall_torque_kgf_cm)
 
@@ -1606,20 +1683,39 @@ def _clip_u_to_convex_hull(
     hi_strict = False
     px, py = p0
     dx, dy = d
+    max_coord = max(
+        abs(px),
+        abs(py),
+        abs(dx),
+        abs(dy),
+        *(max(abs(x), abs(y)) for x, y in hull),
+    )
+    if not math.isfinite(max_coord) or max_coord <= 0.0:
+        return None
+    _, exp = math.frexp(max_coord)
+    px_s, py_s = math.ldexp(px, -exp), math.ldexp(py, -exp)
+    dx_s, dy_s = math.ldexp(dx, -exp), math.ldexp(dy, -exp)
     for i in range(n_edges):
         ax, ay = hull[i]
         bx, by = hull[(i + 1) % n_edges]
-        ex, ey = bx - ax, by - ay
+        ax_s, ay_s = math.ldexp(ax, -exp), math.ldexp(ay, -exp)
+        bx_s, by_s = math.ldexp(bx, -exp), math.ldexp(by, -exp)
+        ex, ey = bx_s - ax_s, by_s - ay_s
         length = math.hypot(ex, ey)
-        if length <= 0.0:
+        if not math.isfinite(length) or length <= 0.0:
             return None
-        alpha = (ex * (py - ay) - ey * (px - ax)) / length
-        beta = (ex * dy - ey * dx) / length
+        ux, uy = ex / length, ey / length
+        alpha = ux * (py_s - ay_s) - uy * (px_s - ax_s)
+        beta = ux * dy_s - uy * dx_s
+        if not (math.isfinite(alpha) and math.isfinite(beta)):
+            return None
         if abs(beta) <= 1e-15:
             if alpha <= 0.0:
                 return None
         else:
             u_root = -alpha / beta
+            if not math.isfinite(u_root):
+                return None
             if beta > 0.0:
                 if u_root > u_lo:
                     u_lo = u_root
@@ -2453,7 +2549,8 @@ class Rail:
         _require_positive(f"rail[{self.name}].burst_a", self.burst_a)
         if self.burst_a < self.continuous_a:
             raise ValueError(
-                f"rail[{self.name}].burst_a ({self.burst_a}) must be >= continuous_a ({self.continuous_a})"
+                f"rail[{self.name}].burst_a ({_safe_repr(self.burst_a)}) must be >= "
+                f"continuous_a ({_safe_repr(self.continuous_a)})"
             )
         _require_int_min(f"rail[{self.name}].wire_awg", self.wire_awg, 1)
         chassis_ampacity_a(self.wire_awg)
@@ -2465,7 +2562,7 @@ class Rail:
             max_in = _require_positive(f"rail[{self.name}].max_input_v", self.max_input_v)
             if max_in <= self.voltage_v:
                 raise ValueError(
-                    f"rail[{self.name}].max_input_v ({max_in}) must be > voltage_v ({self.voltage_v})"
+                    f"rail[{self.name}].max_input_v ({max_in}) must be > voltage_v ({_safe_repr(self.voltage_v)})"
                 )
         if not isinstance(self.legs, tuple) or not all(isinstance(lg, str) for lg in self.legs):
             raise ValueError(f"rail[{self.name}].legs must be a tuple of leg names")
@@ -2497,8 +2594,8 @@ class Battery:
         if not (self.loaded_cutoff_cell_v < self.nominal_cell_v < self.full_cell_v):
             raise ValueError(
                 "battery cell voltages must satisfy loaded_cutoff_cell_v "
-                f"({self.loaded_cutoff_cell_v}) < nominal_cell_v ({self.nominal_cell_v}) < "
-                f"full_cell_v ({self.full_cell_v})"
+                f"({_safe_repr(self.loaded_cutoff_cell_v)}) < nominal_cell_v "
+                f"({_safe_repr(self.nominal_cell_v)}) < full_cell_v ({_safe_repr(self.full_cell_v)})"
             )
         _require_fraction("battery.usable_fraction", self.usable_fraction)
 
@@ -2570,7 +2667,8 @@ class Mcu:
         if not (self.pin_recommended_a <= self.pin_abs_max_a <= self.package_max_a):
             raise ValueError(
                 "mcu limits must satisfy pin_recommended_a <= pin_abs_max_a <= package_max_a "
-                f"(got {self.pin_recommended_a}, {self.pin_abs_max_a}, {self.package_max_a})"
+                f"(got {_safe_repr(self.pin_recommended_a)}, {_safe_repr(self.pin_abs_max_a)}, "
+                f"{_safe_repr(self.package_max_a)})"
             )
 
 
@@ -2599,7 +2697,7 @@ class PowerDesign:
                 raise ValueError("rail.name cannot be 'battery' (reserved for pack budget keys)")
             if norm in seen_rails:
                 raise ValueError(
-                    f"duplicate rail name {rail.name!r} (conflicts with {seen_rails[norm]!r})"
+                    f"duplicate rail name {_safe_repr(rail.name)} (conflicts with {_safe_repr(seen_rails[norm])})"
                 )
             seen_rails[norm] = rail.name
         _require_fraction("regulator_efficiency", self.regulator_efficiency)

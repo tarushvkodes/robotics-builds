@@ -1191,3 +1191,67 @@ def test_r9_spatial_modifiers_diagonal_clauses_and_discourse_dashes(
     assert frame.intent == expected_intent.value, (cmd, frame)
 
 
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        # CARBON-R9-4: conversational/narrative speech with spatial modifiers must stay UNKNOWN
+        "Did you look at the top-left graph in the report?",
+        "Take a look at the bottom-right cell of the spreadsheet",
+        "In the UK drivers turn to the left-hand lane",
+        "Look at the top-left menu to export the PDF",
+        "Look at your left-hand glove before soldering",
+        "The movie made the crowd look up-right.",
+        "He told the witness to look down-left at the floor.",
+        "Turn the top-left knob",
+    ],
+)
+def test_r10_anchored_spatial_prefix_suffix_rejects_conversational_speech(phrase: str) -> None:
+    parsed = rocky_brain.parse_voice_intent(phrase)
+    assert parsed.intent == rocky_brain.Intent.UNKNOWN, (phrase, parsed)
+    frame = rocky_brain.RockyBrain().handle_command(phrase)
+    assert frame.intent == rocky_brain.Intent.UNKNOWN.value, (phrase, frame)
+    assert frame.pan_deg == 0.0 and frame.tilt_deg == 0.0, (phrase, frame)
+
+    sleeper = rocky_brain.RockyBrain(allow_wake_on_command=True)
+    sleeper.handle_command("go to sleep")
+    s_frame = sleeper.handle_command(phrase)
+    assert s_frame.state == rocky_brain.EyeState.SLEEPING.value, (phrase, s_frame)
+    assert s_frame.sleeping_gated is True
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected_intent", "expected_angle", "expected_pan", "expected_tilt"),
+    [
+        # CARBON-R9-4 / NEON-R9-5: restored valid spatial, em-dash, degree-sign, and contrast commands
+        ("Look at the top-left-hand corner", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("All right\u2014look-left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("All right\u2013look-left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("Right now\u2014look-left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("Look-left 30\u00b0", rocky_brain.Intent.LOOK_LEFT, 30.0, -30.0, 0.0),
+        ("Look up-left 30\u00b0", rocky_brain.Intent.LOOK_UP, 30.0, 0.0, 30.0),
+        ("Look hard-right now", rocky_brain.Intent.LOOK_RIGHT, None, 45.0, 0.0),
+        ("Look at the left-hand-side", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("Look left, not right 15", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("Look not right 15, look left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("All right 15, look left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("Look left 20, not right 15", rocky_brain.Intent.LOOK_LEFT, 20.0, -20.0, 0.0),
+        ("Look left, not right 15 degrees", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+    ],
+)
+def test_r10_em_dash_degree_spatial_modifiers_and_contrast_angle_isolation(
+    cmd: str,
+    expected_intent: Any,
+    expected_angle: float | None,
+    expected_pan: float,
+    expected_tilt: float,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(cmd)
+    assert parsed.intent == expected_intent, (cmd, parsed)
+    assert parsed.requested_angle_deg == expected_angle, (cmd, parsed)
+    frame = rocky_brain.RockyBrain().handle_command(cmd)
+    assert frame.intent == expected_intent.value, (cmd, frame)
+    assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (cmd, frame)
+    assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
+
+
+

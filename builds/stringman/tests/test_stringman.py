@@ -1120,6 +1120,31 @@ def test_r9_power_line_budget_exponent_scaled_subnormal_and_underflow_guards() -
         rc.power_line_budget(1e200, supply_v=1e200, loads_w=(1e-200,), ohm_per_m=1.0, conductors=1)
 
 
+def test_r10_safe_repr_raising_container_and_numeric_subclasses() -> None:
+    # NEON-R9-7 / CARBON-R9-6 / OPUS-R9-4: raising container and numeric subclasses never escape validators
+    class _BadFloat(float):
+        def __repr__(self) -> str:
+            raise RuntimeError("boom float")
+
+    class _BadList(list):
+        def __iter__(self):
+            raise RuntimeError("boom list")
+
+    class _BadDict(dict):
+        def items(self):
+            raise RuntimeError("boom dict")
+
+    assert rc._safe_repr(_BadList([1])) == "<_BadList>"
+    assert rc._safe_repr(_BadDict({1: 2})) == "<_BadDict>"
+    with pytest.raises(ValueError, match="<_BadList>"):
+        rc.RoomSpec(length_m=_BadList([1]), width_m=3.0, height_m=2.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="<_BadDict>"):
+        rc.RoomSpec(length_m=4.0, width_m=_BadDict({1: 2}), height_m=2.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="<_BadFloat>"):
+        rc.RoomSpec(length_m=_BadFloat(999.0), width_m=3.0, height_m=2.5)
+
+
+
 
 
 

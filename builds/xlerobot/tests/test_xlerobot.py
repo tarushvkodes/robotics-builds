@@ -1007,4 +1007,52 @@ def test_r9_raising_repr_never_escapes_public_validators() -> None:
         OmniBaseGeometry(wheel_radius_m=_BadRepr())  # type: ignore[arg-type]
 
 
+def test_r10_raising_numeric_and_container_subclasses_never_escape() -> None:
+    from ..tools import omni_kinematics as ok
+
+    # OPUS-R9-4 / NEON-R9-7 / CARBON-R9-6: raising float/int/list/dict subclasses produce domain errors
+    class _BadFloat(float):
+        def __repr__(self) -> str:
+            raise RuntimeError("boom float")
+
+    class _BadInt(int):
+        def __repr__(self) -> str:
+            raise RuntimeError("boom int")
+
+    class _BadList(list):
+        def __iter__(self):
+            raise RuntimeError("boom list")
+
+    class _BadDict(dict):
+        def items(self):
+            raise RuntimeError("boom dict")
+
+    for call in (
+        lambda: ok.rpm_to_rad_s(_BadFloat(math.nan)),
+        lambda: ok.rad_s_to_rpm(_BadFloat(1e308)),
+        lambda: OmniBaseGeometry(wheel_radius_m=_BadFloat(1e-9)),
+        lambda: OmniBaseGeometry(wheel_radius_m=_BadFloat(1e6)),
+        lambda: OmniBaseGeometry(base_radius_m=_BadFloat(1e-9)),
+        lambda: OmniBaseGeometry(base_radius_m=_BadFloat(1e6)),
+        lambda: OmniBaseGeometry(max_wheel_rad_s=_BadFloat(1e7)),
+        lambda: PowerProfile("p", "d", _BadFloat(1.5), 0.1, 0.1, 5.0),
+        lambda: BatterySpec(nominal_voltage_v=_BadFloat(1000.0)),
+        lambda: BatterySpec(capacity_ah=_BadFloat(1e6)),
+        lambda: BatterySpec(bms_max_current_a=_BadFloat(1e6)),
+        lambda: BatterySpec(servo_rail_v=_BadFloat(0.5)),
+        lambda: BatterySpec(contactor_coil_w=_BadFloat(1e6)),
+        lambda: BatterySpec(usable_dod=_BadFloat(2.0)),
+    ):
+        with pytest.raises(ValueError, match="<_BadFloat>"):
+            call()
+
+    with pytest.raises(ValueError, match="<_BadInt>"):
+        BatterySpec(servo_buck_count=_BadInt(99))
+    with pytest.raises(TypeError, match="<_BadList>"):
+        ChassisTwist(_BadList([1]), 0.0, 0.0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="<_BadDict>"):
+        OmniBaseGeometry(wheel_radius_m=_BadDict({1: 2}))  # type: ignore[arg-type]
+
+
+
 

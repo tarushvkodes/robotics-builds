@@ -75,14 +75,19 @@ def _safe_repr(
         _budget = [32]
     if _seen is None:
         _seen = set()
-    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
-        digits = int(value.bit_length() * 0.30103) + 1
-        return f"<int (~{digits} digits)>"
+    if isinstance(value, int) and not isinstance(value, bool):
+        bits = int.bit_length(value)
+        if bits > 1024:
+            digits = int(bits * 0.30103) + 1
+            return f"<int (~{digits} digits)>"
     if isinstance(value, Fraction):
-        return (
-            f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
-            f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
-        )
+        try:
+            return (
+                f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
+                f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+            )
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
     if isinstance(value, (tuple, list, set, frozenset, dict)):
         obj_id = id(value)
         if obj_id in _seen or _budget[0] <= 0:
@@ -111,12 +116,14 @@ def _safe_repr(
                 items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
             if isinstance(value, tuple):
                 inner = ", ".join(items)
-                return f"({inner},)" if len(value) == 1 and items != ["..."] else f"({inner})"
+                return f"({inner},)" if len(items) == 1 and items != ["..."] else f"({inner})"
             if isinstance(value, list):
                 return "[" + ", ".join(items) + "]"
             if isinstance(value, set):
-                return "set()" if not value else "{" + ", ".join(items) + "}"
-            return "frozenset()" if not value else "frozenset({" + ", ".join(items) + "})"
+                return "set()" if not items else "{" + ", ".join(items) + "}"
+            return "frozenset()" if not items else "frozenset({" + ", ".join(items) + "})"
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
         finally:
             _seen.discard(obj_id)
     try:
@@ -291,6 +298,8 @@ def _feasible_uv_polygon(
         (1.0, -1.0, -p.servo_min_deg),
     ):
         poly = _clip_polygon_halfplane(poly, a, b, c)
+    if not all(math.isfinite(u) and math.isfinite(v) for u, v in poly):
+        return []
     return poly
 
 
@@ -302,26 +311,50 @@ def _project_pose_to_polygon(
 ) -> tuple[float, float]:
     """Return the closest feasible (flex_deg, abd_deg) inside both joint limits and servo window."""
     uv_poly = _feasible_uv_polygon(p, lateral_sign)
+    if not uv_poly:
+        raise ValueError("Feasible finger pose polygon is empty.")
     joint_poly = [(u / p.k_flex, lateral_sign * v / p.k_abd) for u, v in uv_poly]
+    if not all(math.isfinite(x) and math.isfinite(y) for x, y in joint_poly):
+        raise ValueError("Feasible joint polygon coordinates overflowed finite IEEE-754 float.")
     if len(joint_poly) == 1:
         return joint_poly[0]
+    scale = max(
+        abs(flex_deg),
+        abs(abd_deg),
+        *(max(abs(x), abs(y)) for x, y in joint_poly),
+    )
+    if scale == 0.0:
+        return joint_poly[0]
+    # Bit-exact power-of-2 scaling prevents OverflowError on squared distances for extreme gains/limits.
+    _, exp = math.frexp(scale)
+    fx = math.ldexp(flex_deg, -exp)
+    fy = math.ldexp(abd_deg, -exp)
+    scaled_poly = [(math.ldexp(x, -exp), math.ldexp(y, -exp)) for x, y in joint_poly]
     best_pt = joint_poly[0]
-    best_d2 = math.inf
+    best_dist = math.inf
     n = len(joint_poly)
     for i in range(n):
         x1, y1 = joint_poly[i]
         x2, y2 = joint_poly[(i + 1) % n]
-        dx, dy = x2 - x1, y2 - y1
-        len2 = dx * dx + dy * dy
-        if len2 <= 1e-24:
+        sx1, sy1 = scaled_poly[i]
+        sx2, sy2 = scaled_poly[(i + 1) % n]
+        dx, dy = sx2 - sx1, sy2 - sy1
+        edge_len = math.hypot(dx, dy)
+        if not math.isfinite(edge_len) or edge_len <= 1e-15:
+            scx, scy = sx1, sy1
             cx, cy = x1, y1
         else:
-            t = max(0.0, min(1.0, ((flex_deg - x1) * dx + (abd_deg - y1) * dy) / len2))
-            cx, cy = x1 + t * dx, y1 + t * dy
-        d2 = (cx - flex_deg) ** 2 + (cy - abd_deg) ** 2
-        if d2 < best_d2:
-            best_d2 = d2
+            ux, uy = dx / edge_len, dy / edge_len
+            t = max(0.0, min(1.0, ((fx - sx1) * ux + (fy - sy1) * uy) / edge_len))
+            scx, scy = sx1 + t * dx, sy1 + t * dy
+            cx = (1.0 - t) * x1 + t * x2
+            cy = (1.0 - t) * y1 + t * y2
+        dist = math.hypot(scx - fx, scy - fy)
+        if math.isfinite(dist) and dist < best_dist:
+            best_dist = dist
             best_pt = (cx, cy)
+    if not (math.isfinite(best_pt[0]) and math.isfinite(best_pt[1])):
+        raise ValueError("Projected finger pose overflowed finite IEEE-754 float.")
     return best_pt
 
 
@@ -460,9 +493,13 @@ def validate_supply_voltage(voltage_v: float) -> float:
 
 def _safe_int_str(value: int) -> str:
     """Format arbitrary-size ints safely without hitting Python's 4300-digit int-to-str limit."""
-    if value.bit_length() > 64:
-        return f"<int({value.bit_length()} bits)>"
-    return str(value)
+    bits = int.bit_length(value)
+    if bits > 64:
+        return f"<int({bits} bits)>"
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001
+        return f"<{type(value).__name__}>"
 
 
 def allocate_hand_ids(
@@ -515,7 +552,7 @@ def validate_bus_topology(
                 f"arm_sts_id {_safe_int_str(arm_id)} is outside valid Feetech bus ID range 0..{SCS_MAX_SERVO_ID}."
             )
         if arm_id in seen_arm_ids:
-            raise ValueError(f"Duplicate arm_sts_id {arm_id} in arm_sts_ids.")
+            raise ValueError(f"Duplicate arm_sts_id {_safe_int_str(arm_id)} in arm_sts_ids.")
         seen_arm_ids.add(arm_id)
         validated_arm_ids.append(arm_id)
 
@@ -552,7 +589,7 @@ def validate_bus_topology(
                         else "Use right=1..8 and left=9..16 for dual hands on one dedicated hand bus."
                     )
                     raise BusCollisionError(
-                        f"Servo ID collision on bus '{effective_bus}': ID {servo_id} "
+                        f"Servo ID collision on bus '{effective_bus}': ID {_safe_int_str(servo_id)} "
                         f"claimed by both '{owners[servo_id]}' and '{label}'. {hint}"
                     )
                 owners[servo_id] = label
@@ -564,7 +601,7 @@ def validate_bus_topology(
             if overlap:
                 raise BusCollisionError(
                     f"Bus ID collision between AmazingHand ({hand.side}) SCS0009 IDs and "
-                    f"SO-101 STS3215 IDs on shared bus '{effective_bus}': colliding IDs {overlap}. "
+                    f"SO-101 STS3215 IDs on shared bus '{effective_bus}': colliding IDs {_safe_repr(overlap)}. "
                     "Use a dedicated Waveshare driver board (~$10.60, WS-25514) for AmazingHand: "
                     "rustypot SCS and LeRobot STS cannot share an active half-duplex UART bus."
                 )
