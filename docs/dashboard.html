@@ -1,0 +1,1082 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robotics builds: matrix, costs, dependencies and order timeline</title>
+<meta name="description" content="Build matrix, cost comparison, dependency diagram, winter-break order timeline and BOM trap reference for the robotics builds repository.">
+<style>
+:root {
+  --text: #1a1d21;
+  --muted: #5b6470;
+  --line: #e3e6ea;
+  --line-strong: #c9ced5;
+  --subtle: #f6f7f9;
+  --link: #0b57d0;
+  --committed: #1f6feb;
+  --committed-fill: #eaf1fd;
+  --next: #0f766e;
+  --next-fill: #e6f3f1;
+  --tk: #475569;
+  --tk-fill: #eef1f4;
+  --study: #8a94a3;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --bad: #cf222e;
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: #fff;
+  color: var(--text);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+a { color: var(--link); text-underline-offset: 2px; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em; }
+.wrap { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
+.visually-hidden {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+.page-head { padding-top: 40px; }
+h1 { margin: 0 0 8px; font-size: 30px; line-height: 1.2; letter-spacing: -0.01em; }
+.lede { margin: 0; max-width: 68ch; color: var(--muted); font-size: 16px; }
+.facts {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 24px 0 0; border: 1px solid var(--line); border-radius: 8px;
+}
+.facts > div { min-width: 0; padding: 14px 18px; border-left: 1px solid var(--line); }
+.facts > div:first-child { border-left: 0; }
+.facts dt { color: var(--muted); font-size: 13px; }
+.facts dd { margin: 2px 0 0; font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.fact-note { display: block; margin-top: 2px; color: var(--muted); font-size: 13px; font-weight: 400; }
+.as-of { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
+.data-error {
+  margin: 16px 0 0; padding: 10px 14px; border: 1px solid #f1b6bb; border-radius: 6px;
+  background: #fff5f5; color: #8c1d26;
+}
+
+.filter {
+  position: sticky; top: 0; z-index: 10; margin-top: 28px;
+  background: #fff; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+}
+.filter .wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding-top: 10px; padding-bottom: 10px; }
+.filter-label { color: var(--muted); font-size: 13px; }
+.tier-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.tier-buttons button {
+  display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px;
+  border: 1px solid var(--line-strong); border-radius: 999px; background: #fff;
+  color: var(--text); font: inherit; font-size: 14px; line-height: 1.3; cursor: pointer;
+}
+.tier-buttons button:hover { background: var(--subtle); }
+.tier-buttons button[aria-pressed="true"] { background: var(--text); border-color: var(--text); color: #fff; }
+.tier-buttons button[aria-pressed="true"] .swatch { box-shadow: 0 0 0 1.5px #fff; }
+.jump { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0 0 0 auto; padding: 0; list-style: none; font-size: 14px; }
+
+.swatch { display: inline-block; flex: none; width: 10px; height: 10px; border-radius: 2px; }
+.swatch.committed { background: var(--committed); }
+.swatch.next { background: var(--next); }
+.swatch.tk { background: var(--tk); }
+.swatch.study { background: #fff; border: 1.5px dashed var(--study); }
+.node-key { display: inline-block; flex: none; width: 18px; height: 12px; border-radius: 3px; border: 1.5px solid; }
+.node-key.committed { background: var(--committed-fill); border-color: var(--committed); }
+.node-key.next { background: var(--next-fill); border-color: var(--next); }
+.node-key.tk { background: var(--tk-fill); border-color: var(--tk); }
+.node-key.study { background: #fff; border: 1.5px dashed var(--study); }
+
+main section { padding-top: 44px; scroll-margin-top: 60px; }
+h2 { margin: 0 0 4px; font-size: 21px; line-height: 1.3; }
+h3 { margin: 0 0 2px; font-size: 16px; line-height: 1.35; }
+.section-note { margin: 0 0 16px; max-width: 78ch; color: var(--muted); }
+.empty { margin: 8px 0; color: var(--muted); }
+.legend {
+  display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 0 0 14px; padding: 0;
+  list-style: none; color: var(--muted); font-size: 13px;
+}
+.legend li { display: inline-flex; align-items: center; gap: 7px; }
+.legend svg { flex: none; }
+
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { padding: 10px; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
+th:first-child, td:first-child { padding-left: 14px; }
+thead th {
+  border-top: 0; background: var(--subtle); color: var(--muted);
+  font-size: 13px; font-weight: 600; white-space: nowrap;
+}
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.num .sub { white-space: normal; }
+tr.group th { padding-top: 16px; background: #fff; font-size: 14px; font-weight: 650; }
+tr.group .group-title { display: inline-flex; align-items: center; gap: 8px; }
+tr.group .count { color: var(--muted); font-weight: 400; }
+.sub { display: block; margin-top: 2px; color: var(--muted); font-size: 13px; }
+.sub.bad { color: var(--bad); }
+.sub code.arg { white-space: nowrap; }
+.strong { font-weight: 600; }
+.matrix .build-cell { min-width: 200px; }
+.matrix .status-cell { min-width: 140px; }
+.matrix .cost-cell { min-width: 130px; }
+.matrix .basis-cell { min-width: 120px; }
+.matrix .watch-cell { min-width: 200px; }
+.state { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.state::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 2px; background: currentColor; }
+.state.ok { color: var(--ok); }
+.state.warn { color: var(--warn); }
+.state.bad { color: var(--bad); }
+details summary { cursor: pointer; }
+details p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+
+.chart-block { margin-top: 22px; }
+.chart-block .sub { margin: 0 0 8px; }
+.chart-scroll, .timeline-wrap { overflow-x: auto; }
+.chart-scroll svg, .timeline-wrap svg { display: block; width: 100%; min-width: 720px; height: auto; }
+svg text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+.t-label { font-size: 13px; font-weight: 600; fill: var(--text); }
+.t-value { font-size: 13px; fill: var(--text); }
+.t-small { font-size: 12px; fill: var(--muted); }
+#timeline-svg .t-small { paint-order: stroke; stroke: #fff; stroke-width: 3px; stroke-linejoin: round; }
+.t-head { font-size: 13px; font-weight: 650; fill: var(--text); }
+.t-ok { fill: var(--ok); }
+.t-warn { fill: var(--warn); }
+.t-bad { fill: var(--bad); }
+
+.dag-wrap { overflow-x: auto; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.dag-wrap svg { display: block; width: 100%; min-width: 760px; height: auto; }
+.dag .node rect { stroke-width: 1.25; }
+.dag .node.committed rect { fill: var(--committed-fill); stroke: var(--committed); }
+.dag .node.next rect { fill: var(--next-fill); stroke: var(--next); }
+.dag .node.tk rect { fill: var(--tk-fill); stroke: var(--tk); }
+.dag .node.study rect { fill: #fff; stroke: var(--study); stroke-dasharray: 5 4; }
+.dag a:hover rect, .dag a:focus-visible rect { stroke-width: 2.5; }
+.dag .node-name { font-size: 14px; font-weight: 600; fill: var(--text); }
+.dag .node-sub { font-size: 12px; fill: var(--muted); }
+.dag .edge path { fill: none; stroke: #8a94a3; stroke-width: 1.5; }
+.dag .dim { opacity: 0.22; }
+
+.table-title { margin-top: 32px; }
+.trap-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; margin: 0 0 12px; }
+.trap-tools input[type="search"] {
+  width: 320px; max-width: 100%; padding: 7px 10px; border: 1px solid var(--line-strong);
+  border-radius: 6px; font: inherit; font-size: 14px;
+}
+.trap-tools label { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
+.trap-count { margin: 0 0 0 auto; color: var(--muted); font-size: 13px; }
+.pill {
+  display: inline-block; margin-top: 4px; padding: 0 6px; border: 1px solid #f1b6bb; border-radius: 4px;
+  background: #fff5f5; color: #a40e26; font-size: 12px; line-height: 1.6; white-space: nowrap;
+}
+.traps .trap-text { min-width: 280px; }
+
+footer { margin-top: 56px; padding-top: 20px; padding-bottom: 40px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+footer p { margin: 0 0 6px; max-width: 92ch; }
+
+@media (max-width: 860px) {
+  .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .facts > div:nth-child(3) { border-left: 0; }
+  .facts > div:nth-child(n+3) { border-top: 1px solid var(--line); }
+  .jump { display: none; }
+}
+@media (max-width: 480px) {
+  .wrap { padding: 0 16px; }
+  h1 { font-size: 26px; }
+  .facts { grid-template-columns: 1fr; }
+  .facts > div { border-left: 0; }
+  .facts > div + div { border-top: 1px solid var(--line); }
+}
+</style>
+</head>
+<body>
+<header class="page-head wrap">
+  <h1>Robotics builds</h1>
+  <p class="lede">Open-source builds, Total Kinematics designs and the study notes behind them. Nothing here has been bought or built; every price comes from a bill of materials.</p>
+  <dl class="facts">
+    <div><dt>Parts in hand by</dt><dd id="fact-deadline">Dec 17, 2026</dd></div>
+    <div><dt>Build window</dt><dd id="fact-window">Dec 17 to Jan 11</dd></div>
+    <div><dt>Ordered together</dt><dd id="fact-together">Needs JavaScript</dd></div>
+    <div><dt>Bought one at a time</dt><dd id="fact-alone">Needs JavaScript</dd></div>
+  </dl>
+  <p class="as-of" id="as-of" hidden></p>
+  <p class="data-error" id="data-error" hidden>Part of the data on this page could not be read. Run <code>python3 tools/sync_docs.py</code> to regenerate it.</p>
+</header>
+
+<nav class="filter" aria-label="Filter by tier">
+  <div class="wrap">
+    <span class="filter-label" id="filter-label">Show</span>
+    <div class="tier-buttons" role="group" aria-labelledby="filter-label">
+      <button type="button" data-tier="all" aria-pressed="true">All</button>
+      <button type="button" data-tier="committed" aria-pressed="false"><span class="swatch committed" aria-hidden="true"></span>Committed</button>
+      <button type="button" data-tier="tk" aria-pressed="false"><span class="swatch tk" aria-hidden="true"></span>Total Kinematics</button>
+      <button type="button" data-tier="next" aria-pressed="false"><span class="swatch next" aria-hidden="true"></span>Next tier</button>
+      <button type="button" data-tier="study" aria-pressed="false"><span class="swatch study" aria-hidden="true"></span>Study</button>
+    </div>
+    <ul class="jump">
+      <li><a href="#matrix">Matrix</a></li>
+      <li><a href="#costs">Costs</a></li>
+      <li><a href="#dag">Dependencies</a></li>
+      <li><a href="#timeline">Timeline</a></li>
+      <li><a href="#traps">Traps</a></li>
+    </ul>
+  </div>
+</nav>
+
+<main class="wrap">
+  <noscript><p class="data-error">The matrix, charts, timeline and trap list need JavaScript. The dependency diagram works without it.</p></noscript>
+
+  <section id="matrix" aria-labelledby="matrix-title">
+    <h2 id="matrix-title">Build matrix</h2>
+    <p class="section-note">Costs are each build's bill of materials. A build that reuses parts from an earlier build also shows what it would cost bought alone.</p>
+    <div class="table-wrap">
+      <table class="matrix" id="matrix-table">
+        <thead>
+          <tr>
+            <th scope="col">Build</th>
+            <th scope="col">Status</th>
+            <th scope="col" class="num">Cost</th>
+            <th scope="col">Builds on</th>
+            <th scope="col">Watch out for</th>
+            <th scope="col">Tool</th>
+          </tr>
+        </thead>
+      </table>
+    </div>
+  </section>
+
+  <section id="costs" aria-labelledby="costs-title">
+    <h2 id="costs-title">Cost comparison</h2>
+    <p class="section-note">Open-source builds and Total Kinematics designs are drawn on separate scales.</p>
+    <ul class="legend">
+      <li><svg width="24" height="12" aria-hidden="true"><rect width="8" height="12" fill="#1f6feb"/><rect x="8" width="8" height="12" fill="#0f766e"/><rect x="16" width="8" height="12" fill="#475569"/></svg>Bill of materials, colored by tier</li>
+      <li><svg width="24" height="12" aria-hidden="true"><rect width="12" height="12" fill="#b9d0fa"/><rect x="12" width="12" height="12" fill="#a9d6d1"/></svg>Reused parts, bought again if the build is ordered alone</li>
+      <li><svg width="24" height="12" aria-hidden="true"><rect y="3" width="24" height="6" rx="1" fill="#c3c9d2"/></svg>Kit price, budget or all-in estimate, for comparison</li>
+    </ul>
+    <div class="chart-block" id="chart-builds-block">
+      <h3>Open-source builds</h3>
+      <p class="sub">The parts this repository plans to order.</p>
+      <div class="chart-scroll"><svg id="chart-builds" role="img" aria-label="Bill of materials cost per open-source build"></svg></div>
+    </div>
+    <div class="chart-block" id="chart-designs-block">
+      <h3>Total Kinematics designs</h3>
+      <p class="sub">Design BOMs kept in each design's own repository. They are not on this order list.</p>
+      <div class="chart-scroll"><svg id="chart-designs" role="img" aria-label="Design BOM cost per Total Kinematics design"></svg></div>
+    </div>
+    <p class="empty" id="costs-empty" hidden></p>
+  </section>
+
+  <section id="dag" aria-labelledby="dag-heading">
+    <h2 id="dag-heading">How the builds connect</h2>
+    <p class="section-note">Arrows show what each build hands on: hardware it carries over or what it proves first. Shared hand tools are left out. Select a box to open its guide; hover an arrow for the reason.</p>
+    <div class="dag-wrap">
+      <svg class="dag" id="dag-svg" viewBox="0 0 960 380" role="group" aria-labelledby="dag-title" aria-describedby="dag-desc">
+        <title id="dag-title">Dependency diagram</title>
+        <desc id="dag-desc">SO-101 arms feed AmazingHand, XLeRobot and TK1. Stringman feeds TK1 and dog1. The sim-first playbook feeds TK1, Hexapods and dog1. AmazingHand and glove1 feed hand1. Rocky desk stands alone.</desc>
+        <defs>
+          <marker id="dag-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#8a94a3"/>
+          </marker>
+        </defs>
+        <g class="edges">
+          <g class="edge" data-tiers="committed next"><title>Both SO-101 arms ride on the XLeRobot cart</title><path d="M206,114 L384,114" marker-end="url(#dag-arrow)"/></g>
+          <g class="edge" data-tiers="committed"><title>AmazingHand mounts on the SO-101 wrist and reuses its driver board and 5 V supply</title><path d="M206,102 C290,102 300,38 384,38" marker-end="url(#dag-arrow)"/></g>
+          <g class="edge" data-tiers="committed tk"><title>SO-101 grippers become the hands of TK1, on the same STS3215 servo stack</title><path d="M206,126 C290,126 300,178 385,178 L753,178" marker-end="url(#dag-arrow)"/></g>
+          <g class="edge" data-tiers="committed tk"><title>Stringman proves LeRobot plus MCP agent control before TK1 uses the same setup</title><path d="M206,190 L753,190" marker-end="url(#dag-arrow)"/></g>
+          <g class="edge" data-tiers="committed tk"><title>Stringman's FOC motor, MuJoCo and 28 N brake lessons carry into dog1</title><path d="M206,204 C290,204 300,310 385,310 L575,310 C640,310 680,356 753,356" marker-end="url(#dag-arrow)"/></g>
+          <g class="edge" data-tiers="study tk"><title>Whole-body and contact simulation for TK1 before any hardware</title><path d="M575,254 C660,254 670,204 753,204" marker-end="url(#dag-arrow)"/></g>
+          <g class="edge" data-tiers="study next"><title>The playbook's BenchTwin-style pre-flight fits the hexapod's PWM servos</title><path d="M575,266 L753,266" marker-end="url(#dag-arrow)"/></g>
+          <g class="edge" data-tiers="study tk"><title>dog1 learns to walk in MuJoCo before the motor order comes off hold</title><path d="M575,278 C640,278 680,326 753,326" marker-end="url(#dag-arrow)"/></g>
+          <g class="edge" data-tiers="committed tk"><title>The AmazingHand in-palm linkage is the contrast case for the remote tendons of hand1</title><path d="M575,38 L753,38" marker-end="url(#dag-arrow)"/></g>
+          <g class="edge" data-tiers="tk"><title>glove1 teleoperates hand1 joint by joint once its CAD holds clear</title><path d="M849,88 L849,65" marker-end="url(#dag-arrow)"/></g>
+        </g>
+        <g class="nodes">
+          <a href="../builds/so-101/SO101-BUILD.md"><g class="node committed" data-tier="committed"><rect x="16" y="88" width="190" height="52" rx="6"/><text class="node-name" x="28" y="110">SO-101 arms</text><text class="node-sub" x="28" y="128">Leader + follower pair</text></g></a>
+          <a href="../builds/stringman/STRINGMAN-BUILD.md"><g class="node committed" data-tier="committed"><rect x="16" y="164" width="190" height="52" rx="6"/><text class="node-name" x="28" y="186">Stringman</text><text class="node-sub" x="28" y="204">Room-scale LeRobot + MCP</text></g></a>
+          <a href="../builds/rocky-desk/ROCKY-BUILD.md"><g class="node next" data-tier="next"><rect x="16" y="316" width="190" height="52" rx="6"/><text class="node-name" x="28" y="338">Rocky desk</text><text class="node-sub" x="28" y="356">ESP32 face, voice, camera</text></g></a>
+          <a href="../builds/amazinghand/BUILD_GUIDE.md"><g class="node committed" data-tier="committed"><rect x="385" y="12" width="190" height="52" rx="6"/><text class="node-name" x="397" y="34">AmazingHand</text><text class="node-sub" x="397" y="52">Mounts on the SO-101 wrist</text></g></a>
+          <a href="../builds/xlerobot/XLEROBOT-BUILD.md"><g class="node next" data-tier="next"><rect x="385" y="88" width="190" height="52" rx="6"/><text class="node-name" x="397" y="110">XLeRobot</text><text class="node-sub" x="397" y="128">Both SO-101 arms on a cart</text></g></a>
+          <a href="../study/SIM_FIRST_PLAYBOOK.md"><g class="node study" data-tier="study"><rect x="385" y="240" width="190" height="52" rx="6"/><text class="node-name" x="397" y="262">Sim-first playbook</text><text class="node-sub" x="397" y="280">MuJoCo, Steel, BenchTwin</text></g></a>
+          <a href="../study/TOTAL_KINEMATICS_PORTFOLIO.md"><g class="node tk" data-tier="tk"><rect x="754" y="12" width="190" height="52" rx="6"/><text class="node-name" x="766" y="34">hand1</text><text class="node-sub" x="766" y="52">18-DOF tendon hand</text></g></a>
+          <a href="../study/TOTAL_KINEMATICS_PORTFOLIO.md"><g class="node tk" data-tier="tk"><rect x="754" y="88" width="190" height="52" rx="6"/><text class="node-name" x="766" y="110">glove1</text><text class="node-sub" x="766" y="128">Teleop glove for hand1</text></g></a>
+          <a href="../study/TOTAL_KINEMATICS_PORTFOLIO.md"><g class="node tk" data-tier="tk"><rect x="754" y="164" width="190" height="52" rx="6"/><text class="node-name" x="766" y="186">TK1</text><text class="node-sub" x="766" y="204">1.12 m humanoid</text></g></a>
+          <a href="../builds/hexapods/HEXAPOD-GUIDE.md"><g class="node next" data-tier="next"><rect x="754" y="240" width="190" height="52" rx="6"/><text class="node-name" x="766" y="262">Hexapods</text><text class="node-sub" x="766" y="280">18-DOF MG996R walker</text></g></a>
+          <a href="../study/TOTAL_KINEMATICS_PORTFOLIO.md"><g class="node tk" data-tier="tk"><rect x="754" y="316" width="190" height="52" rx="6"/><text class="node-name" x="766" y="338">dog1</text><text class="node-sub" x="766" y="356">12-DOF quadruped</text></g></a>
+        </g>
+      </svg>
+    </div>
+    <ul class="legend" style="margin-top: 12px">
+      <li><span class="node-key committed" aria-hidden="true"></span>Committed</li>
+      <li><span class="node-key tk" aria-hidden="true"></span>Total Kinematics</li>
+      <li><span class="node-key next" aria-hidden="true"></span>Next tier</li>
+      <li><span class="node-key study" aria-hidden="true"></span>Study notes</li>
+    </ul>
+  </section>
+
+  <section id="timeline" aria-labelledby="timeline-title">
+    <h2 id="timeline-title">Winter-break order timeline</h2>
+    <p class="section-note" id="timeline-note">Parts need to be in hand when the build window at home in Virginia opens. Each bar starts today and runs for the longest shipping time in that build's BOM.</p>
+    <ul class="legend">
+      <li><svg width="14" height="14" aria-hidden="true"><path d="M7,1 L13,7 L7,13 L1,7 z" fill="#1a1d21"/></svg>Last day to order</li>
+      <li><svg width="22" height="10" aria-hidden="true"><rect width="22" height="10" rx="2" fill="#1a7f37"/></svg>Arrives before the break</li>
+      <li><svg width="22" height="10" aria-hidden="true"><rect width="22" height="10" rx="2" fill="#d4a72c"/></svg>Arrives during the break</li>
+      <li><svg width="22" height="10" aria-hidden="true"><rect width="22" height="10" rx="2" fill="#cf222e"/></svg>Arrives after the break</li>
+      <li><svg width="22" height="12" aria-hidden="true"><rect x="0.5" y="0.5" width="21" height="11" fill="#eef3fb" stroke="#c9d6ea"/></svg>Winter break</li>
+      <li><svg width="10" height="14" aria-hidden="true"><path d="M5,0 L5,14" stroke="#1a1d21" stroke-width="1.5" stroke-dasharray="3 2"/></svg>Today</li>
+    </ul>
+    <div class="timeline-wrap"><svg id="timeline-svg" role="img" aria-label="Order timeline"></svg></div>
+
+    <h3 class="table-title">Order waves</h3>
+    <p class="section-note">All builds ordered together. A part that two builds share is bought once.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Wave</th>
+            <th scope="col">Vendors</th>
+            <th scope="col" class="num">Lines</th>
+            <th scope="col" class="num">Cost</th>
+            <th scope="col" class="num">Longest lead</th>
+            <th scope="col">Order by</th>
+            <th scope="col">If ordered today</th>
+          </tr>
+        </thead>
+        <tbody id="waves-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="traps" aria-labelledby="traps-title">
+    <h2 id="traps-title">BOM trap reference</h2>
+    <p class="section-note">Every BOM line with a trap warning: the variant, voltage or vendor mistake to avoid when ordering. High-risk parts must carry one.</p>
+    <div class="trap-tools">
+      <label for="trap-search" class="visually-hidden">Search traps</label>
+      <input type="search" id="trap-search" placeholder="Part, build or warning" autocomplete="off">
+      <label><input type="checkbox" id="trap-risk"> High-risk parts only</label>
+      <p class="trap-count" id="trap-count" aria-live="polite"></p>
+    </div>
+    <div class="table-wrap" id="trap-table-wrap">
+      <table class="traps">
+        <thead>
+          <tr>
+            <th scope="col">Build</th>
+            <th scope="col">Part</th>
+            <th scope="col">Trap</th>
+          </tr>
+        </thead>
+        <tbody id="trap-body"></tbody>
+      </table>
+    </div>
+    <p class="empty" id="trap-empty" hidden></p>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>Prices and lead times come from each build's bom.csv. After editing a BOM, run <code>python3 tools/sync_docs.py</code> to refresh this page and the README matrix.</p>
+  <p>Total Kinematics figures come from the <a href="../study/TOTAL_KINEMATICS_PORTFOLIO.md">portfolio ledger</a>, as of Dec 8, 2026. See also the <a href="../README.md">README</a> and the <a href="../ROADMAP.md">roadmap</a>.</p>
+</footer>
+
+<script type="application/json" id="portfolio-data">
+{"schema":1,
+"designs":[
+{"slug":"tk1","name":"TK1 humanoid","short":"TK1","tier":"tk","sequence":7,"role":"1.12 m modular humanoid with SO-101 grippers as hands and an MCP server","status":"Design complete and verified in sim; nothing built","cost_usd":"9535.00","cost_note":"Parts only","compare":[{"label":"All-in estimate","usd":"13076.00"}],"builds_on":["so-101","stringman","sim-first"],"watch":"Sim models foot contact only, so a workshop hoist is mandatory; hip_roll needs 13.28 Nm cyclic against the RS03's 13.00 Nm standstill","doc":"study/TOTAL_KINEMATICS_PORTFOLIO.md"},
+{"slug":"hand1","name":"hand1 tendon hand","short":"hand1","tier":"tk","sequence":8,"role":"18-DOF tendon-driven hand and forearm in PETG with 95A TPU grip pads","status":"Design complete and verified in CAD and host sim; nothing built","cost_usd":"529.48","cost_note":"Design BOM","compare":[{"label":"Ceiling","usd":"600.00","limit":true}],"builds_on":["amazinghand","glove1"],"watch":"No position or current sensors yet; the 295 N wrist tendon crimp pull-test has not been run on hardware","doc":"study/TOTAL_KINEMATICS_PORTFOLIO.md"},
+{"slug":"glove1","name":"glove1 teleop glove","short":"glove1","tier":"tk","sequence":9,"role":"13-DOF hand exoskeleton that records demos and teleoperates hand1","status":"On print and powered-wear hold since the Dec 7 audit","cost_usd":"668.78","cost_note":"Design BOM","compare":[{"label":"Ceiling","usd":"800.00","limit":true}],"builds_on":[],"watch":"Four CAD blockers: 188 to 476 MPa carriage stress, 0.00 mm rack clearance, 11 of 13 pockets missing XL330 cable cutouts, and a stand-in hand","doc":"study/TOTAL_KINEMATICS_PORTFOLIO.md"},
+{"slug":"dog1","name":"dog1 quadruped","short":"dog1","tier":"tk","sequence":10,"role":"12-DOF coaxial five-bar quadruped with PET-CF capstan drives","status":"Design complete in CAD and sim; MAD motor order on hold since Dec 7","cost_usd":"2370.53","cost_note":"Design BOM, counting the Pi 4 already owned","compare":[{"label":"Budget","usd":"2200.00","limit":true}],"builds_on":["stringman","sim-first"],"watch":"The MAD motors need a 5 mm longer shaft (D36), and the XDrive mount clashes on 10 of 12 boards","doc":"study/TOTAL_KINEMATICS_PORTFOLIO.md"}],
+"study":[
+{"slug":"sim-first","name":"Sim-first playbook","short":"Sim-first playbook","tier":"study","sequence":11,"role":"MuJoCo, Steel 0.3.0 and BenchTwin, run before any hardware is bought","status":"Reference notes","feeds":["tk1","dog1","hexapods"],"watch":"BenchTwin does not model Feetech bus servos, so it cannot pre-flight the SO-101 stack","doc":"study/SIM_FIRST_PLAYBOOK.md"},
+{"slug":"architectures","name":"Architectures and lightweighting","short":"Architectures","tier":"study","sequence":12,"role":"Roboto Origin, a 7-DOF arm study, Cocobot capstans and K12 lightweighting","status":"Reference notes","feeds":["tk1","dog1"],"watch":"Every K12 mass and endurance gain is a simulation result; real thrust is unmeasured","doc":"study/ARCHITECTURES_AND_LIGHTWEIGHTING.md"},
+{"slug":"portfolio","name":"Total Kinematics portfolio","short":"Portfolio ledger","tier":"study","sequence":13,"role":"Designs, reuse bridges, sponsorship ledger and execution gates","status":"Ledger as of Dec 8, 2026","feeds":["tk1","hand1","glove1","dog1"],"watch":"No reply from Bambu by about Dec 19 means printer request #6702 is declined","doc":"study/TOTAL_KINEMATICS_PORTFOLIO.md"}],
+"milestones":[
+{"date":"2026-12-05","label":"Bambu application #6702 sent"},
+{"date":"2026-12-07","label":"MAD order on hold, PCBWay offer"},
+{"date":"2026-12-19","label":"Bambu reply cutoff, about two weeks"},
+{"date":"2026-12-20","label":"Owen Hall move-out"}]}
+</script>
+<script type="application/json" id="bom-data">
+{"schema":1,
+"deadline":"2026-12-17",
+"window_end":"2027-01-11",
+"builds":[
+{"slug":"so-101","name":"SO-101 leader + follower arms","short":"SO-101","tier":"committed","sequence":1,"guide":"builds/so-101/SO101-BUILD.md","tool":"builds/so-101/tools/verify_servos.py","run":"python3 builds/so-101/tools/verify_servos.py --checklist","key_trap":"STS3215 variants: 7x C001, 2x C044, 3x C046, all 7.4 V; never the 12 V C047","role":"LeRobot teleop and ACT training rig; the hand, the cart and TK1 all plug into it","status":"not yet ordered","listed_usd":"348.18","carryover_usd":"0.00","standalone_usd":"348.18","lines":10,"purchase_lines":10,"carryover_lines":0,"max_lead_days":10,"long_lead_usd":"0.00","compare":[{"label":"Official BOM","usd":"229.88"},{"label":"WowRobo kit","usd":"259.00"}],"depends_on":[]},
+{"slug":"stringman","name":"Stringman cable robot","short":"Stringman","tier":"committed","sequence":2,"guide":"builds/stringman/STRINGMAN-BUILD.md","tool":"builds/stringman/tools/room_calculator.py","run":"python3 builds/stringman/tools/room_calculator.py --length 4.27 --width 3.66 --height 2.44 --report","key_trap":"Buy the 4x DM-H6215 through the BOM's Foxtech link (~$61, not ~$91 each); anchors need wall studs","role":"Room-scale LeRobot and MCP robot; the Virginia winter-break build","status":"not yet ordered","listed_usd":"634.05","carryover_usd":"5.99","standalone_usd":"640.04","lines":15,"purchase_lines":14,"carryover_lines":1,"max_lead_days":21,"long_lead_usd":"360.67","compare":[{"label":"DIY kit (out of stock)","usd":"655.00"},{"label":"Assembled","usd":"965.00"}],"depends_on":["so-101"]},
+{"slug":"amazinghand","name":"AmazingHand","short":"AmazingHand","tier":"committed","sequence":3,"guide":"builds/amazinghand/BUILD_GUIDE.md","tool":"builds/amazinghand/tools/so101_hand_bridge.py","run":"python3 builds/amazinghand/tools/so101_hand_bridge.py --demo","key_trap":"SCS0009 single-axis C001 only (not C013); 5 V class, never a 12 V rail; unique IDs per hand","role":"8-DOF hand for the SO-101 wrist; reuses the arm's driver board and 5 V supply","status":"not yet ordered","listed_usd":"134.39","carryover_usd":"20.60","standalone_usd":"154.99","lines":13,"purchase_lines":11,"carryover_lines":2,"max_lead_days":14,"long_lead_usd":"3.60","compare":[{"label":"Seeed right-hand kit","usd":"99.00"}],"depends_on":["so-101"]},
+{"slug":"xlerobot","name":"XLeRobot mobile manipulator","short":"XLeRobot","tier":"next","sequence":4,"guide":"builds/xlerobot/XLEROBOT-BUILD.md","tool":"builds/xlerobot/tools/omni_kinematics.py","run":"python3 builds/xlerobot/tools/omni_kinematics.py --demo","key_trap":"12 V LiFePO4 reaches the servos only through the 15 A fuse, the E-stop and two locked 7.4 V bucks; never straight to a servo board","role":"Phase two of the SO-101 pair: both arms on an IKEA RASKOG cart with omni wheels","status":"not yet ordered","listed_usd":"523.55","carryover_usd":"348.18","standalone_usd":"871.73","lines":17,"purchase_lines":16,"carryover_lines":1,"max_lead_days":10,"long_lead_usd":"0.00","compare":[{"label":"Upstream headline","usd":"660.00"}],"depends_on":["so-101"]},
+{"slug":"rocky-desk","name":"Rocky desk companion","short":"Rocky desk","tier":"next","sequence":5,"guide":"builds/rocky-desk/ROCKY-BUILD.md","tool":"builds/rocky-desk/host/rocky_brain.py","run":"python3 builds/rocky-desk/host/rocky_brain.py --demo","key_trap":"ESP32-S3 N16R8: GPIO35-37 belong to the PSRAM; the INMP441 mic is 3.3 V only","role":"ESP32 face, voice and camera; the cheapest and fastest build on the list","status":"not yet ordered","listed_usd":"75.52","carryover_usd":"0.00","standalone_usd":"75.52","lines":11,"purchase_lines":11,"carryover_lines":0,"max_lead_days":5,"long_lead_usd":"0.00","compare":[],"depends_on":[]},
+{"slug":"hexapods","name":"Hexapods","short":"Hexapods","tier":"next","sequence":6,"guide":"builds/hexapods/HEXAPOD-GUIDE.md","tool":"builds/hexapods/tools/hexapod_sim.py","run":"python3 builds/hexapods/tools/hexapod_sim.py --gait tripod --preflight","key_trap":"18x MG996R can stall-draw about 45 A: one 10 A 6 V UBEC per side, never straight off the 2S pack","role":"18-DOF MG996R walker, simulated in hexapod_sim.py before any servo is bought","status":"not yet ordered","listed_usd":"544.26","carryover_usd":"5.99","standalone_usd":"550.25","lines":26,"purchase_lines":25,"carryover_lines":1,"max_lead_days":7,"long_lead_usd":"0.00","compare":[],"depends_on":["so-101"]}],
+"waves":[
+{"wave":1,"title":"Long lead, 14+ days: order first","lines":9,"usd":"364.27","max_lead_days":21,"order_by":"2026-11-26","vendors":["AliExpress","Foxtech"],"reused":0},
+{"wave":2,"title":"US retail and short lead","lines":73,"usd":"1895.68","max_lead_days":12,"order_by":"2026-12-05","vendors":["Adafruit","AI-Thinker","Amazon","Amazon or local tackle shop","Arduino Store","Bambu Lab","CanaKit","Elegoo","Espressif","eSUN","igus Direct","IKEA","Neufangled Robotics","Raspberry Pi approved reseller","Seeed Studio","TowerPro","US Retail","Waveshare"],"reused":0},
+{"wave":3,"title":"Local pickup and carry-overs","lines":0,"usd":"0.00","max_lead_days":0,"order_by":null,"vendors":[],"reused":5}],
+"totals":{"listed_usd":"2259.95","standalone_usd":"2640.71","cash_out_usd":"2259.95","savings_usd":"380.76"},
+"traps":[
+{"build":"so-101","id":"SO101-ACT-01","item":"Feetech STS3215-C001 Smart Bus Servo (7.4V, 1/345, Follower J1-J6 + Leader J2)","part_number":"STS3215-C001","high_risk":["STS3215"],"warning":"DO NOT BUY 12V C047; must be 7.4V C001 (1/345); skip vague Amazon listings that omit variant code; Leader J2 (shoulder_lift) gets C001 per upstream so101.mdx"},
+{"build":"so-101","id":"SO101-ACT-02","item":"Feetech STS3215-C044 Smart Bus Servo (7.4V, 1/191, Leader J1 + J3)","part_number":"STS3215-C044 (Seeed 101090141)","high_risk":["STS3215"],"warning":"DO NOT BUY 12V C047 or 1/345 C001; must be 7.4V C044 (1/191) Seeed SKU 101090141; Leader J1 (shoulder_pan) + J3 (elbow_flex) per upstream so101.mdx"},
+{"build":"so-101","id":"SO101-ACT-03","item":"Feetech STS3215-C046 Smart Bus Servo (7.4V, 1/147, Leader J4-J6)","part_number":"STS3215-C046 (Seeed 101090142)","high_risk":["STS3215"],"warning":"DO NOT BUY 12V C047 or 1/345 C001; must be 7.4V C046 (1/147) Seeed SKU 101090142; never trust unverified Amazon listings"},
+{"build":"so-101","id":"SO101-ELC-01","item":"Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter A)","part_number":"WS-25514","high_risk":[],"warning":"1 per arm; verify board jumper is in USB mode before macOS port detection"},
+{"build":"so-101","id":"SO101-PWR-01","item":"5V 5A DC Power Supply (5.5x2.1mm center-positive barrel)","part_number":"PSU-5V-5A-5521","high_risk":[],"warning":"MUST BE 5V (NEVER 12V) for 7.4V STS3215 SO-101 build and downstream 6V-class AmazingHand SCS0009 reuse"},
+{"build":"so-101","id":"SO101-WIR-01","item":"USB-C Data Cable (1 m, data-capable, 1 per controller board)","part_number":"USBC-DATA-1M","high_risk":[],"warning":"Charge-only USB-C cables will fail to enumerate /dev/tty.usbmodem\u002a on macOS; must carry USB data lines"},
+{"build":"so-101","id":"SO101-HRD-01","item":"Table C-Clamps (4-pack, 2 per arm base)","part_number":"CLAMP-C-4PK","high_risk":[],"warning":"Unclamped bases tip or walk during teleop and corrupt zero calibration"},
+{"build":"so-101","id":"SO101-TLS-01","item":"Precision Phillips Screwdriver Set (PH00/PH0/PH1)","part_number":"TOOL-PH-SET","high_risk":[],"warning":"Use snug PH0/PH1 tips when self-tapping servo screws into PLA+ so M2/M3 heads do not strip"},
+{"build":"so-101","id":"SO101-FIL-01","item":"PLA+ Filament 1.75 mm (1 kg spool; ~780-900 g used for pair)","part_number":"PLA-PLUS-1KG","high_risk":[],"warning":"Not in official $229.88 BOM; run mandatory STL/Gauges 24.700 mm fit check before 32-40 hr pair print"},
+{"build":"so-101","id":"SO101-VIS-01","item":"1080p USB UVC Webcam (30 fps, plug-and-play macOS AVFoundation)","part_number":"UVC-CAM-1080P","high_risk":[],"warning":"Not in official $229.88 BOM but mandatory for vision-guided ACT policy training; must be standard UVC"},
+{"build":"stringman","id":"SM-01","item":"Damiao DM-H6215 brushless hub motor with built-in FOC driver (one per anchor spool)","part_number":"DM-H6215","high_risk":["DM-H6215"],"warning":"Use the BOM's Foxtech link: $61 each = $244 vs ~$91 each bought singly elsewhere (+$120 trap)"},
+{"build":"stringman","id":"SM-02","item":"Neufangled custom PCBs and twisted power-line wires set (Arpeggio revision)","part_number":"Arpeggio PCB + wires set","high_risk":[],"warning":"Arpeggio revision only; pilot-revision boards and docs include a BNO085 IMU that Arpeggio dropped"},
+{"build":"stringman","id":"SM-03","item":"Raspberry Pi 3 Model A+ (one per motorized anchor)","part_number":"Raspberry Pi 3 Model A+","high_risk":[],"warning":"3 Model A+ footprint; a 3B+ is a larger board and not the Arpeggio spec"},
+{"build":"stringman","id":"SM-04","item":"Raspberry Pi Zero 2 W (gripper computer)","part_number":"Raspberry Pi Zero 2 W","high_risk":[],"warning":"Zero 2 W (quad-core); not the original single-core Zero W"},
+{"build":"stringman","id":"SM-05","item":"Camera set: 2x Raspberry Pi Camera Module 3 (anchor 1080p AprilTag tracking) + 1x Camera Module 3 Wide (gripper)","part_number":"SC0872 x2 + SC0874 x1","high_risk":[],"warning":"The gripper camera must be the Wide; the Zero 2 W needs a 22-pin mini camera cable"},
+{"build":"stringman","id":"SM-06","item":"Feetech STS3215 serial-bus servo (gripper fingers and wrist)","part_number":"STS3215 (variant per BOM)","high_risk":["STS3215"],"warning":"Match the BOM's exact STS3215 variant (voltage and gear ratio); do not pull SO-101 C001/C044/C046 spares unchecked"},
+{"build":"stringman","id":"SM-07","item":"24 V 5 A power supply (one per motorized anchor)","part_number":"24V 5A PSU","high_risk":[],"warning":"24 V 5 A, never a 12 V brick; pick the US plug at checkout"},
+{"build":"stringman","id":"SM-08","item":"microSD card (2 anchor Pis + 1 gripper Pi)","part_number":"microSD (per BOM)","high_risk":[],"warning":"Name-brand card from the brand's own storefront; counterfeits corrupt under write load"},
+{"build":"stringman","id":"SM-09","item":"Slip ring, 2 circuits, 5 A (power-line spool)","part_number":"SRC-22-0205A class","high_risk":[],"warning":"Buy the BOM's exact ring so it fits the spool pocket; any 2-circuit ring will not do"},
+{"build":"stringman","id":"SM-10","item":"VL53L1X laser time-of-flight rangefinder module (gripper)","part_number":"TOF400C (VL53L1X)","high_risk":[],"warning":"VL53L1X 4 m class; not the VL53L0X 2 m part"},
+{"build":"stringman","id":"SM-12","item":"Braided fishing line spool (three structural lines)","part_number":"Braid, lb test per BOM","high_risk":[],"warning":"Braid, not monofilament: mono stretches and corrupts line-length positioning"},
+{"build":"stringman","id":"SM-13","item":"PETG filament, 1 kg (anchors, spools, gripper body)","part_number":"PETG 1 kg","high_risk":[],"warning":"PETG, not PLA: PLA creeps under constant line tension"},
+{"build":"stringman","id":"SM-14","item":"Small hardware: 624ZZ and 10x15x4 bearings, M2/M2.5/M3 screws, carabiners, 30 mm fan, 10 mm carbon tube, 8 cm Pi Zero camera ribbon","part_number":"Kit per BOM","high_risk":[],"warning":"Anchors go into wood studs with wood screws; never drywall anchors"},
+{"build":"stringman","id":"SM-15","item":"Precision screwdriver set (PH00/PH0/PH1) carried over from the SO-101 build","part_number":"TOOL-PH-SET","high_risk":[],"warning":"Free only if the SO-101 order lands first; otherwise buy a set (about $6)"},
+{"build":"amazinghand","id":"ah-servo-scs0009","item":"Feetech SCS0009 Micro Serial Bus Servo (single-axis, 2 per finger)","part_number":"SCS0009-C001","high_risk":["SCS0009"],"warning":"Single-axis C001 only; never dual-axis C013; 6V class (4.0-7.4V, rated 5V) NEVER 12V rail; assign unique IDs (R:1-8, L:9-16) one servo at a time"},
+{"build":"amazinghand","id":"ah-balljoint-m2-l19","item":"M2 L19 Ball-Joint Rod Ends (10-pack; 16 needed per hand, 4 spares)","part_number":"M2-L19-10PK","high_risk":[],"warning":"Pack-pricing tax: 16 needed per hand forces 2x 10-packs"},
+{"build":"amazinghand","id":"ah-bushing-igus-gfm0608","item":"igus iglidur GFM-0608-04 Flanged Sleeve Bushings (6x8x4 mm)","part_number":"GFM-0608-04","high_risk":[],"warning":"RS Online out of stock on igus bushings; order from igus direct or AliExpress"},
+{"build":"amazinghand","id":"ah-bus-cables-3pin","item":"Feetech 3-Pin Micro Serial Bus Daisy-Chain \u0026 Wrist Harness Set","part_number":"FEETECH-3P-SCS-SET","high_risk":[],"warning":"Verify 3-pin signal/5V/GND pinout before power-on; SCS bus is separate from SO-101 STS bus"},
+{"build":"amazinghand","id":"ah-wrist-mount-hw","item":"SO-ARM Wrist Flange Mounting Bolts, Locknuts, and Spacers","part_number":"SOARM-WRIST-HW","high_risk":[],"warning":"Use community SO-ARM wrist interface STL instead of stock Reachy 2 wrist"},
+{"build":"amazinghand","id":"ah-filament-pla-prorated","item":"PLA+ Rigid Filament (~180 g/hand prorated from 1 kg spool)","part_number":"PLA-PLUS-1KG-PRORATED","high_risk":[],"warning":"SO-101 arms consume most of spool 1; budget a 2nd full PLA+ spool for cash-out"},
+{"build":"amazinghand","id":"ah-filament-tpe-prorated","item":"Flexible TPE 83A / Filaflex 82A Soft Finger Shells (~70 g/hand prorated)","part_number":"ESUN-TPE-83A-PRORATED","high_risk":[],"warning":"Prorated mass cost only; real checkout requires a full TPE spool ($27.99)"},
+{"build":"amazinghand","id":"ah-driver-waveshare-carryover","item":"Waveshare Serial Bus Servo Driver Board (reused from SO-101; optional 3rd board ~$11 for simultaneous dual-bus)","part_number":"WS-BUS-SERVO-ADAPTER-A","high_risk":[],"warning":"SCS (rustypot) and STS (LeRobot) are separate stacks; swap USB cable during dev or add ~$11 3rd driver board for simultaneous control"},
+{"build":"amazinghand","id":"ah-psu-5v-carryover","item":"5V Regulated DC Power Supply (reused from SO-101)","part_number":"PSU-5V-3A-DC","high_risk":[],"warning":"Verify 5.0V output with multimeter before connecting SCS0009; NEVER feed 12V rail"},
+{"build":"xlerobot","id":"XLE-00","item":"SO-101 Dual-Arm Pair Carry-Over (12x 7.4V STS3215 servos, 2x Waveshare WS-25514 boards + 1080p desk webcam remounted as left wrist cam; $229.88 official Alibaba base excl. cam/filament, $348.18 US-retail Phase-1 all-in)","part_number":"SO-101-PAIR-7V4","high_risk":["STS3215"],"warning":"7.4V servos ONLY (never 12V rail); former leader has 1x C001 (J2), 2x C044 (J1+J3), 3x C046 (J4-J6) so cap left-arm payload or swap 5 servos to C001; re-check torque/protection limits when moving from 5V desk PSU to 7.4V mobile rail"},
+{"build":"xlerobot","id":"XLE-01","item":"IKEA RASKOG Utility Cart (35x45x77 cm steel mobile frame)","part_number":"IKEA-RASKOG-354577","high_risk":[],"warning":"Must be full-size RASKOG (35x45x77 cm) NOT smaller RASHULT (28x38x65 cm); stock casters are removed for the 3-wheel omni base"},
+{"build":"xlerobot","id":"XLE-02","item":"4-inch (100 mm) Double-Row Rubberized Omni Wheels with 8 mm Hub","part_number":"OMNI-100MM-DR","high_risk":[],"warning":"Buy 100 mm (4-inch) dual-row rubberized rollers rated \u003e=10 kg/wheel; cheap 58 mm hard plastic wheels slip and stall on rugs"},
+{"build":"xlerobot","id":"XLE-03","item":"Feetech STS3215-C001 7.4V Serial Bus Servos (1/345 ratio; wheel mode for 3x omni base)","part_number":"STS3215-C001","high_risk":["STS3215"],"warning":"DO NOT BUY 12V C047 (~30 kg.cm); must be 7.4V C001 (~19.5 kg.cm stall @ 7.4V); set continuous wheel mode and unique IDs (7-9) before mounting omni hubs"},
+{"build":"xlerobot","id":"XLE-04","item":"Feetech STS3215-C001 7.4V Serial Bus Servos (1/345 ratio; 2-DOF pan/tilt camera head)","part_number":"STS3215-C001","high_risk":["STS3215"],"warning":"DO NOT BUY 12V C047; must be 7.4V C001 matching SO-101 bus voltage; assign unique IDs (10-11) before daisy-chaining"},
+{"build":"xlerobot","id":"XLE-05","item":"Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter A; dedicated base + pan/tilt head UART bus)","part_number":"WS-25514","high_risk":[],"warning":"Provides a dedicated 3rd serial-UART data bus for omni base + head (Buck #1B provides the separate 7.4V electrical rail); confirm jumper is in USB UART mode"},
+{"build":"xlerobot","id":"XLE-05B","item":"USB-C Data Cable (1 m, data-capable, for 3rd Waveshare WS-25514 board)","part_number":"USBC-DATA-1M","high_risk":[],"warning":"Charge-only USB-C cables fail to enumerate serial ports; must carry USB data lines for Bus C"},
+{"build":"xlerobot","id":"XLE-06","item":"Onboard Wi-Fi Bridge SBC (Raspberry Pi 5 4GB + active cooler + 64GB microSD)","part_number":"RPI5-4GB-KIT","high_risk":[],"warning":"Optional (-$115.00) if placing an existing laptop on the middle shelf; verify live 2026 street pricing at checkout; set usb_max_current_enable=1 if buck lacks 5V/5A PD negotiation"},
+{"build":"xlerobot","id":"XLE-07","item":"Head USB RGB Camera (1080p UVC 120 deg wide-angle; fixed/manual focus)","part_number":"UVC-1080P-120FOV","high_risk":[],"warning":"Avoid autofocus webcams (focus hunting corrupts LeRobot ACT datasets); Intel RealSense D435i is an optional +$250-300 depth/SLAM upgrade"},
+{"build":"xlerobot","id":"XLE-08","item":"Second Wrist USB Camera (720p/1080p compact UVC module for second SO-101 arm)","part_number":"UVC-MINI-WRIST","high_risk":[],"warning":"Pair with remounted SO101-VIS-01 (or buy 2x XLE-08 +$16.99 to keep desk cam separate); verify MJPEG mode to avoid USB 2.0 bandwidth saturation"},
+{"build":"xlerobot","id":"XLE-09","item":"12V 12Ah LiFePO4 Battery Pack (153.6 Wh; built-in 20A BMS) + 14.6V LiFePO4 Charger","part_number":"LIFEPO4-12V-12AH","high_risk":[],"warning":"NEVER connect 12V battery directly to 7.4V STS3215 driver boards; ALWAYS route servo branch through 15A fuse + E-stop + regulated 7.4V bucks"},
+{"build":"xlerobot","id":"XLE-10A","item":"Dual Independent 12V-\u003e7.4V/10A DC-DC Servo Buck Converters (Buck #1A: dual arms; Buck #1B: omni base + head; \u003e=15V input)","part_number":"BUCK-12V-7V4-10A","high_risk":[],"warning":"Input must be \u003e=15V rated (covers 14.4-14.6V LiFePO4 charge); verify and lock BOTH outputs (\u003c=7.40V) with multimeter BEFORE plugging in any servo board; two independent 10A rails cover 11.75A combined typical transient peak"},
+{"build":"xlerobot","id":"XLE-10B","item":"Dedicated 12V-\u003e5V/5A USB-C PD Buck Converter (Buck #2: Pi 5 ONLY; \u003e=15V input)","part_number":"BUCK-12V-5V-5A-PD","high_risk":[],"warning":"Input must be \u003e=15V rated; feed Pi 5 ONLY (never splice USB hub onto Pi 5 PD plug); verify 5.00-5.10V before connecting Pi 5"},
+{"build":"xlerobot","id":"XLE-11","item":"Power Distribution Harness (XT60 pigtails, dual fuses 15A servo + 5A logic, waist-height E-stop on servo branch only, 5.5x2.1 mm DC plugs)","part_number":"PWR-HARNESS-XT60","high_risk":[],"warning":"Wire waist-height E-stop in series on the 12V servo branch ONLY (after 15A fuse) so E-stop kills all servo torque immediately without hard-powering-off Pi 5"},
+{"build":"xlerobot","id":"XLE-12","item":"Powered 7-Port USB 3.0 Hub (12V barrel-powered from unswitched logic branch) + 5264 3-Pin Servo Bus Extension Cables (30/50 cm)","part_number":"USB3-7PORT-5264-EXT","high_risk":[],"warning":"7 ports cover 3x Waveshare boards + 3x cameras + 1 spare (on Pi 5 put boards on hub and spread cameras across Pi root ports); ring out 5264 extension polarity (GND-VCC-SIG) with multimeter first"},
+{"build":"xlerobot","id":"XLE-13","item":"PETG Filament Spool (1 kg; omni-wheel brackets, cart arm clamps, pan/tilt camera head)","part_number":"PETG-1KG-BLACK","high_risk":[],"warning":"Print base wheel mounts and arm gantry brackets in PETG (not PLA) so servo warmth and cart load do not cause plastic creep"},
+{"build":"xlerobot","id":"XLE-14","item":"Metric Fasteners, Cart Frame U-Bolts, M3/M4/M5 Standoffs, Blue Threadlocker \u0026 Cable Ties","part_number":"HW-M3M4M5-UBOLT","high_risk":[],"warning":"Apply blue threadlocker (Loctite 243) on omni-wheel hub set screws and RASKOG U-bolts to prevent floor-vibration loosening"},
+{"build":"rocky-desk","id":"ROCKY-01","item":"ESP32-S3-DevKitC-1 N16R8 (16 MB Flash, 8 MB Octal PSRAM, dual USB-C)","part_number":"ESP32-S3-WROOM-1-N16R8","high_risk":[],"warning":"Must be N16R8 (8 MB PSRAM) for display framebuffer + audio buffers; GPIO35/36/37 are reserved for Octal PSRAM \u2014 never wire peripherals to them; 3.3V logic only"},
+{"build":"rocky-desk","id":"ROCKY-02","item":"1.69-inch 240x280 rounded IPS TFT LCD (ST7789V2, 4-wire SPI)","part_number":"ST7789V2-1.69-IPS","high_risk":[],"warning":"Confirm 3.3V SPI logic on CS/DC/RST/MOSI/SCLK; avoid 5V-only modules; 0.96-inch SSD1306 I2C OLED (~$4) works as a monochrome fallback but cannot match 60 FPS color eyes"},
+{"build":"rocky-desk","id":"ROCKY-03","item":"INMP441 omnidirectional MEMS I2S digital microphone breakout","part_number":"INMP441","high_risk":[],"warning":"3.3V ONLY \u2014 connecting 5V permanently destroys the MEMS die; tie L/R pin to GND for left-channel mono (leaving L/R floating outputs silence or noise)"},
+{"build":"rocky-desk","id":"ROCKY-04","item":"MAX98357A I2S 3W Class-D mono audio amplifier breakout","part_number":"MAX98357A","high_risk":[],"warning":"Power VIN from external 5V rail (not ESP32 3.3V regulator) while keeping BCLK/LRC/DIN at 3.3V logic; bridge-tied load \u2014 never short SPK+ or SPK- to GND"},
+{"build":"rocky-desk","id":"ROCKY-05","item":"Mini enclosed 4-ohm 3W speaker (40x28 mm, flying leads)","part_number":"SPK-4R-3W-4028","high_risk":[],"warning":"Match 4-ohm or 8-ohm \u003e=3W rating to MAX98357A; tiny 0.5W piezo or toy speakers distort and overheat at default 9 dB amp gain"},
+{"build":"rocky-desk","id":"ROCKY-06","item":"MG90S metal-gear micro servo (pan/tilt neck, 180-deg analog PWM, 4.8-6V)","part_number":"MG90S","high_risk":[],"warning":"NEVER power servo VCC from ESP32 3.3V or USB VBUS pin (causes brownout resets on rapid slews); feed from external 5V rail with common GND and 470uF decoupling cap; avoid plastic-gear SG90 if head exceeds 120 g"},
+{"build":"rocky-desk","id":"ROCKY-07","item":"ESP32-CAM OV2640 camera module with ESP32-CAM-MB CH340 USB programmer base","part_number":"ESP32-CAM-OV2640-MB","high_risk":[],"warning":"Buy WITH the -MB USB programmer board (bare ESP32-CAM lacks USB-UART); feed stable 5V \u003e=2A rail or Wi-Fi MJPEG streaming trips the brownout detector; remove IO0 jumper after flashing"},
+{"build":"rocky-desk","id":"ROCKY-08","item":"2-DOF micro servo pan/tilt bracket kit (fits MG90S/SG90) + M2 fastener pack","part_number":"PT-BRACKET-MG90S","high_risk":[],"warning":"Confirm bracket fits micro 22.8 mm MG90S body (not full-size MG996R); pre-center both servos to 0 deg (1500 us PWM) BEFORE screwing on horns or mechanical hard-stops will strip gears"},
+{"build":"rocky-desk","id":"ROCKY-09","item":"830-point solderless breadboard + 120-pc M-M/M-F/F-F 20 cm Dupont jumper kit","part_number":"BB830-DUPONT120","high_risk":[],"warning":"ESP32-S3-DevKitC-1 is 25.4 mm wide and exposes only one column on one side of a single breadboard \u2014 bridge two breadboards or seat along the outer rail; keep I2S clock jumpers \u003c=15 cm"},
+{"build":"rocky-desk","id":"ROCKY-10","item":"5V 3A USB-C power adapter + 5V rail breakout + 470uF 16V electrolytic capacitor","part_number":"PSU-5V-3A-USBC","high_risk":[],"warning":"Peak draw (ESP32-S3 Wi-Fi + ESP32-CAM + MAX98357A + 2x MG90S slewing) can exceed 2.2A; never power servos off a 500 mA laptop USB port; place 470uF-1000uF cap across 5V/GND near servos (observe polarity)"},
+{"build":"rocky-desk","id":"ROCKY-11","item":"PLA+ 1.75 mm filament (prorated ~200 g for head shell + desk base; full 1 kg spool ~$18)","part_number":"PLA-PLUS-200G-PRORATED","high_risk":[],"warning":"Prorated share assuming shared 1 kg PLA+ spool (~$18 standalone cash-out); print head shell lightweight (2 walls, 10-15% gyroid infill, \u003c85 g) so MG90S tilt servo does not jitter or overheat"},
+{"build":"hexapods","id":"HEX-ACT-01","item":"MG996R Metal-Gear Servo (180 deg, 4.8-7.2 V, 11 kgf-cm at 6 V; 3 per leg x 6 legs)","part_number":"MG996R","high_risk":["MG996R"],"warning":"Cheap clone MG996Rs strip gears and jitter under hexapod femur load: buy metal-gear from a seller with returns and bench-test every unit; 4.8-7.2 V class, NEVER wire to the 2S pack (8.4 V full)"},
+{"build":"hexapods","id":"HEX-ACT-02","item":"MG996R Spare Servos (same batch as HEX-ACT-01; stripped-gear and burn-out replacements)","part_number":"MG996R","high_risk":["MG996R"],"warning":"Order with HEX-ACT-01 so spares match the batch; keep one pre-centered for a fast leg-module repair"},
+{"build":"hexapods","id":"HEX-ACT-03","item":"25T Aluminum Round Servo Horn, M3 (10-pack)","part_number":"HORN-25T-AL-10PK","high_risk":[],"warning":"Must match the MG996R 25T spline; plastic horns from clone kits crack or strip under femur load"},
+{"build":"hexapods","id":"HEX-ELC-01","item":"Adafruit 16-Channel 12-bit PWM/Servo Driver, I2C (PCA9685; one per side, 9 servos each)","part_number":"Adafruit 815","high_risk":[],"warning":"Bridge A0 on the second board (0x41) or both answer at 0x40; servo power on the V+ terminal, 3-5 V logic on VCC only; no published amp rating for V+ vs ~18 A side bursts: fit the bulk cap and check terminal temperature at first power-up"},
+{"build":"hexapods","id":"HEX-ELC-02","item":"Arduino Uno Rev3 (ATmega328P gait controller; I2C to both PCA9685 boards)","part_number":"A000066","high_risk":[],"warning":"GPIO: 20 mA recommended, 40 mA absolute max, 200 mA per package; drive anything over 20 mA through a transistor (BenchTwin flagged a 300 mA LED drive in its demo)"},
+{"build":"hexapods","id":"HEX-ELC-03","item":"USB 2.0 A-to-B Cable, data-capable (Uno programming)","part_number":"USB-A-B-1M","high_risk":[],"warning":"Budgeted because a cable is not assumed in the Uno box; never power servos from USB"},
+{"build":"hexapods","id":"HEX-ELC-04","item":"2200 uF 16 V Low-ESR Electrolytic Capacitors (10-pack; one across each PCA9685 V+)","part_number":"CAP-2200UF-16V-10PK","high_risk":[],"warning":"Polarized: a reversed electrolytic vents; mount at the V+ terminal to absorb servo start-up surges"},
+{"build":"hexapods","id":"HEX-PWR-01","item":"6 V High-Current Switching UBEC, \u003e=10 A continuous / \u003e=20 A burst, 2S input (one per side)","part_number":"UBEC-6V-10A (spec, not a SKU)","high_risk":[],"warning":"18 MG996R can stall-draw ~45 A (18 x 2.5 A): a single small BEC browns out and resets the controller; use one \u003e=10 A/\u003e=20 A UBEC per side (9 servos each) and confirm a 2S (6.0-8.4 V) input range"},
+{"build":"hexapods","id":"HEX-PWR-02","item":"5 V 3 A UBEC for logic (Uno 5V pin + PCA9685 VCC)","part_number":"UBEC-5V-3A","high_risk":[],"warning":"Keep logic off the servo rails (shared ground only) so servo surges cannot brown out the Uno mid-step; unplug USB while the UBEC feeds the 5V pin (back-feed risk)"},
+{"build":"hexapods","id":"HEX-PWR-03","item":"2S 7.4 V 5000 mAh LiPo, \u003e=50C, hard case, XT60","part_number":"LIPO-2S-5000-50C-XT60","high_risk":[],"warning":"8.4 V fully charged exceeds the MG996R 7.2 V max: servos only through the 6 V UBECs, never straight off the pack"},
+{"build":"hexapods","id":"HEX-PWR-04","item":"LiPo Balance Charger, 2-6S, XT60","part_number":"CHARGER-BAL-2-6S","high_risk":[],"warning":"Balance-charge only and never unattended; charge inside the LiPo bag on a non-flammable surface"},
+{"build":"hexapods","id":"HEX-PWR-05","item":"LiPo Fire-Resistant Charging and Storage Bag","part_number":"LIPO-BAG","high_risk":[],"warning":"Store packs at storage charge (~3.8 V/cell), not full"},
+{"build":"hexapods","id":"HEX-PWR-06","item":"LiPo Cell Checker / Low-Voltage Alarm, 1-8S","part_number":"LIPO-ALARM-1-8S","high_risk":[],"warning":"Set the alarm near 3.5 V/cell under load (the pre-flight cutoff); over-discharge permanently damages a 2S pack"},
+{"build":"hexapods","id":"HEX-WIR-01","item":"12 AWG Silicone Wire, red + black (main feed: pack, fuse, switch, UBEC inputs)","part_number":"WIRE-SIL-12AWG","high_risk":[],"warning":"Main feed sees ~28 A walking bursts in the pre-flight; 18 AWG is rated 16 A chassis and runs hot"},
+{"build":"hexapods","id":"HEX-WIR-02","item":"14 AWG Silicone Wire, red + black (each UBEC to its PCA9685 V+, \u003c=0.3 m)","part_number":"WIRE-SIL-14AWG","high_risk":[],"warning":"Each side bursts ~18 A: 14 AWG x 0.3 m drops ~0.09 V, while 22 AWG servo-lead wire is rated 7 A chassis (pre-flight FAIL)"},
+{"build":"hexapods","id":"HEX-WIR-03","item":"XT60 Connector Pairs, male + female (5 pairs)","part_number":"XT60-5PR","high_risk":[],"warning":"Keyed, but a lead soldered backwards still reverses polarity: meter every new lead before first plug-in"},
+{"build":"hexapods","id":"HEX-WIR-04","item":"Inline Blade Fuse Holder, 12 AWG, with 30 A ATC Fuses","part_number":"FUSE-ATC-30A","high_risk":[],"warning":"Fuse at the pack: 30 A sits above 1.25 x the ~11.5 A walking draw and below the 41 A rating of 12 AWG; never run unfused"},
+{"build":"hexapods","id":"HEX-WIR-05","item":"Main Power Switch rated \u003e=30 A DC (or XT60 loop key)","part_number":"SWITCH-30A-DC","high_risk":[],"warning":"Check the DC rating, not the AC one: a DC arc has no zero crossing to put it out"},
+{"build":"hexapods","id":"HEX-WIR-06","item":"Servo Extension Leads, 3-pin, 15-30 cm assorted (20-pack)","part_number":"SERVO-EXT-20PK","high_risk":[],"warning":"Signal and single-servo power only: never use these thin leads as a bus feed"},
+{"build":"hexapods","id":"HEX-WIR-07","item":"Wago 221-413 Lever Nuts (main feed split to the 3 UBEC inputs, ground star)","part_number":"WAGO-221-413","high_risk":[],"warning":"One common ground: the Uno, both PCA9685 boards and every UBEC output must share ground or the PWM signals float"},
+{"build":"hexapods","id":"HEX-FIL-01","item":"PETG Filament 1.75 mm (1 kg spool; body plates and coxa/femur/tibia brackets)","part_number":"PETG-1KG","high_risk":[],"warning":"PETG, not PLA: PLA creeps and softens next to warm servos under constant femur load"},
+{"build":"hexapods","id":"HEX-HRD-01","item":"M3 Socket-Head Screw, Nut and Washer Assortment (with 2.5 mm hex key)","part_number":"M3-ASSORT","high_risk":[],"warning":"Use nylon-insert locknuts or threadlocker on leg pivots: servo vibration backs plain nuts off"},
+{"build":"hexapods","id":"HEX-HRD-02","item":"M3 Brass Heat-Set Inserts (100-pack)","part_number":"M3-INSERT-100","high_risk":[],"warning":"Inserts let leg modules be unbolted and swapped repeatedly without stripping printed threads"},
+{"build":"hexapods","id":"HEX-BRG-01","item":"623ZZ Ball Bearings 3 x 10 x 4 mm (idler opposite each servo horn; 20-pack)","part_number":"623ZZ-20PK","high_risk":[],"warning":"Without an idler bearing opposite the horn, the servo output shaft carries the whole leg bending moment"},
+{"build":"hexapods","id":"HEX-TLS-01","item":"Precision Phillips Screwdriver Set (PH00/PH0/PH1; carry-over of SO101-TLS-01)","part_number":"TOOL-PH-SET","high_risk":[],"warning":"Shared with the SO-101 build and not bought there yet either: one purchase covers both"},
+{"build":"hexapods","id":"HEX-TLS-02","item":"XT60 Inline DC Watt/Amp Meter (pack current logging)","part_number":"METER-XT60","high_risk":[],"warning":"Measure idle, standing and walking current before trusting the pre-flight: the 0.25 A/servo standing figure is an ASSUMPTION"}]}
+</script>
+<script>
+(function () {
+  "use strict";
+
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var DAY_MS = 86400000;
+  var TIER_ORDER = ["committed", "tk", "next", "study"];
+  var TIER_NAMES = { committed: "Committed", tk: "Total Kinematics", next: "Next tier", study: "Study" };
+  var TIER_COLORS = {
+    committed: ["#1f6feb", "#b9d0fa"],
+    next: ["#0f766e", "#a9d6d1"],
+    tk: ["#475569", "#c3cad4"],
+    study: ["#8a94a3", "#d5d9df"]
+  };
+  var ARRIVAL = {
+    ok: { phrase: "before the break", bar: "#1a7f37" },
+    warn: { phrase: "during the break", bar: "#d4a72c" },
+    bad: { phrase: "after the break", bar: "#cf222e" }
+  };
+  var REF_COLOR = "#c3c9d2";
+
+  var money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+  var money0 = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+  var shortDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
+  var longDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" });
+
+  function list(value) { return Array.isArray(value) ? value : []; }
+  function num(value) { var n = Number(value); return isFinite(n) ? n : 0; }
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+  function capitalize(text) { return text ? text.charAt(0).toUpperCase() + text.slice(1) : ""; }
+  function joinNames(names) {
+    if (names.length < 2) return names.join("");
+    return names.slice(0, -1).join(", ") + " and " + names[names.length - 1];
+  }
+
+  function build(node, attrs, children) {
+    if (attrs) {
+      Object.keys(attrs).forEach(function (key) {
+        var value = attrs[key];
+        if (value === null || value === undefined || value === false) return;
+        if (key === "text") node.textContent = String(value);
+        else node.setAttribute(key, value === true ? "" : String(value));
+      });
+    }
+    [].concat(children === undefined ? [] : children).forEach(function (child) {
+      if (child === null || child === undefined || child === false) return;
+      node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    });
+    return node;
+  }
+  function h(tag, attrs, children) { return build(document.createElement(tag), attrs, children); }
+  function s(tag, attrs, children) { return build(document.createElementNS(SVG_NS, tag), attrs, children); }
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+  function byId(id) { return document.getElementById(id); }
+
+  function readJson(id) {
+    var node = byId(id);
+    if (!node) return { ok: false, data: {} };
+    try {
+      var data = JSON.parse(node.textContent);
+      return { ok: true, data: data && typeof data === "object" ? data : {} };
+    } catch (err) {
+      return { ok: false, data: {} };
+    }
+  }
+
+  function parseDate(text) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(text || ""));
+    if (!m) return null;
+    var date = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return date.getMonth() === Number(m[2]) - 1 && date.getDate() === Number(m[3]) ? date : null;
+  }
+  function addDays(date, n) { return new Date(date.getFullYear(), date.getMonth(), date.getDate() + n); }
+  function dayDiff(a, b) { return Math.round((b - a) / DAY_MS); }
+  function localToday() {
+    var now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  }
+  function relative(n) {
+    if (n === 0) return "today";
+    if (n === 1) return "tomorrow";
+    if (n === -1) return "yesterday";
+    return n > 0 ? "in " + n + " days" : -n + " days ago";
+  }
+
+  var bomRead = readJson("bom-data");
+  var portfolioRead = readJson("portfolio-data");
+  var bom = bomRead.data;
+  var portfolio = portfolioRead.data;
+  var builds = list(bom.builds);
+  var designs = list(portfolio.designs);
+  var notes = list(portfolio.study);
+  var milestones = list(portfolio.milestones);
+  var waves = list(bom.waves);
+  var traps = list(bom.traps);
+  var totals = bom.totals || {};
+  var deadline = parseDate(bom.deadline) || new Date(2026, 11, 17);
+  var windowEnd = parseDate(bom.window_end) || new Date(2027, 0, 11);
+  var todayParam = parseDate(new URLSearchParams(window.location.search).get("today"));
+  var today = todayParam || localToday();
+  var state = { tier: "all", search: "", riskOnly: false };
+
+  var bySlug = {};
+  builds.concat(designs, notes).forEach(function (item) { bySlug[item.slug] = item; });
+  function shortName(slug) {
+    var item = bySlug[slug];
+    return item ? item.short || item.name : slug;
+  }
+  function inTier(tier) { return state.tier === "all" || state.tier === tier; }
+  function arrivalClass(eta) {
+    if (eta <= deadline) return "ok";
+    return eta <= windowEnd ? "warn" : "bad";
+  }
+  function toolArgs(item) {
+    var run = String(item.run || "").replace(/^python3\s+/, "");
+    if (item.tool && run.indexOf(item.tool) === 0) run = run.slice(item.tool.length);
+    return run.trim();
+  }
+  function argGroups(args) {
+    var groups = [];
+    args.split(/\s+/).forEach(function (token) {
+      if (!token) return;
+      if (token.charAt(0) === "-" || !groups.length) groups.push(token);
+      else groups[groups.length - 1] += " " + token;
+    });
+    return groups;
+  }
+  function runLine(args) {
+    var parts = ["Run with"];
+    argGroups(args).forEach(function (group) { parts.push(" ", h("code", { class: "arg", text: group })); });
+    return h("span", { class: "sub" }, parts);
+  }
+
+  function setFact(id, value, note) {
+    var dd = byId(id);
+    clear(dd);
+    dd.appendChild(document.createTextNode(value));
+    if (note) dd.appendChild(h("span", { class: "fact-note", text: note }));
+  }
+
+  function renderFacts() {
+    var left = dayDiff(today, deadline);
+    var deadlineNote = left > 0 ? plural(left, "day", "days") + " from today" : left === 0 ? "Today" : "Passed " + relative(left);
+    setFact("fact-deadline", longDate.format(deadline), deadlineNote);
+    setFact("fact-window", shortDate.format(deadline) + " to " + shortDate.format(windowEnd), plural(dayDiff(deadline, windowEnd), "day", "days") + " at home in Virginia");
+    if (!builds.length) {
+      setFact("fact-together", "No BOMs yet", "Add builds/<name>/bom.csv, then sync");
+      setFact("fact-alone", "No BOMs yet", "");
+    } else {
+      var savings = num(totals.savings_usd);
+      setFact("fact-together", money.format(num(totals.cash_out_usd)), plural(builds.length, "build", "builds") + ", shared parts bought once");
+      setFact("fact-alone", money.format(num(totals.standalone_usd)), savings > 0 ? "Sharing saves " + money.format(savings) : "No build reuses another's parts");
+    }
+    if (todayParam) {
+      var asOf = byId("as-of");
+      asOf.textContent = "Dates on this page are computed as of " + longDate.format(today) + ", set by the today parameter in the address.";
+      asOf.hidden = false;
+    }
+  }
+
+  function linkCell(name, href, role, className) {
+    return h("td", { class: className }, [
+      href ? h("a", { class: "strong", href: "../" + href, text: name }) : h("span", { class: "strong", text: name }),
+      role ? h("span", { class: "sub", text: role }) : null
+    ]);
+  }
+
+  function buildRow(b) {
+    var listed = num(b.listed_usd);
+    var alone = num(b.standalone_usd);
+    var lead = num(b.max_lead_days);
+    var depends = list(b.depends_on);
+    var args = toolArgs(b);
+    var toolName = b.tool ? b.tool.split("/").pop() : "";
+    return h("tr", null, [
+      linkCell(b.name, b.guide, b.role, "build-cell"),
+      h("td", { class: "status-cell" }, [capitalize(b.status), lead ? h("span", { class: "sub", text: lead + "-day lead, order by " + shortDate.format(addDays(deadline, -lead)) }) : null]),
+      h("td", { class: "num cost-cell" }, [money.format(listed), alone > listed ? h("span", { class: "sub", text: money.format(alone) + " bought alone" }) : null]),
+      h("td", { class: "basis-cell" }, depends.length ? [joinNames(depends.map(shortName)), h("span", { class: "sub", text: "Reuses " + money.format(num(b.carryover_usd)) + " of " + (depends.length === 1 ? "its" : "their") + " parts" })] : "None"),
+      h("td", { class: "watch-cell", text: b.key_trap || "None listed" }),
+      h("td", null, toolName ? [h("a", { href: "../" + b.tool }, h("code", { text: toolName })), args ? runLine(args) : null] : "None")
+    ]);
+  }
+
+  function compareLines(value, compare) {
+    return list(compare).map(function (c) {
+      var ref = num(c.usd);
+      if (c.limit && value > ref) return { text: money.format(value - ref) + " over the " + money.format(ref) + " " + String(c.label).toLowerCase(), bad: true };
+      return { text: c.label + " " + money.format(ref), bad: false };
+    });
+  }
+
+  function designRow(d) {
+    var value = num(d.cost_usd);
+    var subs = [d.cost_note ? h("span", { class: "sub", text: d.cost_note }) : null];
+    compareLines(value, d.compare).forEach(function (line) {
+      subs.push(h("span", { class: line.bad ? "sub bad" : "sub", text: line.text }));
+    });
+    var basis = list(d.builds_on);
+    return h("tr", null, [
+      linkCell(d.name, d.doc, d.role, "build-cell"),
+      h("td", { class: "status-cell", text: d.status }),
+      h("td", { class: "num cost-cell" }, [money.format(value)].concat(subs)),
+      h("td", { class: "basis-cell", text: basis.length ? joinNames(basis.map(shortName)) : "None" }),
+      h("td", { class: "watch-cell", text: d.watch }),
+      h("td", null, "Own repository")
+    ]);
+  }
+
+  function noteRow(n) {
+    var feeds = list(n.feeds);
+    return h("tr", null, [
+      linkCell(n.name, n.doc, n.role, "build-cell"),
+      h("td", { class: "status-cell", text: n.status }),
+      h("td", { class: "num cost-cell", text: "No cost" }),
+      h("td", { class: "basis-cell", text: feeds.length ? "Feeds " + joinNames(feeds.map(shortName)) : "None" }),
+      h("td", { class: "watch-cell", text: n.watch }),
+      h("td", null, "None")
+    ]);
+  }
+
+  function renderMatrix() {
+    var table = byId("matrix-table");
+    Array.prototype.slice.call(table.tBodies).forEach(function (body) { table.removeChild(body); });
+    var groups = {};
+    function add(tier, sequence, row) {
+      var key = TIER_NAMES[tier] ? tier : "other";
+      (groups[key] = groups[key] || []).push({ sequence: num(sequence), row: row });
+    }
+    builds.forEach(function (b) { add(b.tier, b.sequence, buildRow(b)); });
+    designs.forEach(function (d) { add(d.tier, d.sequence, designRow(d)); });
+    notes.forEach(function (n) { add(n.tier, n.sequence, noteRow(n)); });
+    TIER_ORDER.concat(["other"]).forEach(function (tier) {
+      var rows = groups[tier];
+      if (!rows) return;
+      rows.sort(function (a, b) { return a.sequence - b.sequence; });
+      var noun = tier === "tk" ? ["design", "designs"] : tier === "study" ? ["note", "notes"] : ["build", "builds"];
+      var body = h("tbody", { "data-tier": tier }, h("tr", { class: "group" }, h("th", { colspan: 6, scope: "colgroup" }, h("span", { class: "group-title" }, [
+        tier === "other" ? null : h("span", { class: "swatch " + tier, "aria-hidden": "true" }),
+        TIER_NAMES[tier] || "Other builds",
+        h("span", { class: "count", text: plural(rows.length, noun[0], noun[1]) })
+      ]))));
+      rows.forEach(function (item) { body.appendChild(item.row); });
+      table.appendChild(body);
+    });
+    applyMatrixFilter();
+  }
+
+  function applyMatrixFilter() {
+    Array.prototype.forEach.call(byId("matrix-table").tBodies, function (body) {
+      var tier = body.getAttribute("data-tier");
+      body.hidden = !(state.tier === "all" || tier === state.tier || (tier === "other" && state.tier === "next"));
+    });
+  }
+
+  function niceAxis(maxValue) {
+    var target = Math.max(maxValue, 1) / 5;
+    var magnitude = Math.pow(10, Math.floor(Math.log(target) / Math.LN10));
+    var steps = [1, 2, 2.5, 5, 10];
+    var step = magnitude * 10;
+    for (var i = 0; i < steps.length; i += 1) {
+      if (target <= steps[i] * magnitude) { step = steps[i] * magnitude; break; }
+    }
+    return { step: step, max: Math.ceil(maxValue / step) * step };
+  }
+
+  function breakMarks(parent, x, y, height) {
+    [-3, 3].forEach(function (dx) {
+      parent.appendChild(s("path", { d: "M" + (x + dx - 3) + "," + (y + height + 2) + " L" + (x + dx + 3) + "," + (y - 2), stroke: "#fff", "stroke-width": 2.5 }));
+    });
+  }
+
+  function drawBars(node, items) {
+    clear(node);
+    if (!items.length) return;
+    var W = 960, X0 = 160, X1 = 740, BAR = 18, REF = 6, REF_STEP = 16, GAP = 22, TOP = 10;
+    var ranked = items.map(function (it) { return it.value + it.extra; }).sort(function (a, b) { return b - a; });
+    var clipped = ranked.length > 1 && ranked[1] > 0 && ranked[0] > 2.5 * ranked[1];
+    var barMax = clipped ? ranked[1] : ranked[0];
+    var refLimit = barMax > 0 ? 2.5 * barMax : Infinity;
+    var reach = barMax;
+    var refClipped = false;
+    items.forEach(function (it) {
+      it.refs.forEach(function (r) {
+        if (r.value > refLimit) refClipped = true;
+        else if (r.value > reach) reach = r.value;
+      });
+    });
+    var axis = niceAxis(reach * (clipped || refClipped ? 1.15 : 1.05));
+    function x(v) { return v > axis.max ? X1 + 16 : X0 + (v / axis.max) * (X1 - X0); }
+    var heights = items.map(function (it) { return BAR + (it.refs.length ? 6 + it.refs.length * REF_STEP - (REF_STEP - REF) : 0); });
+    var plotH = heights.reduce(function (a, b) { return a + b; }, 0) + GAP * (items.length - 1);
+    var axisY = TOP + plotH + 10;
+    var H = axisY + 24;
+    node.setAttribute("viewBox", "0 0 " + W + " " + H);
+    var grid = s("g");
+    for (var t = 0; t <= axis.max + 0.001; t += axis.step) {
+      grid.appendChild(s("line", { x1: x(t), x2: x(t), y1: TOP - 4, y2: axisY, stroke: t === 0 ? "#9aa3ae" : "#eceef1" }));
+      grid.appendChild(s("text", { class: "t-small", x: x(t), y: axisY + 17, "text-anchor": "middle", text: money0.format(t) }));
+    }
+    node.appendChild(grid);
+    var y = TOP;
+    var summary = [];
+    items.forEach(function (it, index) {
+      var colors = TIER_COLORS[it.tier] || TIER_COLORS.next;
+      var g = s("g");
+      g.appendChild(s("text", { class: "t-label", x: X0 - 12, y: y + 13, "text-anchor": "end", text: it.label }));
+      var end = x(it.value);
+      g.appendChild(s("rect", { x: X0, y: y, width: Math.max(end - X0, 1), height: BAR, rx: 2, fill: colors[0] }));
+      var total = it.value + it.extra;
+      var totalEnd = x(total);
+      if (it.extra > 0) g.appendChild(s("rect", { x: end, y: y, width: Math.max(totalEnd - end, 1), height: BAR, rx: 2, fill: colors[1] }));
+      if (total > axis.max) breakMarks(g, X1 + 4, y, BAR);
+      var label = s("text", { class: "t-value", x: totalEnd + 8, y: y + 13 }, s("tspan", { "font-weight": 600, text: money.format(it.value) }));
+      if (it.note) label.appendChild(s("tspan", { dx: 8, class: it.noteBad ? "t-bad" : "t-small", text: it.note }));
+      g.appendChild(label);
+      it.refs.forEach(function (ref, j) {
+        var ry = y + BAR + 6 + j * REF_STEP;
+        var refEnd = x(ref.value);
+        g.appendChild(s("rect", { x: X0, y: ry, width: Math.max(refEnd - X0, 1), height: REF, rx: 1, fill: REF_COLOR }));
+        if (ref.value > axis.max) breakMarks(g, X1 + 4, ry, REF);
+        g.appendChild(s("text", { class: "t-small", x: refEnd + 8, y: ry + 7, text: ref.label + " " + money.format(ref.value) }));
+      });
+      node.appendChild(g);
+      summary.push(it.label + " " + money.format(it.value) + (it.note ? ", " + it.note : ""));
+      y += heights[index] + GAP;
+    });
+    node.setAttribute("aria-label", summary.join("; ") + (clipped ? ". The longest bar is cut short to keep the others readable." : refClipped ? ". Comparison prices far above every bar are cut short." : "."));
+  }
+
+  function renderCosts() {
+    var buildItems = builds.filter(function (b) { return inTier(b.tier); }).map(function (b) {
+      var listed = num(b.listed_usd);
+      var alone = num(b.standalone_usd);
+      return {
+        label: b.short || b.name,
+        tier: b.tier,
+        value: listed,
+        extra: Math.max(0, alone - listed),
+        refs: list(b.compare).map(function (c) { return { label: c.label, value: num(c.usd) }; }),
+        note: alone > listed ? money.format(alone) + " bought alone" : ""
+      };
+    });
+    var designItems = designs.filter(function (d) { return inTier(d.tier); }).map(function (d) {
+      var value = num(d.cost_usd);
+      var over = compareLines(value, d.compare).filter(function (line) { return line.bad; })[0];
+      return {
+        label: d.short || d.name,
+        tier: d.tier,
+        value: value,
+        extra: 0,
+        refs: list(d.compare).map(function (c) { return { label: c.label, value: num(c.usd) }; }),
+        note: over ? over.text : "",
+        noteBad: Boolean(over)
+      };
+    });
+    drawBars(byId("chart-builds"), buildItems);
+    drawBars(byId("chart-designs"), designItems);
+    byId("chart-builds-block").hidden = !buildItems.length;
+    byId("chart-designs-block").hidden = !designItems.length;
+    var empty = byId("costs-empty");
+    empty.hidden = Boolean(buildItems.length || designItems.length);
+    empty.textContent = state.tier === "study" ? "Study notes carry no hardware cost." : "No cost data for this filter yet.";
+  }
+
+  function applyDagFilter() {
+    var all = state.tier === "all";
+    Array.prototype.forEach.call(document.querySelectorAll("#dag-svg .node"), function (node) {
+      node.classList.toggle("dim", !all && node.getAttribute("data-tier") !== state.tier);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("#dag-svg .edge"), function (edge) {
+      var tiers = String(edge.getAttribute("data-tiers") || "").split(" ");
+      edge.classList.toggle("dim", !all && tiers.indexOf(state.tier) === -1);
+    });
+  }
+
+  function renderTimeline() {
+    var node = byId("timeline-svg");
+    clear(node);
+    var lanes = builds.filter(function (b) { return inTier(b.tier) && num(b.max_lead_days) > 0; }).map(function (b) {
+      var lead = num(b.max_lead_days);
+      var eta = addDays(today, lead);
+      return { name: b.short || b.name, lead: lead, orderBy: addDays(deadline, -lead), eta: eta, cls: arrivalClass(eta) };
+    });
+    var keyDates = milestones.map(function (m) { return { date: parseDate(m.date), label: m.label }; }).filter(function (m) { return m.date; });
+    keyDates.push({ date: deadline, label: "Parts in hand, break starts" });
+    keyDates.push({ date: windowEnd, label: "Break ends" });
+    keyDates.sort(function (a, b) { return a.date - b.date; });
+
+    var early = [addDays(deadline, -16), today].concat(lanes.map(function (l) { return l.orderBy; }), keyDates.map(function (k) { return k.date; }));
+    var start = addDays(new Date(Math.min.apply(null, early)), -2);
+    var lastEta = lanes.length ? Math.max.apply(null, lanes.map(function (l) { return l.eta; })) : windowEnd;
+    var endBase = new Date(Math.max(Math.min(Math.max(windowEnd, lastEta), addDays(windowEnd, 28)), today));
+    var end = addDays(endBase, 4);
+    var span = Math.max(dayDiff(start, end), 1);
+    var W = 960, X0 = 250, X1 = 944, KEY_ROW = 24, LANE_ROW = 40, HEAD = 26, TOP = 30;
+    function x(date) { return X0 + (Math.min(Math.max(dayDiff(start, date), 0), span) / span) * (X1 - X0); }
+
+    var lanesHeight = lanes.length ? lanes.length * LANE_ROW : LANE_ROW;
+    var plotBottom = TOP + HEAD + keyDates.length * KEY_ROW + 8 + HEAD + lanesHeight;
+    var axisY = plotBottom + 26;
+    var H = axisY + 26;
+    node.setAttribute("viewBox", "0 0 " + W + " " + H);
+
+    node.appendChild(s("rect", { x: x(deadline), y: TOP - 4, width: Math.max(x(windowEnd) - x(deadline), 1), height: axisY - TOP + 4, fill: "#eef3fb" }));
+    node.appendChild(s("text", { class: "t-small", x: (x(deadline) + x(windowEnd)) / 2, y: plotBottom + 18, "text-anchor": "middle", text: "Winter break in Virginia" }));
+    for (var d = new Date(start.getTime()); d <= end; d = addDays(d, 1)) {
+      if (d.getDay() !== 1) continue;
+      node.appendChild(s("line", { x1: x(d), x2: x(d), y1: TOP - 4, y2: axisY, stroke: "#e3e6ea" }));
+      node.appendChild(s("text", { class: "t-small", x: x(d), y: axisY + 17, "text-anchor": "middle", text: shortDate.format(d) }));
+    }
+    node.appendChild(s("line", { x1: X0, x2: X1, y1: axisY, y2: axisY, stroke: "#9aa3ae" }));
+
+    var y = TOP;
+    node.appendChild(s("text", { class: "t-head", x: 0, y: y + 17, text: "Key dates" }));
+    y += HEAD;
+    keyDates.forEach(function (k) {
+      node.appendChild(s("text", { class: "t-value", x: 0, y: y + 16, text: k.label }));
+      node.appendChild(s("circle", { cx: x(k.date), cy: y + 12, r: 4.5, fill: "#1a1d21" }));
+      node.appendChild(s("text", { class: "t-small", x: x(k.date) + 9, y: y + 16, text: shortDate.format(k.date) }));
+      y += KEY_ROW;
+    });
+    y += 8;
+    node.appendChild(s("text", { class: "t-head", x: 0, y: y + 17, text: "Shipping if ordered today" }));
+    y += HEAD;
+    if (!lanes.length) {
+      node.appendChild(s("text", { class: "t-small", x: 0, y: y + 20, text: state.tier === "tk" ? "Total Kinematics designs are not on this order list." : state.tier === "study" ? "Study notes have nothing to order." : "No BOM lead times to plot yet." }));
+    }
+    var spoken = [];
+    lanes.forEach(function (lane) {
+      var phrase = ARRIVAL[lane.cls].phrase;
+      node.appendChild(s("text", { class: "t-label", x: 0, y: y + 17, text: lane.name }));
+      node.appendChild(s("text", { class: "t-small", x: 0, y: y + 33, text: lane.lead + "-day lead, order by " + shortDate.format(lane.orderBy) }));
+      var bx = x(today);
+      var ex = x(lane.eta);
+      node.appendChild(s("rect", { x: bx, y: y + 11, width: Math.max(ex - bx, 2), height: 10, rx: 2, fill: ARRIVAL[lane.cls].bar }));
+      var ox = x(lane.orderBy);
+      var cy = y + 16;
+      node.appendChild(s("path", { d: "M" + ox + "," + (cy - 6) + " L" + (ox + 6) + "," + cy + " L" + ox + "," + (cy + 6) + " L" + (ox - 6) + "," + cy + " z", fill: "#1a1d21", stroke: "#fff", "stroke-width": 1 }));
+      var text = shortDate.format(lane.eta) + ", " + phrase;
+      var fits = ex + 8 + text.length * 6.6 < W;
+      node.appendChild(s("text", { class: "t-small t-" + lane.cls, x: fits ? ex + 8 : W - 4, y: fits ? y + 20 : y + 35, "text-anchor": fits ? "start" : "end", text: text }));
+      spoken.push(lane.name + ": " + lane.lead + "-day lead, order by " + shortDate.format(lane.orderBy) + "; ordered today it arrives " + shortDate.format(lane.eta) + ", " + phrase);
+      y += LANE_ROW;
+    });
+
+    var tx = x(today);
+    var dx = x(deadline);
+    var todayFirst = today <= deadline;
+    node.appendChild(s("line", { x1: dx, x2: dx, y1: TOP - 10, y2: axisY, stroke: "#1a1d21", "stroke-width": 1.5 }));
+    node.appendChild(s("text", { class: "t-label", x: todayFirst ? dx + 6 : dx - 6, y: TOP - 14, "text-anchor": todayFirst ? "start" : "end", text: "Parts in hand, " + shortDate.format(deadline) }));
+    if (dayDiff(today, deadline) !== 0) {
+      node.appendChild(s("line", { x1: tx, x2: tx, y1: TOP - 10, y2: axisY, stroke: "#1a1d21", "stroke-width": 1.5, "stroke-dasharray": "4 3" }));
+      node.appendChild(s("text", { class: "t-label", x: todayFirst ? tx - 6 : tx + 6, y: TOP - 14, "text-anchor": todayFirst ? "end" : "start", text: "Today, " + shortDate.format(today) }));
+    }
+    node.setAttribute("aria-label", "Order timeline. Today is " + shortDate.format(today) + "; parts are due " + shortDate.format(deadline) + " and the break ends " + shortDate.format(windowEnd) + ". " + (spoken.length ? spoken.join(". ") + "." : "No builds in this filter are on the order list."));
+  }
+
+  function vendorCell(vendors) {
+    if (!vendors.length) return "None";
+    if (vendors.length <= 4) return vendors.join(", ");
+    return h("details", null, [
+      h("summary", { text: vendors.slice(0, 3).join(", ") + " and " + (vendors.length - 3) + " more" }),
+      h("p", { text: vendors.join(", ") })
+    ]);
+  }
+
+  function renderWaves() {
+    var body = byId("waves-body");
+    clear(body);
+    if (!waves.length) {
+      body.appendChild(h("tr", null, h("td", { colspan: 7, class: "empty", text: "No order waves yet; the BOM data on this page is empty." })));
+      return;
+    }
+    waves.forEach(function (w) {
+      var lines = num(w.lines);
+      var lead = num(w.max_lead_days);
+      var orderBy = parseDate(w.order_by);
+      var cells = [
+        h("td", null, [h("span", { class: "strong", text: "Wave " + w.wave }), h("span", { class: "sub", text: w.title })]),
+        h("td", null, vendorCell(list(w.vendors))),
+        h("td", { class: "num" }, [lines + " to buy", num(w.reused) ? h("span", { class: "sub", text: num(w.reused) + " reused" }) : null]),
+        h("td", { class: "num", text: money.format(num(w.usd)) }),
+        h("td", { class: "num", text: lines ? plural(lead, "day", "days") : "None" })
+      ];
+      if (orderBy && lines) {
+        var delta = dayDiff(today, orderBy);
+        var eta = addDays(today, lead);
+        var cls = arrivalClass(eta);
+        cells.push(h("td", null, [shortDate.format(orderBy), h("span", { class: "sub", text: delta < 0 ? "Passed " + relative(delta) : capitalize(relative(delta)) })]));
+        cells.push(h("td", null, h("span", { class: "state " + cls, text: shortDate.format(eta) + ", " + ARRIVAL[cls].phrase })));
+      } else {
+        cells.push(h("td", { text: "None" }));
+        cells.push(h("td", { text: "Nothing to buy" }));
+      }
+      body.appendChild(h("tr", null, cells));
+    });
+  }
+
+  function trapRow(t) {
+    var b = bySlug[t.build];
+    var part = [h("span", { text: t.item })];
+    if (t.part_number) part.push(h("span", { class: "sub mono", text: t.part_number }));
+    list(t.high_risk).forEach(function (label) { part.push(h("span", { class: "pill", text: "High-risk: " + label })); });
+    return h("tr", null, [
+      h("td", null, [
+        b && b.guide ? h("a", { href: "../" + b.guide, text: b.short || b.name }) : String(t.build),
+        h("span", { class: "sub mono", text: t.id })
+      ]),
+      h("td", null, part),
+      h("td", { class: "trap-text", text: t.warning })
+    ]);
+  }
+
+  function renderTraps() {
+    var body = byId("trap-body");
+    clear(body);
+    var scoped = traps.filter(function (t) {
+      var b = bySlug[t.build];
+      return inTier(b ? b.tier : "next");
+    });
+    var needle = state.search.trim().toLowerCase();
+    var shown = scoped.filter(function (t) {
+      if (state.riskOnly && !list(t.high_risk).length) return false;
+      if (!needle) return true;
+      var b = bySlug[t.build] || {};
+      var hay = [t.build, b.short, b.name, t.id, t.item, t.part_number, t.warning, list(t.high_risk).join(" ")].join(" ");
+      return hay.toLowerCase().indexOf(needle) !== -1;
+    });
+    shown.forEach(function (t) { body.appendChild(trapRow(t)); });
+    byId("trap-count").textContent = "Showing " + shown.length + " of " + plural(scoped.length, "trap", "traps");
+    var message = "";
+    if (!scoped.length) {
+      if (state.tier === "tk") message = "Total Kinematics designs keep their parts lists in their own repositories; their main risks are in the matrix above.";
+      else if (state.tier === "study") message = "Study notes have no parts list.";
+      else message = "No BOM traps yet.";
+    } else if (!shown.length) {
+      message = "No trap matches this search.";
+    }
+    byId("trap-table-wrap").hidden = !shown.length;
+    var empty = byId("trap-empty");
+    empty.textContent = message;
+    empty.hidden = !message;
+  }
+
+  function setTier(tier) {
+    state.tier = tier;
+    Array.prototype.forEach.call(document.querySelectorAll(".tier-buttons button"), function (button) {
+      button.setAttribute("aria-pressed", String(button.getAttribute("data-tier") === tier));
+    });
+    applyMatrixFilter();
+    renderCosts();
+    applyDagFilter();
+    renderTimeline();
+    renderTraps();
+  }
+
+  if (!bomRead.ok || !portfolioRead.ok) byId("data-error").hidden = false;
+  renderFacts();
+  renderMatrix();
+  renderCosts();
+  applyDagFilter();
+  renderTimeline();
+  renderWaves();
+  renderTraps();
+
+  Array.prototype.forEach.call(document.querySelectorAll(".tier-buttons button"), function (button) {
+    button.addEventListener("click", function () { setTier(button.getAttribute("data-tier")); });
+  });
+  byId("trap-search").addEventListener("input", function (event) {
+    state.search = event.target.value;
+    renderTraps();
+  });
+  byId("trap-risk").addEventListener("change", function (event) {
+    state.riskOnly = event.target.checked;
+    renderTraps();
+  });
+})();
+</script>
+</body>
+</html>
