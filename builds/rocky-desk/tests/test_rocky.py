@@ -1105,3 +1105,89 @@ def test_r8_command_position_diagonals_and_em_en_dash_commands(
     assert rocky_brain._safe_repr(_BadRepr()) == "<_BadRepr>"
 
 
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        # NEON-R8-3
+        "wake-up now, the meeting started",
+        "look-up 404, error code",
+        "please look-up 1984, George Orwell",
+        "power-down 3, rebooting server",
+        "look-up please, the weather",
+        "turn-left 2, chapter notes",
+        "look up-left 30, grid cell",
+        "look at the up-2-date docs",
+        "look at the right-1st lane",
+        "look at the down-3rd floor",
+        # CARBON-R8-4
+        "look-up 20,000 words in the dictionary",
+        "hey rocky, wake-up 7:00 alarm",
+        "wake-up please, call me at 7",
+        "power-down now, or wait until 5?",
+        "look at the chart right-up now, the red line",
+        "check that the tripod is up-right",
+        "look, this is down-right.",
+        # OPUS-R8-3 unhyphenated noun phrases & bare discourse check
+        "my morning wake up call",
+        "system power down menu",
+        "use look up tables",
+        "the wake up call was loud",
+        "wait up",
+    ],
+)
+def test_r9_anchored_suffix_alphanumeric_compounds_and_predicate_diagonals_stay_unknown(
+    phrase: str,
+) -> None:
+    # NEON-R8-3 / CARBON-R8-4 / OPUS-R8-3: non-command clauses and alphanumeric compounds never actuate
+    parsed = rocky_brain.parse_voice_intent(phrase)
+    assert parsed.intent == rocky_brain.Intent.UNKNOWN, (phrase, parsed)
+
+    frame = rocky_brain.RockyBrain().handle_command(phrase)
+    assert frame.intent == rocky_brain.Intent.UNKNOWN.value, (phrase, frame)
+    assert frame.pan_deg == 0.0 and frame.tilt_deg == 0.0, (phrase, frame)
+
+    sleeper = rocky_brain.RockyBrain(allow_wake_on_command=True)
+    sleeper.handle_command("go to sleep")
+    s_frame = sleeper.handle_command(phrase)
+    assert s_frame.state == rocky_brain.EyeState.SLEEPING.value, (phrase, s_frame)
+    assert s_frame.sleeping_gated is True
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected_intent"),
+    [
+        # OPUS-R8-3: all 13 natural spatial commands restored
+        ("look to your left-hand side", rocky_brain.Intent.LOOK_LEFT),
+        ("look to the right-hand side please", rocky_brain.Intent.LOOK_RIGHT),
+        ("look right-hand side", rocky_brain.Intent.LOOK_RIGHT),
+        ("look top-left", rocky_brain.Intent.LOOK_LEFT),
+        ("look upper-left", rocky_brain.Intent.LOOK_LEFT),
+        ("look at the top-left corner", rocky_brain.Intent.LOOK_LEFT),
+        ("look far-left", rocky_brain.Intent.LOOK_LEFT),
+        ("turn hard-right", rocky_brain.Intent.LOOK_RIGHT),
+        ("look up-left and hold", rocky_brain.Intent.LOOK_UP),
+        ("look left-ish", rocky_brain.Intent.LOOK_LEFT),
+        ("look up-left please and thanks", rocky_brain.Intent.LOOK_UP),
+        ("turn to the left-hand side", rocky_brain.Intent.LOOK_LEFT),
+        ("look over to the left-most monitor", rocky_brain.Intent.LOOK_LEFT),
+        # NEON-R8-3 / CARBON-R8-4: discourse dashes & idiomatic lead-ins
+        ("look-up\u2014please", rocky_brain.Intent.LOOK_UP),
+        ("look-up\u2014now", rocky_brain.Intent.LOOK_UP),
+        ("all right, look-right", rocky_brain.Intent.LOOK_RIGHT),
+        ("sorry\u2014wake-up", rocky_brain.Intent.WAKE),
+        ("wait\u2014up", rocky_brain.Intent.LOOK_UP),
+        # Controls
+        ("glance down-left at the desk", rocky_brain.Intent.LOOK_DOWN),
+        ("look down-right 15 degrees", rocky_brain.Intent.LOOK_DOWN),
+    ],
+)
+def test_r9_spatial_modifiers_diagonal_clauses_and_discourse_dashes(
+    cmd: str,
+    expected_intent: Any,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(cmd)
+    assert parsed.intent == expected_intent, (cmd, parsed)
+    frame = rocky_brain.RockyBrain().handle_command(cmd)
+    assert frame.intent == expected_intent.value, (cmd, frame)
+
+

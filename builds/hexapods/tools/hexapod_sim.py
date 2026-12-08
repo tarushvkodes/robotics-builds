@@ -278,7 +278,8 @@ class JointAngles(NamedTuple):
     tibia: float
 
     def degrees(self) -> tuple[float, float, float]:
-        return (math.degrees(self.coxa), math.degrees(self.femur), math.degrees(self.tibia))
+        clean = _clean_joint_angles(self)
+        return (math.degrees(clean.coxa), math.degrees(clean.femur), math.degrees(clean.tibia))
 
     @classmethod
     def from_degrees(cls, coxa: float, femur: float, tibia: float) -> JointAngles:
@@ -474,21 +475,56 @@ def wrap_angle(angle: float) -> float:
     return wrapped - math.pi
 
 
+def _clean_point3(name: str, point: Sequence[float]) -> tuple[float, float, float]:
+    pt_type = type(point)
+    if pt_type is tuple or pt_type is Vec3 or pt_type is list:
+        if len(point) != 3:
+            raise ValueError(f"{name} must have 3 coordinates, got {len(point)}")
+        a, b, c = point[0], point[1], point[2]
+        if (
+            type(a) is float
+            and type(b) is float
+            and type(c) is float
+            and math.isfinite(a)
+            and math.isfinite(b)
+            and math.isfinite(c)
+        ):
+            return a, b, c
+        return (
+            _require_finite(f"{name}[0]", a),
+            _require_finite(f"{name}[1]", b),
+            _require_finite(f"{name}[2]", c),
+        )
+    if isinstance(point, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+        point, Sequence
+    ):
+        raise TypeError(f"{name} must be a 3-coordinate sequence, got {_safe_repr(point)}")
+    if len(point) != 3:
+        raise ValueError(f"{name} must have 3 coordinates, got {len(point)}")
+    return (
+        _require_finite(f"{name}[0]", point[0]),
+        _require_finite(f"{name}[1]", point[1]),
+        _require_finite(f"{name}[2]", point[2]),
+    )
+
+
 def body_to_leg(leg: Leg, point: Sequence[float]) -> Vec3:
-    px = _to_float_or_inf(point[0])
-    py = _to_float_or_inf(point[1])
-    pz = _to_float_or_inf(point[2])
+    px, py, pz = _clean_point3("point", point)
     dx, dy = px - leg.mount_x, py - leg.mount_y
     c, s = math.cos(leg.yaw), math.sin(leg.yaw)
-    return Vec3(c * dx + s * dy, -s * dx + c * dy, pz)
+    lx, ly = c * dx + s * dy, -s * dx + c * dy
+    if not (math.isfinite(lx) and math.isfinite(ly)):
+        raise ValueError(f"body_to_leg result overflows IEEE-754 float for {_safe_repr(point)}")
+    return Vec3(lx, ly, pz)
 
 
 def leg_to_body(leg: Leg, point: Sequence[float]) -> Vec3:
+    x, y, z = _clean_point3("point", point)
     c, s = math.cos(leg.yaw), math.sin(leg.yaw)
-    x = _to_float_or_inf(point[0])
-    y = _to_float_or_inf(point[1])
-    z = _to_float_or_inf(point[2])
-    return Vec3(leg.mount_x + c * x - s * y, leg.mount_y + s * x + c * y, z)
+    bx, by = leg.mount_x + c * x - s * y, leg.mount_y + s * x + c * y
+    if not (math.isfinite(bx) and math.isfinite(by)):
+        raise ValueError(f"leg_to_body result overflows IEEE-754 float for {_safe_repr(point)}")
+    return Vec3(bx, by, z)
 
 
 def _planar(leg: Leg, angles: JointAngles) -> tuple[float, float]:
@@ -627,7 +663,10 @@ def inverse_kinematics(leg: Leg, target: Sequence[float]) -> JointAngles:
     tx, ty, tz = coords
     if not all(math.isfinite(v) for v in (tx, ty, tz)):
         raise UnreachableError(f"{leg.name}: non-finite target {_safe_repr(tuple(target))}")
-    lx, ly, lz = body_to_leg(leg, (tx, ty, tz))
+    try:
+        lx, ly, lz = body_to_leg(leg, (tx, ty, tz))
+    except ValueError as exc:
+        raise UnreachableError(f"{leg.name}: target overflows body_to_leg transform") from exc
     rho = math.hypot(lx, ly)
     if rho < MIN_COXA_RADIUS_MM:
         raise SingularityError(
@@ -696,11 +735,34 @@ def jacobian(leg: Leg, angles: JointAngles) -> Matrix3:
 
 
 def det3(m: Sequence[Sequence[float]]) -> float:
-    return (
-        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    if isinstance(m, (str, bytes, bytearray, memoryview, range)) or not isinstance(m, Sequence):
+        raise TypeError(f"m must be a 3x3 numeric matrix, got {_safe_repr(m)}")
+    if len(m) != 3:
+        raise ValueError(f"m must have 3 rows, got {len(m)}")
+    rows: list[tuple[float, float, float]] = []
+    for r_idx, row in enumerate(m):
+        if isinstance(row, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+            row, Sequence
+        ):
+            raise TypeError(f"m[{r_idx}] must be a 3-element row, got {_safe_repr(row)}")
+        if len(row) != 3:
+            raise ValueError(f"m[{r_idx}] must have 3 elements, got {len(row)}")
+        rows.append(
+            (
+                _require_finite(f"m[{r_idx}][0]", row[0]),
+                _require_finite(f"m[{r_idx}][1]", row[1]),
+                _require_finite(f"m[{r_idx}][2]", row[2]),
+            )
+        )
+    a, b, c = rows
+    val = (
+        a[0] * (b[1] * c[2] - b[2] * c[1])
+        - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
     )
+    if not math.isfinite(val):
+        raise ValueError("det3 overflows IEEE-754 float")
+    return val
 
 
 def jacobian_determinant(leg: Leg, angles: JointAngles) -> float:
@@ -1930,6 +1992,51 @@ def _refine_cycle_peak_torques(
     ) in interval_data:
         contact_idx = {nm: i for i, nm in enumerate(contacts)}
         n_pts = len(us)
+        last_idx = n_pts - 1
+        # Cache exact valid-to-invalid IK boundaries per leg once (shared by femur and tibia).
+        leg_edges: dict[str, tuple[dict[int, float], dict[int, float]]] = {}
+        for nm in contacts:
+            ok_flags = [row is not None and nm in row[0] for row in grid]
+            if all(ok_flags) or not any(ok_flags):
+                leg_edges[nm] = ({}, {})
+                continue
+            leg_obj_e = leg_by_name[nm]
+            bp_e = base_pts[nm]
+
+            def _pt_reachable(
+                u_val: float,
+                *,
+                _leg: Leg = leg_obj_e,
+                _bp: Vec3 = bp_e,
+                _dx: float = dx_span,
+                _dy: float = dy_span,
+            ) -> bool:
+                pt = Vec3(_bp.x + u_val * _dx, _bp.y + u_val * _dy, _bp.z)
+                return _fast_leg_torques_at_pt(_leg, pt, 1.0) is not None
+
+            e_right: dict[int, float] = {}
+            e_left: dict[int, float] = {}
+            for q in range(last_idx):
+                if ok_flags[q] and not ok_flags[q + 1]:
+                    good_u, bad_u = us[q], us[q + 1]
+                    for _ in range(36):
+                        m_u = 0.5 * (good_u + bad_u)
+                        if _pt_reachable(m_u):
+                            good_u = m_u
+                        else:
+                            bad_u = m_u
+                    e_right[q] = good_u
+                elif not ok_flags[q] and ok_flags[q + 1]:
+                    bad_u, good_u = us[q], us[q + 1]
+                    for _ in range(36):
+                        m_u = 0.5 * (bad_u + good_u)
+                        if _pt_reachable(m_u):
+                            good_u = m_u
+                        else:
+                            bad_u = m_u
+                    e_left[q + 1] = good_u
+            leg_edges[nm] = (e_left, e_right)
+
         for joint_idx, joint_name in ((0, "femur"), (1, "tibia")):
             cutoff = 0.60 * global_grid_max[joint_idx]
             for nm in contacts:
@@ -1944,7 +2051,9 @@ def _refine_cycle_peak_torques(
                 if best_neg > 0.0:
                     continue
                 best_u = us[q_min]
-                if n_pts == 1 or -best_neg < cutoff:
+                edge_left, edge_right = leg_edges[nm]
+                has_ik_cutoff = bool(edge_left or edge_right)
+                if n_pts == 1 or (not has_ik_cutoff and -best_neg < cutoff):
                     peaks.append((joint_name, (a_f + best_u * span_f) % 1.0, nm, -best_neg))
                     continue
 
@@ -1978,66 +2087,48 @@ def _refine_cycle_peak_torques(
                     return -val if math.isfinite(val) else 1.0
 
                 sub_brackets: list[tuple[float, float]] = []
-                last_idx = n_pts - 1
+                covered_left: set[int] = set()
+                covered_right: set[int] = set()
                 for q in range(1, last_idx):
                     if vals[q] <= 0.0 and vals[q] <= vals[q - 1] and vals[q] <= vals[q + 1]:
-                        lo_b = us[q - 1]
-                        hi_b = us[q + 1]
-                        if vals[q - 1] > 0.0:
-                            bad_u, good_u = us[q - 1], us[q]
-                            for _ in range(36):
-                                m_u = 0.5 * (bad_u + good_u)
-                                if _neg_tau(m_u) <= 0.0:
-                                    good_u = m_u
-                                else:
-                                    bad_u = m_u
-                            lo_b = good_u
-                        if vals[q + 1] > 0.0:
-                            good_u, bad_u = us[q], us[q + 1]
-                            for _ in range(36):
-                                m_u = 0.5 * (good_u + bad_u)
-                                if _neg_tau(m_u) <= 0.0:
-                                    good_u = m_u
-                                else:
-                                    bad_u = m_u
-                            hi_b = good_u
+                        lo_b = edge_left.get(q, us[q - 1])
+                        hi_b = edge_right.get(q, us[q + 1])
+                        if q in edge_left:
+                            covered_left.add(q)
+                        if q in edge_right:
+                            covered_right.add(q)
                         sub_brackets.append((lo_b, hi_b))
                 if vals[0] <= 0.0 and vals[0] <= vals[1]:
-                    hi0 = us[1]
-                    if vals[1] > 0.0:
-                        good_u, bad_u = us[0], us[1]
-                        for _ in range(36):
-                            m_u = 0.5 * (good_u + bad_u)
-                            if _neg_tau(m_u) <= 0.0:
-                                good_u = m_u
-                            else:
-                                bad_u = m_u
-                        hi0 = good_u
+                    hi0 = edge_right.get(0, us[1])
                     h0 = hi0 - us[0]
                     if h0 > 1e-12 and (
                         _neg_tau(hi0) < vals[0]
                         or _neg_tau(us[0] + 1e-4 * h0) < vals[0]
                         or _neg_tau(us[0] + _GOLDEN_INVPHI2 * h0) < vals[0]
                     ):
+                        if 0 in edge_right:
+                            covered_right.add(0)
                         sub_brackets.append((us[0], hi0))
                 if vals[last_idx] <= 0.0 and vals[last_idx] <= vals[last_idx - 1]:
-                    lo1 = us[last_idx - 1]
-                    if vals[last_idx - 1] > 0.0:
-                        bad_u, good_u = us[last_idx - 1], us[last_idx]
-                        for _ in range(36):
-                            m_u = 0.5 * (bad_u + good_u)
-                            if _neg_tau(m_u) <= 0.0:
-                                good_u = m_u
-                            else:
-                                bad_u = m_u
-                        lo1 = good_u
+                    lo1 = edge_left.get(last_idx, us[last_idx - 1])
                     h1 = us[last_idx] - lo1
                     if h1 > 1e-12 and (
                         _neg_tau(lo1) < vals[last_idx]
                         or _neg_tau(us[last_idx] - 1e-4 * h1) < vals[last_idx]
                         or _neg_tau(us[last_idx] - _GOLDEN_INVPHI2 * h1) < vals[last_idx]
                     ):
+                        if last_idx in edge_left:
+                            covered_left.add(last_idx)
                         sub_brackets.append((lo1, us[last_idx]))
+
+                # Also inspect any IK-cutoff boundary adjacent to a non-minimum coarse node
+                # (e.g. a post-kink spike right before IK reachability cuts off).
+                for q, good_u in edge_right.items():
+                    if q not in covered_right:
+                        sub_brackets.append((us[q], good_u))
+                for q, good_u in edge_left.items():
+                    if q not in covered_left:
+                        sub_brackets.append((good_u, us[q]))
 
                 for lo_u, hi_u in sub_brackets:
                     for ep in (lo_u, hi_u):

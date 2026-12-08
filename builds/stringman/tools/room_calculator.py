@@ -1005,44 +1005,63 @@ def power_line_budget(
         raise ValueError(
             f"loop resistance must be finite and positive, got {_safe_repr(resistance)}"
         )
-    vs2 = vs * vs
-    four_r = 4.0 * resistance
-    if math.isfinite(vs2) and math.isfinite(four_r) and four_r > 0.0:
-        max_power_w = vs2 / four_r
-    else:
-        half_v = 0.5 * vs
-        max_power_w = (half_v / resistance) * half_v
+    mv, ev = math.frexp(vs)
+    mr, er = math.frexp(resistance)
+    try:
+        max_power_w = math.ldexp((mv * mv) / mr, 2 * ev - er - 2)
+    except OverflowError as exc:
+        raise ValueError(
+            "power line max_power_w overflows or underflows IEEE-754 float "
+            f"(supply_v={_safe_repr(supply_v)}, loop_resistance_ohm={_safe_repr(resistance)})"
+        ) from exc
     if not math.isfinite(max_power_w) or max_power_w <= 0.0:
         raise ValueError(
             "power line max_power_w overflows or underflows IEEE-754 float "
             f"(supply_v={_safe_repr(supply_v)}, loop_resistance_ohm={_safe_repr(resistance)})"
         )
+    vs2 = vs * vs
+    four_r = 4.0 * resistance
+    use_direct_disc = (
+        math.isfinite(vs2)
+        and vs2 >= sys.float_info.min
+        and math.isfinite(four_r)
+        and four_r >= sys.float_info.min
+    )
     rows: list[tuple[float, float | None, float | None]] = []
     for load in loads_w:
         if not (_is_finite_real(load) and load >= 0.0):
             raise ValueError(f"load must be finite and >= 0, got {_safe_repr(load)}")
         load_f = float(load)
+        if load_f == 0.0:
+            rows.append((0.0, vs, 0.0))
+            continue
+        if load_f > max_power_w:
+            rows.append((load_f, None, None))
+            continue
         four_pr = 4.0 * load_f * resistance
-        if math.isfinite(vs2) and math.isfinite(four_pr):
+        if use_direct_disc and math.isfinite(four_pr) and four_pr >= sys.float_info.min:
             disc = vs2 - four_pr
-            if disc < 0.0:
-                rows.append((load_f, None, None))
-                continue
-            v_load = (vs + math.sqrt(disc)) / 2.0
+            v_load = (vs + math.sqrt(max(0.0, disc))) / 2.0
         else:
-            ratio = load_f / max_power_w
-            if not math.isfinite(ratio) or ratio > 1.0:
+            ml, el = math.frexp(load_f)
+            try:
+                ratio = math.ldexp((ml * mr) / (mv * mv), el + er + 2 - 2 * ev)
+            except OverflowError:
+                ratio = math.inf
+            if not math.isfinite(ratio) or ratio > 1.0 + 1e-12:
                 rows.append((load_f, None, None))
                 continue
-            v_load = 0.5 * vs * (1.0 + math.sqrt(max(0.0, 1.0 - ratio)))
+            factor = 0.5 * (1.0 + math.sqrt(max(0.0, 1.0 - min(1.0, ratio))))
+            v_load = vs * factor
         if not (math.isfinite(v_load) and v_load > 0.0):
             raise ValueError(
                 f"computed load voltage is non-finite or non-positive for load={_safe_repr(load)}"
             )
         current_a = load_f / v_load
-        if not math.isfinite(current_a):
+        if not math.isfinite(current_a) or current_a <= 0.0:
             raise ValueError(
-                f"computed load current overflows IEEE-754 float for load={_safe_repr(load)}"
+                "computed load current overflows or underflows IEEE-754 float "
+                f"for load={_safe_repr(load)}"
             )
         rows.append((load_f, v_load, current_a))
     return PowerLineBudget(len_f, resistance, max_power_w, tuple(rows))

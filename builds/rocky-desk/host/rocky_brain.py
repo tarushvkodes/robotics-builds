@@ -318,7 +318,17 @@ _EXTRA_HYPHEN_CHARS: frozenset[str] = frozenset(
     }
 )
 _CLAUSE_DASH_LEAD_RE = re.compile(
-    r"(?:^|[\s,;:.!?])(?:rocky|hey|hi|ok|okay|yo|hello|please|now|well)$",
+    r"(?:^|[\s,;:.!?])(?:rocky|hey|hi|ok|okay|yo|hello|please|now|well|"
+    r"sorry|wait|actually|alright|all\s+right)$",
+    re.IGNORECASE,
+)
+_CLAUSE_DASH_TRAIL_RE = re.compile(
+    r"^(?:please|now|right\s+(?:now|away)|rocky)\b",
+    re.IGNORECASE,
+)
+_LEADING_INTERJECTION_PAUSE_RE = re.compile(
+    r"^(?:wait|sorry|actually|um|uh|all\s+right|alright)\s*[,;:\u2013\u2014\u2015]\s*"
+    r"(?=(?:up|down|left|right|wake|power|look|turn|tilt|glance|pan|face|check|center|sleep|go\s+to\s+sleep)\b)",
     re.IGNORECASE,
 )
 _SPATIAL_HYPHEN_ALLOWLIST: frozenset[str] = frozenset(
@@ -333,7 +343,13 @@ _SPATIAL_HYPHEN_ALLOWLIST: frozenset[str] = frozenset(
         "right-down",
     }
 )
-_COMMAND_HYPHEN_ALLOWLIST: frozenset[str] = frozenset(
+_NON_DIR_COMMAND_HYPHEN_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "wake-up",
+        "power-down",
+    }
+)
+_DIR_COMMAND_HYPHEN_ALLOWLIST: frozenset[str] = frozenset(
     {
         "look-up",
         "look-down",
@@ -355,33 +371,59 @@ _COMMAND_HYPHEN_ALLOWLIST: frozenset[str] = frozenset(
         "face-right",
         "check-left",
         "check-right",
-        "wake-up",
-        "power-down",
     }
 )
 _HYPHEN_DIR_COMPOUND_RE = re.compile(
     r"\b(?:[a-z0-9]+(?:-[a-z0-9]+)*-(?:up|down|left|right)s?|"
-    r"(?:up|down|left|right)-[a-z]+(?:-[a-z0-9]+)*)\b",
+    r"(?:up|down|left|right)-[a-z0-9]+(?:-[a-z0-9]+)*)\b",
+    re.IGNORECASE,
+)
+_SPATIAL_MODIFIER_RE = re.compile(
+    r"\b(?:(?P<hand>left|right)-hand|"
+    r"(?:top|upper|bottom|lower|far|hard|extreme)-(?P<pos>left|right)|"
+    r"(?P<approx>left|right)-(?:most|ish))\b",
+    re.IGNORECASE,
+)
+_SPATIAL_PREFIX_RE = re.compile(
+    r"\b(?:look|turn|glance|pan|face|tilt|point)\b"
+    r"(?:\s+(?:over|back|slightly|a\s+bit|a\s+little|straight))*"
+    r"(?:\s+(?:to|toward|towards|at))?"
+    r"(?:\s+(?:the|your))?\s*$",
     re.IGNORECASE,
 )
 _COMMAND_PREFIX_RE = re.compile(
-    r"^(?:(?:(?:hey|hi|ok|okay|yo|hello|well)\s*,?\s+)?(?:rocky\s*,?\s+)?)?"
+    r"^[\s,;:.!?]*(?:(?:(?:hey|hi|ok|okay|yo|hello|well|sorry|wait|actually|alright|all\s+right)\s*,?\s+)?"
+    r"(?:rocky\s*,?\s+)?)?"
     r"(?:(?:please|now|just|(?:it(?:'s|\s+is)\s+)?time\s+to|"
     r"(?:ready|need|want|going|about)\s+to|can\s+you|could\s+you|"
     r"would\s+you|go\s+ahead\s+and)\s*,?\s+)*$",
     re.IGNORECASE,
 )
-_COMMAND_SUFFIX_RE = re.compile(
-    r"^(?:\s*(?:$|[,;:!?.](?:\s*(?:please|now|right\s+(?:now|away)|rocky))*[\s!?.]*$)|"
-    r"\s+(?:please|now|right\s+(?:now|away)|rocky|"
-    r"(?:by\s+)?-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)"
-    r"(?:\s*(?:$|[,;:!?.]|please\b|now\b|rocky\b)))",
+_POLITE_TAIL = (
+    r"(?:[\s,;:-]*(?:please|now|right\s+(?:now|away)|rocky|thanks|thank\s+you)\b)*"
+)
+_NUM_DEG_TOKEN = r"-?\d+(?:,\d{3})*(?:[.,]\d+)?(?:\s*(?:deg|degs|degree|degrees)\b)?"
+_NON_DIR_COMMAND_SUFFIX_RE = re.compile(
+    rf"^{_POLITE_TAIL}[\s!?.]*$",
+    re.IGNORECASE,
+)
+_DIR_COMMAND_SUFFIX_RE = re.compile(
+    rf"^(?:\s+(?:by\s+)?{_NUM_DEG_TOKEN}(?![:\d]))?{_POLITE_TAIL}[\s!?.]*$",
+    re.IGNORECASE,
+)
+_SPATIAL_SUFFIX_RE = re.compile(
+    rf"^(?:"
+    rf"(?:\s+(?:by\s+)?{_NUM_DEG_TOKEN}(?![:\d]))?{_POLITE_TAIL}[\s!?.]*$"
+    rf"|{_POLITE_TAIL}\s+(?:and|then)\s+(?:hold|stay|pause|wait|stop|freeze|keep|thank(?:s|\s+you)|blink|smile)\b[\s!?.]*$"
+    rf"|\s+(?:at|toward|towards|to)\s+(?:the|my|your)\s+(?:desk|floor|ceiling|sky|corner|window|door|monitor|screen|wall|shelf)\b[\s!?.]*$"
+    rf"|\s+(?:corner|side)\b{_POLITE_TAIL}[\s!?.]*$"
+    rf")",
     re.IGNORECASE,
 )
 
 
 def _normalize_unicode_dashes(text: str) -> str:
-    """Normalize Unicode dash/hyphen characters, treating vocative/spaced em/en dashes as clause breaks."""
+    """Normalize Unicode dash/hyphen characters, treating vocative/spaced/clause em/en dashes as spaces."""
     out: list[str] = []
     n = len(text)
     for idx, ch in enumerate(text):
@@ -393,10 +435,12 @@ def _normalize_unicode_dashes(text: str) -> str:
             prev_ch = text[idx - 1] if idx > 0 else ""
             next_ch = text[idx + 1] if idx + 1 < n else ""
             prefix = "".join(out)
+            rest = text[idx + 1 :]
             if (
                 prev_ch.isspace()
                 or next_ch.isspace()
                 or _CLAUSE_DASH_LEAD_RE.search(prefix) is not None
+                or _CLAUSE_DASH_TRAIL_RE.search(rest) is not None
             ):
                 out.append(" ")
                 continue
@@ -404,18 +448,43 @@ def _normalize_unicode_dashes(text: str) -> str:
     return "".join(out)
 
 
+def _resolve_spatial_modifiers(text: str) -> str:
+    """Resolve hyphenated spatial handedness/position modifiers in command position to bare directions."""
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix = text[: match.start()]
+        if _SPATIAL_PREFIX_RE.search(prefix):
+            return match.group("hand") or match.group("pos") or match.group("approx") or match.group(0)
+        return match.group(0)
+
+    return _SPATIAL_MODIFIER_RE.sub(_replace, text)
+
+
 def _neutralize_hyphen_up_down(text: str) -> str:
     """Collapse hyphenated direction compounds unless allowlisted as spatial diagonals or imperative commands."""
 
     def _replace(match: re.Match[str]) -> str:
         token = match.group(0)
+        prefix = text[: match.start()]
         suffix = text[match.end() :]
-        if token in _SPATIAL_HYPHEN_ALLOWLIST and _COMMAND_SUFFIX_RE.search(suffix):
+        if (
+            token in _SPATIAL_HYPHEN_ALLOWLIST
+            and _SPATIAL_PREFIX_RE.search(prefix)
+            and _SPATIAL_SUFFIX_RE.search(suffix)
+        ):
             return token
-        if token in _COMMAND_HYPHEN_ALLOWLIST:
-            prefix = text[: match.start()]
-            if _COMMAND_PREFIX_RE.search(prefix) and _COMMAND_SUFFIX_RE.search(suffix):
-                return token
+        if (
+            token in _NON_DIR_COMMAND_HYPHEN_ALLOWLIST
+            and _COMMAND_PREFIX_RE.search(prefix)
+            and _NON_DIR_COMMAND_SUFFIX_RE.search(suffix)
+        ):
+            return token
+        if (
+            token in _DIR_COMMAND_HYPHEN_ALLOWLIST
+            and _COMMAND_PREFIX_RE.search(prefix)
+            and _DIR_COMMAND_SUFFIX_RE.search(suffix)
+        ):
+            return token
         return token.replace("-", "")
 
     return _HYPHEN_DIR_COMPOUND_RE.sub(_replace, text)
@@ -426,9 +495,15 @@ def _normalize_text(text: str) -> str:
     # Normalize curly/grave apostrophes before dash/compound checks so possessives like "rocky's" stay intact.
     for apos in ("\u2018", "\u2019", "\u02bc", "`"):
         lowered = lowered.replace(apos, "'")
-    # Normalize Unicode dashes/hyphens: vocative/spaced em/en dashes act as clause separators,
+    # Strip explicit leading discourse interjection + clause-pause punctuation ("sorry—wake-up",
+    # "wait—up", "all right, look-right") while leaving unpunctuated phrases like "wait up" intact.
+    lowered = _LEADING_INTERJECTION_PAUSE_RE.sub("", lowered)
+    # Normalize Unicode dashes/hyphens: vocative/spaced/clause em/en dashes act as clause separators,
     # while intra-word Unicode dashes map to '-' so compound collapsing sees one uniform form.
     lowered = _normalize_unicode_dashes(lowered)
+    # Resolve command-position spatial modifiers ("left-hand", "top-left", "far-left", "hard-right",
+    # "left-most", "left-ish") before collapsing non-command direction compounds.
+    lowered = _resolve_spatial_modifiers(lowered)
     # Collapse hyphenated direction/up/down compounds into single tokens except allowlisted spatial
     # diagonals and hyphenated commands in imperative command position, so modified noun phrases
     # ("morning wake-up call", "system power-down menu", "DNS look-up", "left-over pizza", "1-up")
@@ -453,7 +528,9 @@ _NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_SPATIAL_PHRASAL_RE = re.compile(
-    r"\b(?:look\s+up\s+(?:the|a|an|my|this|that|some|what|how|why|who|where)\b"
+    r"\b(?:look\s+up\s+(?:the|a|an|my|this|that|some|what|how|why|who|where|tables?)\b"
+    r"|wake\s+up\s+(?:calls?|alarms?|routines?)\b"
+    r"|power\s+down\s+(?:menus?|manuals?|modes?|sequences?)\b"
     r"|what(?:'s|\s+is)\s+left\b"
     r"|(?:nothing|anything|something|time|days?|minutes?)\s+left\b)",
     re.IGNORECASE,
@@ -585,6 +662,13 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
             prefix = after[: tok.start()]
             if _PRE_TOKEN_CONTRAST_RE.search(prefix):
                 continue
+            if tok.group(0) == "floor" and re.search(
+                r"\b(?:\w*\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth|"
+                r"sixth|seventh|eighth|ninth|tenth|ground|top|upper|lower|next|"
+                r"main|dance|shop|factory|trading|ocean|sea)\s+$",
+                prefix,
+            ):
+                continue
             if tok.lastgroup == "left" and verb in _PAN_VERBS:
                 return Intent.LOOK_LEFT, 1.0
             if tok.lastgroup == "right" and verb in _PAN_VERBS:
@@ -638,7 +722,8 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
                 )
 
     # Strip idiomatic non-directional "right" phrases before positional direction scanning.
-    dir_norm = _normalize_text(_IDIOMATIC_RIGHT_RE.sub(" ", raw.strip().lower()))
+    dir_raw = _IDIOMATIC_RIGHT_RE.sub(" ", raw.strip().lower()).lstrip(" ,;:.-")
+    dir_norm = _normalize_text(dir_raw)
     resolved = _resolve_directional_intent(dir_norm)
     if resolved is not None:
         intent, confidence = resolved

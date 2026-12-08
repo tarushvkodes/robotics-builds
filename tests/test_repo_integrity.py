@@ -1927,4 +1927,33 @@ def test_r5_carbon_remaining_whole_build_carry_status_and_composite_cartline(
     assert "1 not ordered" in summary and "1 2 not ordered, 1 shipped" in summary, summary
 
 
+def test_r9_all_six_build_tools_safe_repr_contract() -> None:
+    import importlib.util
+
+    # CARBON-R8-7 / NEON-R8-6: enforce portfolio-wide _safe_repr contract across all 6 build tools
+    class _BadRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("boom repr")
+
+    huge = 10**5000
+    tool_helpers = (
+        ("builds/so-101/tools/verify_servos.py", "_safe_int_repr"),
+        ("builds/rocky-desk/host/rocky_brain.py", "_safe_repr"),
+        ("builds/hexapods/tools/hexapod_sim.py", "_safe_repr"),
+        ("builds/stringman/tools/room_calculator.py", "_safe_repr"),
+        ("builds/amazinghand/tools/so101_hand_bridge.py", "_safe_repr"),
+        ("builds/xlerobot/tools/omni_kinematics.py", "_safe_repr"),
+    )
+    for idx, (rel_path, fn_name) in enumerate(tool_helpers):
+        spec = importlib.util.spec_from_file_location(f"r9_tool_{idx}", ROOT / rel_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        helper = getattr(mod, fn_name)
+        assert helper(_BadRepr()) == "<_BadRepr>", rel_path
+        huge_repr = helper(huge)
+        assert "4300" not in huge_repr and len(huge_repr) < 64, (rel_path, huge_repr)
+
+
 

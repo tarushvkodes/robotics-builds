@@ -110,7 +110,7 @@ def _safe_repr(
             _seen.discard(obj_id)
     try:
         return repr(value)
-    except ValueError:
+    except Exception:  # noqa: BLE001
         return f"<{type(value).__name__}>"
 
 

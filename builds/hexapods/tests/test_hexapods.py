@@ -264,7 +264,7 @@ def test_neutral_stance_is_reachable_and_far_from_singular() -> None:
 )
 def test_unreachable_targets_are_rejected(local: tuple[float, float, float], match: str) -> None:
     for leg in HEX.legs:
-        target = _local(leg, *local)
+        target = _local(leg, *local) if all(math.isfinite(v) for v in local) else local
         with pytest.raises(hs.UnreachableError, match=match):
             hs.inverse_kinematics(leg, target)
         assert not hs.is_reachable(leg, target)
@@ -1959,6 +1959,43 @@ def test_r8_huge_int_geometry_and_torque_guards() -> None:
             raise RuntimeError("boom")
 
     assert hs._safe_repr(_BadRepr()) == "<_BadRepr>"
+
+
+def test_r9_ik_cutoff_post_kink_steps_invariance_and_transform_det3_guards() -> None:
+    # CARBON-R8-6: unilateral load-share kink followed by IK cutoff stays --steps invariant
+    h = hs.default_hexapod(mass_kg=2.5, com_offset=(-126.5, 102.8))
+    reps = [
+        hs.simulate_gait(h, "ripple", steps=st, stride_mm=370.0, heading_deg=-38.0)
+        for st in (1, 12, 24, 180, 360)
+    ]
+    fems = [r.peak_torque("femur")[0] for r in reps]
+    tibs = [r.peak_torque("tibia")[0] for r in reps]
+    assert max(fems) - min(fems) < 1e-5, fems
+    assert max(tibs) - min(tibs) < 1e-5, tibs
+    assert len({r.torque_status() for r in reps}) == 1
+
+    # CARBON-R8-6: body_to_leg, leg_to_body, det3, and JointAngles.degrees reject 10**5000 & non-finite cleanly
+    leg0 = h.legs[0]
+    big = 10**5000
+    for fn in (
+        lambda: hs.body_to_leg(leg0, (big, big, 0)),
+        lambda: hs.body_to_leg(leg0, (math.nan, 0.0, 0.0)),
+        lambda: hs.body_to_leg(leg0, (1.5e308, 1.5e308, 0.0)),
+        lambda: hs.leg_to_body(leg0, (big, big, 0)),
+        lambda: hs.leg_to_body(leg0, (math.inf, 0.0, 0.0)),
+        lambda: hs.leg_to_body(leg0, (1.5e308, -1.5e308, 0.0)),
+        lambda: hs.det3([[big, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        lambda: hs.det3([[math.nan, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        lambda: hs.JointAngles(big, 0.0, 0.0).degrees(),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            fn()
+        assert "4300" not in str(exc_info.value)
+
+    # Overflowing finite coordinates in IK still raise UnreachableError (KinematicsError)
+    with pytest.raises(hs.UnreachableError):
+        hs.inverse_kinematics(leg0, (1.5e308, 1.5e308, 0.0))
+    assert not hs.is_reachable(leg0, (1.5e308, 1.5e308, 0.0))
 
 
 

@@ -992,4 +992,19 @@ def test_r7_profile_type_guard_and_node_budgeted_safe_repr() -> None:
             assert "4300" not in str(exc_info.value)
 
 
+def test_r9_raising_repr_never_escapes_public_validators() -> None:
+    from ..tools import omni_kinematics as ok
+
+    # NEON-R8-6 / CARBON-R8-7: custom __repr__ raising RuntimeError never masks domain TypeError/ValueError
+    class _BadRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("boom repr")
+
+    assert ok._safe_repr(_BadRepr()) == "<_BadRepr>"
+    with pytest.raises(TypeError, match="<_BadRepr>"):
+        ChassisTwist(_BadRepr(), 0.0, 0.0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="<_BadRepr>"):
+        OmniBaseGeometry(wheel_radius_m=_BadRepr())  # type: ignore[arg-type]
+
+
 

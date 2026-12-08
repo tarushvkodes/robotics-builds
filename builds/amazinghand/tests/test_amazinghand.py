@@ -1060,4 +1060,19 @@ def test_r7_ticks_extreme_float_clamp_and_node_budgeted_safe_repr() -> None:
         assert "4300" not in str(exc_k.value)
 
 
+def test_r9_raising_repr_never_escapes_public_validators() -> None:
+    from ..tools import so101_hand_bridge as hb
+
+    # NEON-R8-6 / CARBON-R8-7: custom __repr__ raising RuntimeError never masks domain ValueError/RailVoltageError
+    class _BadRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("boom repr")
+
+    assert hb._safe_repr(_BadRepr()) == "<_BadRepr>"
+    with pytest.raises(ValueError, match="<_BadRepr>"):
+        FingerPose(_BadRepr(), 0.0)  # type: ignore[arg-type]
+    with pytest.raises(RailVoltageError, match="<_BadRepr>"):
+        validate_supply_voltage(_BadRepr())  # type: ignore[arg-type]
+
+
 

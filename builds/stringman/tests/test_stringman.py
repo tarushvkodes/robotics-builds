@@ -1086,6 +1086,40 @@ def test_r8_power_line_budget_extreme_finite_overflow_guards() -> None:
     assert rc._safe_repr(_BadRepr()) == "<_BadRepr>"
 
 
+def test_r9_power_line_budget_exponent_scaled_subnormal_and_underflow_guards() -> None:
+    # NEON-R8-5 / CARBON-R8-5: small balanced scales must NOT underflow vs*vs to 0.0
+    b_bal = rc.power_line_budget(1e-200, supply_v=1e-200, loads_w=(1e-201,), ohm_per_m=1.0, conductors=1)
+    assert math.isclose(b_bal.max_power_w, 2.5e-201, rel_tol=1e-12)
+    load_w, v_load, amps = b_bal.loads[0]
+    assert load_w == 1e-201 and v_load is not None and amps is not None
+    assert math.isfinite(v_load) and v_load > 0.0
+    assert math.isfinite(amps) and amps > 0.0
+    assert math.isclose(v_load * amps, load_w, rel_tol=1e-12)
+
+    # NEON-R8-5 regression case: exact normal max_power_w with subnormal vs*vs
+    b_neon = rc.power_line_budget(
+        length_m=1e-200, supply_v=1e-170, loads_w=(1e-42,), ohm_per_m=1e-100, conductors=1
+    )
+    assert math.isclose(b_neon.max_power_w, 2.5e-41, rel_tol=1e-12)
+    assert b_neon.loads[0][1] is not None and b_neon.loads[0][2] is not None
+
+    # Full 53-bit precision when vs*vs would otherwise fall into IEEE-754 subnormals
+    b_prec = rc.power_line_budget(1.0, supply_v=1e-155, loads_w=(1e-12,), ohm_per_m=1e-300, conductors=1)
+    assert abs(b_prec.max_power_w - 2.5e-11) / 2.5e-11 < 1e-15
+
+    # CARBON-R8-5: subnormal vs*vs never violates load <= max_power_w invariant
+    b_sub = rc.power_line_budget(
+        1.0, supply_v=1e-161, loads_w=(2.48e-23, 2.51e-23), ohm_per_m=1e-300, conductors=1
+    )
+    assert math.isclose(b_sub.max_power_w, 2.5e-23, rel_tol=1e-12)
+    assert b_sub.loads[0][0] <= b_sub.max_power_w and b_sub.loads[0][1] is not None
+    assert b_sub.loads[1] == (2.51e-23, None, None)
+
+    # CARBON-R8-5: positive load whose current underflows to 0.0 A must raise ValueError
+    with pytest.raises(ValueError, match="overflows or underflows"):
+        rc.power_line_budget(1e200, supply_v=1e200, loads_w=(1e-200,), ohm_per_m=1.0, conductors=1)
+
+
 
 
 
