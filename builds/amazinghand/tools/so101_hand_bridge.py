@@ -47,6 +47,7 @@ SCS0009_MIN_TICK = 0
 SCS0009_MAX_TICK = 1023
 SCS0009_CENTER_TICK = 512
 SCS0009_TRAVEL_DEG = 300.0
+SCS0009_HALF_TRAVEL_DEG = SCS0009_TRAVEL_DEG / 2.0
 SCS_BROADCAST_ID = 0xFE
 SCS_MAX_SERVO_ID = 253
 
@@ -164,6 +165,11 @@ class DifferentialKinematicsParams:
             raise ValueError("abd_min_deg must be strictly less than abd_max_deg.")
         if servo_min >= servo_max:
             raise ValueError("servo_min_deg must be strictly less than servo_max_deg.")
+        if servo_min < -SCS0009_HALF_TRAVEL_DEG or servo_max > SCS0009_HALF_TRAVEL_DEG:
+            raise ValueError(
+                f"servo_min_deg/servo_max_deg ({servo_min}, {servo_max}) must stay within the "
+                f"SCS0009 +/-{SCS0009_HALF_TRAVEL_DEG:g} deg (0..1023 tick) window."
+            )
 
 
 @dataclass(frozen=True)
@@ -330,13 +336,26 @@ def validate_bus_topology(
     arm_bus_name: str = "sts_arm_bus",
     arm_sts_ids: Sequence[int] = DEFAULT_SO101_STS_IDS,
     shared_physical_bus: bool = False,
+    allow_mixed_protocol: bool = False,
 ) -> BusValidationReport:
     """Enforce Traps #1, #2, and #3 across single-hand, dual-hand, and SO-101 setups."""
     if not hands:
         raise ValueError("At least one HandConfig is required.")
-    validated_arm_ids = [_require_int("arm_sts_id", sid) for sid in arm_sts_ids]
+    validated_arm_ids: list[int] = []
+    seen_arm_ids: set[int] = set()
+    for sid in arm_sts_ids:
+        arm_id = _require_int("arm_sts_id", sid)
+        if not (0 <= arm_id <= SCS_MAX_SERVO_ID):
+            raise ValueError(
+                f"arm_sts_id {arm_id} is outside valid Feetech bus ID range 0..{SCS_MAX_SERVO_ID}."
+            )
+        if arm_id in seen_arm_ids:
+            raise ValueError(f"Duplicate arm_sts_id {arm_id} in arm_sts_ids.")
+        seen_arm_ids.add(arm_id)
+        validated_arm_ids.append(arm_id)
 
     warnings: list[str] = []
+    warned_buses: set[str] = set()
     allocations: dict[str, dict[FingerName, tuple[int, int]]] = {}
     seen_sides: set[str] = set()
     bus_id_owners: dict[str, dict[int, str]] = {}
@@ -352,14 +371,15 @@ def validate_bus_topology(
 
         hand_alloc = allocate_hand_ids(hand.side, hand.resolved_start_id())
         allocations[hand.side] = hand_alloc
-        owners = bus_id_owners.setdefault(hand.bus_name, {})
+        effective_bus = arm_bus_name if shared_physical_bus else hand.bus_name
+        owners = bus_id_owners.setdefault(effective_bus, {})
 
         for finger, (id_a, id_b) in hand_alloc.items():
             for channel, servo_id in (("a", id_a), ("b", id_b)):
                 label = f"{hand.side}:{finger}:{channel}"
                 if servo_id in owners:
                     raise BusCollisionError(
-                        f"Servo ID collision on bus '{hand.bus_name}': ID {servo_id} "
+                        f"Servo ID collision on bus '{effective_bus}': ID {servo_id} "
                         f"claimed by both '{owners[servo_id]}' and '{label}'. "
                         "Use right=1..8 and left=9..16 for dual hands on one bus."
                     )
@@ -373,15 +393,26 @@ def validate_bus_topology(
             if overlap:
                 raise BusCollisionError(
                     f"Bus ID collision between AmazingHand ({hand.side}) SCS0009 IDs and "
-                    f"SO-101 STS3215 IDs on shared bus '{hand.bus_name}': colliding IDs {overlap}. "
-                    "Either put AmazingHand on a dedicated Waveshare driver board (~$11) or "
-                    "reassign non-overlapping IDs (e.g. start_id >= 7)."
+                    f"SO-101 STS3215 IDs on shared bus '{effective_bus}': colliding IDs {overlap}. "
+                    "Use a dedicated Waveshare driver board (~$10.60, WS-25514) for AmazingHand: "
+                    "rustypot SCS and LeRobot STS cannot share an active half-duplex UART bus."
                 )
-            warnings.append(
-                f"Mixed-protocol warning on bus '{hand.bus_name}': AmazingHand uses Feetech SCS "
-                "(big-endian, rustypot) while SO-101 uses Feetech STS (little-endian, LeRobot). "
-                "For simultaneous arm+hand control, use a dedicated 3rd Waveshare driver board (~$11)."
-            )
+            if not allow_mixed_protocol:
+                raise BusCollisionError(
+                    f"Mixed-protocol bus error on '{effective_bus}': AmazingHand uses Feetech SCS "
+                    "(big-endian, rustypot) while SO-101 uses Feetech STS (little-endian, LeRobot) "
+                    "and cannot share an active half-duplex UART bus. Use a dedicated 3rd Waveshare "
+                    "driver board (~$10.60, WS-25514), or pass allow_mixed_protocol=True / "
+                    "--allow-mixed-protocol only for sequential bench testing."
+                )
+            if effective_bus not in warned_buses:
+                warned_buses.add(effective_bus)
+                warnings.append(
+                    f"Mixed-protocol warning on bus '{effective_bus}': AmazingHand uses Feetech SCS "
+                    "(big-endian, rustypot) while SO-101 uses Feetech STS (little-endian, LeRobot). "
+                    "Acknowledged for sequential bench testing only; simultaneous arm+hand control "
+                    "requires a dedicated 3rd Waveshare driver board (~$10.60, WS-25514)."
+                )
 
     return BusValidationReport(
         valid=True,
@@ -477,19 +508,37 @@ def servos_to_finger(
     return FingerPose(flex_deg=flex_deg, abd_deg=abd_deg)
 
 
-def deg_to_scs_ticks(angle_deg: float, *, center_tick: int = SCS0009_CENTER_TICK) -> int:
-    """Convert neutral-referenced angle (deg) to clamped 10-bit SCS0009 position ticks (0..1023)."""
-    angle = _require_finite_float("angle_deg", angle_deg)
+def _validate_center_tick(center_tick: int) -> int:
     center = _require_int("center_tick", center_tick)
+    if center < SCS0009_MIN_TICK or center > SCS0009_MAX_TICK:
+        raise ValueError(
+            f"center_tick {center} out of 10-bit range [{SCS0009_MIN_TICK}, {SCS0009_MAX_TICK}]."
+        )
+    return center
+
+
+def deg_to_scs_ticks_with_clamp(
+    angle_deg: float, *, center_tick: int = SCS0009_CENTER_TICK
+) -> tuple[int, bool]:
+    """Convert neutral-referenced angle (deg) to 10-bit SCS0009 ticks (0..1023) plus saturation flag."""
+    angle = _require_finite_float("angle_deg", angle_deg)
+    center = _validate_center_tick(center_tick)
     ticks_per_deg = SCS0009_MAX_TICK / SCS0009_TRAVEL_DEG
     raw = round(center + (angle * ticks_per_deg))
-    return max(SCS0009_MIN_TICK, min(SCS0009_MAX_TICK, int(raw)))
+    clamped = max(SCS0009_MIN_TICK, min(SCS0009_MAX_TICK, raw))
+    return clamped, (clamped != raw)
+
+
+def deg_to_scs_ticks(angle_deg: float, *, center_tick: int = SCS0009_CENTER_TICK) -> int:
+    """Convert neutral-referenced angle (deg) to clamped 10-bit SCS0009 position ticks (0..1023)."""
+    ticks, _ = deg_to_scs_ticks_with_clamp(angle_deg, center_tick=center_tick)
+    return ticks
 
 
 def scs_ticks_to_deg(ticks: int, *, center_tick: int = SCS0009_CENTER_TICK) -> float:
     """Convert 10-bit SCS0009 position ticks (0..1023) to neutral-referenced angle (deg)."""
     tick_val = _require_int("ticks", ticks)
-    center = _require_int("center_tick", center_tick)
+    center = _validate_center_tick(center_tick)
     if tick_val < SCS0009_MIN_TICK or tick_val > SCS0009_MAX_TICK:
         raise ValueError(
             f"SCS0009 ticks {tick_val} out of 10-bit range [{SCS0009_MIN_TICK}, {SCS0009_MAX_TICK}]."
@@ -614,6 +663,7 @@ class SO101HandBridge:
         arm_bus_name: str = "sts_arm_bus",
         arm_sts_ids: Sequence[int] = DEFAULT_SO101_STS_IDS,
         shared_physical_bus: bool = False,
+        allow_mixed_protocol: bool = False,
     ) -> None:
         validate_supply_voltage(bus.supply_voltage_v)
         self.report = validate_bus_topology(
@@ -621,6 +671,7 @@ class SO101HandBridge:
             arm_bus_name=arm_bus_name,
             arm_sts_ids=arm_sts_ids,
             shared_physical_bus=shared_physical_bus,
+            allow_mixed_protocol=allow_mixed_protocol,
         )
         self.hands: dict[HandSide, HandConfig] = {h.side: h for h in hands}
         self.bus = bus
@@ -662,14 +713,24 @@ class SO101HandBridge:
                 params=self.kinematics,
                 clamp=True,
             )
-            any_clamped = any_clamped or pose_clamped or pair.clamped
-            clamped_poses[finger] = pose
+            tick_a, sat_a = deg_to_scs_ticks_with_clamp(pair.servo_a_deg)
+            tick_b, sat_b = deg_to_scs_ticks_with_clamp(pair.servo_b_deg)
+            any_clamped = any_clamped or pose_clamped or pair.clamped or sat_a or sat_b
+
+            sent_a = scs_ticks_to_deg(tick_a) if sat_a else pair.servo_a_deg
+            sent_b = scs_ticks_to_deg(tick_b) if sat_b else pair.servo_b_deg
+            clamped_poses[finger] = servos_to_finger(
+                sent_a,
+                sent_b,
+                hand_side=hand_side,
+                params=self.kinematics,
+            )
 
             id_a, id_b = alloc[finger]
-            servo_angles[id_a] = pair.servo_a_deg
-            servo_angles[id_b] = pair.servo_b_deg
-            servo_ticks[id_a] = deg_to_scs_ticks(pair.servo_a_deg)
-            servo_ticks[id_b] = deg_to_scs_ticks(pair.servo_b_deg)
+            servo_angles[id_a] = sent_a
+            servo_angles[id_b] = sent_b
+            servo_ticks[id_a] = tick_a
+            servo_ticks[id_b] = tick_b
 
         packets = self.bus.write_goal_positions(servo_ticks, time_ms=time_ms, speed=speed)
         return BridgeCommandResult(
@@ -935,6 +996,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Assume AmazingHand shares the physical serial bus with SO-101 STS3215 IDs 1..6.",
     )
     parser.add_argument(
+        "--allow-mixed-protocol",
+        action="store_true",
+        help=(
+            "Explicitly acknowledge mixed SCS/STS sequential bench use with --shared-with-so101 "
+            "(not safe for simultaneous active arm+hand control)."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON output.",
@@ -946,32 +1015,60 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if not any(
+    has_action = any(
         (args.demo, args.validate_bus, args.preset is not None, args.lerobot_gripper is not None)
-    ):
-        parser.print_help()
-        return 0
+    )
+    has_options = any(
+        (
+            args.hands is not None,
+            args.voltage is not None,
+            args.variant is not None,
+            args.right_start_id is not None,
+            args.left_start_id is not None,
+            args.shared_with_so101,
+            args.allow_mixed_protocol,
+            args.gripper_scale is not None,
+            args.json,
+        )
+    )
 
     if args.gripper_scale is not None and args.lerobot_gripper is None:
         parser.error("--gripper-scale is only valid with --lerobot-gripper.")
 
-    if args.demo:
-        ignored = any(
-            (
-                args.hands is not None,
-                args.voltage is not None,
-                args.variant is not None,
-                args.right_start_id is not None,
-                args.left_start_id is not None,
-                args.shared_with_so101,
-                args.gripper_scale is not None,
-            )
+    if args.allow_mixed_protocol and not args.shared_with_so101:
+        parser.error("--allow-mixed-protocol requires --shared-with-so101.")
+
+    if args.demo and (
+        args.hands is not None
+        or args.voltage is not None
+        or args.variant is not None
+        or args.right_start_id is not None
+        or args.left_start_id is not None
+        or args.shared_with_so101
+        or args.allow_mixed_protocol
+        or args.gripper_scale is not None
+    ):
+        parser.error(
+            "--demo runs the fixed safe pre-flight defaults (5.0 V, C001, both hands) and "
+            "cannot be combined with --voltage/--variant/--hands/--shared-with-so101."
         )
-        if ignored:
+
+    if not has_action:
+        try:
+            if args.voltage is not None:
+                validate_supply_voltage(args.voltage)
+            if args.variant is not None:
+                validate_servo_variant(args.variant)
+        except HardwareSafetyError as exc:
+            print(f"HARDWARE SAFETY BLOCK: {exc}", file=sys.stderr)
+            return 2
+        if has_options:
             parser.error(
-                "--demo runs the fixed safe pre-flight defaults (5.0 V, C001, both hands) and "
-                "cannot be combined with --voltage/--variant/--hands/--shared-with-so101."
+                "an action (--demo, --validate-bus, --preset, or --lerobot-gripper) "
+                "is required when option flags are supplied."
             )
+        parser.print_help()
+        return 0
 
     voltage = SCS0009_NOMINAL_VOLTAGE_V if args.voltage is None else args.voltage
     variant = SCS0009_ALLOWED_VARIANT if args.variant is None else args.variant
@@ -994,7 +1091,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 left_start_id=left_start_id,
                 bus_name=bus_name,
             )
-            report = validate_bus_topology(hands, shared_physical_bus=args.shared_with_so101)
+            report = validate_bus_topology(
+                hands,
+                shared_physical_bus=args.shared_with_so101,
+                allow_mixed_protocol=args.allow_mixed_protocol,
+            )
             payload: dict[str, object] = {
                 "valid": report.valid,
                 "servo_count": report.servo_count,
@@ -1023,7 +1124,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             bus_name=bus_name,
         )
         bus = SimulatedSCSBus(supply_voltage_v=voltage)
-        bridge = SO101HandBridge(hands, bus, shared_physical_bus=args.shared_with_so101)
+        bridge = SO101HandBridge(
+            hands,
+            bus,
+            shared_physical_bus=args.shared_with_so101,
+            allow_mixed_protocol=args.allow_mixed_protocol,
+        )
         scale: GripperScale = args.gripper_scale or "percent"
 
         results: list[BridgeCommandResult] = []
@@ -1049,6 +1155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "servo_ticks": {str(k): v for k, v in res.servo_ticks.items()},
                 "packets_hex": {str(k): v.hex(" ") for k, v in res.packets.items()},
                 "any_clamped": res.any_clamped,
+                "warnings": list(bridge.report.warnings),
             }
         else:
             payload = {
@@ -1064,6 +1171,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     for r in results
                 },
                 "any_clamped": any(r.any_clamped for r in results),
+                "warnings": list(bridge.report.warnings),
             }
         if args.json:
             print(json.dumps(payload, indent=2, allow_nan=False))
@@ -1075,6 +1183,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"  ID {sid:2d}: {r.servo_angles_deg[sid]:+7.2f} deg -> "
                         f"tick {r.servo_ticks[sid]:4d} | [{r.packets[sid].hex(' ')}]"
                     )
+            for warning in bridge.report.warnings:
+                print(f"WARNING: {warning}")
         return 0
     except HardwareSafetyError as exc:
         print(f"HARDWARE SAFETY BLOCK: {exc}", file=sys.stderr)

@@ -301,6 +301,15 @@ def test_manual_records_route_sensing_correction_and_site_rules(manual: str) -> 
 
 def test_manual_quotes_current_calculator_numbers(manual: str, example_analysis) -> None:
     a = example_analysis
+    a22 = rc.analyze(rc.RoomSpec(**EXAMPLE_ROOM, payload_kg=2.2))
+    a22_fan = rc.analyze(
+        rc.RoomSpec(**EXAMPLE_ROOM, payload_kg=2.2, ceiling_fan_blade_z_m=2.10)
+    )
+    v_15w = next(v for w, v, _ in a.power.loads if w == 15.0)
+    assert v_15w is not None
+    assert a.center.max_hub_z_m is not None
+    assert a22.center.max_hub_z_m is not None
+    first_z = 0.5 * (a.spec.floor_reach_z_m + a.center.max_hub_z_m)
     for needle in (
         f"{a.center.floor_payload_capacity_kg:.2f} kg",
         f"{a.center.max_hub_z_m:.3f} m",
@@ -309,6 +318,23 @@ def test_manual_quotes_current_calculator_numbers(manual: str, example_analysis)
         f"{a.power_line_min_routed_m:.2f} m",
         f"{a.pendulum_period_s:.2f} s",
         f"{100 * a.floor.published_ok_fraction:.0f}%",
+        # RB-OPUS-R3-15(a): pin the 7 additional calculator-derived manual numbers in context
+        f"drops to {a22.center.max_hub_z_m:.3f} m",
+        f"({a.spec.anchor_z_m:.2f} m in the example room)",
+        (
+            f"falls from {100 * a22.workspace.fraction(rc.STATUS_OK):.1f}% "
+            f"to {100 * a22_fan.workspace.fraction(rc.STATUS_OK):.1f}%"
+        ),
+        (
+            f"falls from {a22.center.floor_payload_capacity_kg:.2f} kg "
+            f"to {a22_fan.center.floor_payload_capacity_kg:.2f} kg"
+        ),
+        f"the gripper sees {v_15w:.2f} V",
+        f"hub near {first_z:.2f} m",
+        (
+            f"goes from {100 * a.floor.spec_ok_fraction:.0f}% bare "
+            f"to {100 * a.floor.published_ok_fraction:.0f}% with 2.2 kg"
+        ),
     ):
         assert needle in manual, needle
 
@@ -836,3 +862,55 @@ def test_r3_brake_trip_slack_fix_first_z_bounds_and_timeline(
     dec30_line = next(line for line in manual.splitlines() if line.startswith("| Dec 30 – Jan 2 |"))
     assert "Bench-spin all four DM-H6215 motors" in dec30_line
     assert "SM-14" in dec30_line
+
+
+def test_r4_taut_over_limit_falls_through_to_slack_and_out_of_room_rejected() -> None:
+    # RB-OPUS-R3-5: when taut split exceeds brake limit but a non-negative split stays <= limit,
+    # the cell must be classified STATUS_SLACK (not false red STATUS_OVER_LIMIT).
+    spec_22 = rc.RoomSpec(**EXAMPLE_ROOM, payload_kg=2.2)
+    sol = rc.solve_hub(spec_22, 0.97854, 0.53375, 1.405)
+    assert sol.status == rc.STATUS_SLACK
+    assert sol.peak_tension_n <= spec_22.tension_limit_n + 1e-9
+    assert min(sol.tensions_n) >= -1e-9
+
+    # Sweep property: over_limit_fraction is invariant to min_tension_n, and no over_limit cell
+    # admits a non-negative tension split <= tension_limit_n.
+    ws_15 = rc.evaluate_workspace(spec_22, nx=12, ny=12, nz=8)
+    ws_00 = rc.evaluate_workspace(
+        rc.RoomSpec(**EXAMPLE_ROOM, payload_kg=2.2, min_tension_n=0.0), nx=12, ny=12, nz=8
+    )
+    assert ws_15.fraction(rc.STATUS_OVER_LIMIT) == pytest.approx(
+        ws_00.fraction(rc.STATUS_OVER_LIMIT), abs=1e-12
+    )
+    exits = rc.line_exits(spec_22)
+    for sample in ws_15.samples:
+        if sample.status == rc.STATUS_OVER_LIMIT:
+            sol0 = rc.solve_statics(
+                (sample.x_m, sample.y_m, sample.z_m),
+                exits,
+                spec_22.weight_n,
+                0.0,
+                spec_22.tension_limit_n,
+            )
+            assert sol0.peak_tension_n > spec_22.tension_limit_n + 1e-9
+
+    # Out-of-room hubs must be rejected by solve_hub, and direct solve_statics must NEVER label
+    # negative-tension (pushing cable) solutions as STATUS_SLACK.
+    spec = rc.RoomSpec(**EXAMPLE_ROOM)
+    for out_hub in ((2.0, 3.67, 1.5), (-0.5, 1.0, 1.0), (5.0, 1.0, 1.0), (2.0, 1.0, -0.1)):
+        with pytest.raises(ValueError):
+            rc.solve_hub(spec, *out_hub)
+    for out_hub in ((2.0, 3.67, 1.5), (-0.5, 1.0, 1.0)):
+        sol_out = rc.solve_statics(out_hub, rc.line_exits(spec), spec.weight_n)
+        assert sol_out.status != rc.STATUS_SLACK
+        assert sol_out.status == rc.STATUS_UNREACHABLE
+
+
+def test_r4_svg_clamps_negative_brake_limited_payload() -> None:
+    # R3-NEON-7: render_svg() must never emit a negative payload when bare gripper exceeds brake
+    heavy = rc.RoomSpec(length_m=4.0, width_m=3.6, height_m=2.7, gripper_mass_kg=10.0, payload_kg=0.5)
+    svg = rc.render_svg(rc.analyze(heavy, nx=4, ny=4, nz=3, section_nz=3))
+    ET.fromstring(svg)
+    assert "brake-limited payload -" not in svg
+    assert "brake-limited payload 0.00 kg (bare gripper exceeds brake" in svg
+

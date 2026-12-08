@@ -1187,7 +1187,7 @@ def test_r3_counts_psu_gate_bom_hardening_manifest_edges_and_lerobot_ref(tmp_pat
     assert "Traceback" not in res_sparse.stderr
     assert "exceeds maximum" in res_sparse.stderr.lower()
 
-    # RB-OPUS-33 & RB-OPUS-38: setup_lerobot_mac.sh LEROBOT_REF pinning and exact conflict flag echo
+    # RB-OPUS-33 & RB-OPUS-38 & R3-NEON-3: setup_lerobot_mac.sh LEROBOT_REF pinning (zsh-safe --branch=...)
     res_cmds = subprocess.run(
         ["bash", str(SETUP_SCRIPT_PATH), "--commands"],
         check=False,
@@ -1195,7 +1195,8 @@ def test_r3_counts_psu_gate_bom_hardening_manifest_edges_and_lerobot_ref(tmp_pat
         text=True,
     )
     assert res_cmds.returncode == 0
-    assert 'LEROBOT_REF:+--branch "$LEROBOT_REF"' in res_cmds.stdout
+    assert 'LEROBOT_REF:+--branch="$LEROBOT_REF"' in res_cmds.stdout
+    assert 'LEROBOT_REF:+--branch "$LEROBOT_REF"' not in res_cmds.stdout
 
     script_text = SETUP_SCRIPT_PATH.read_text(encoding="utf-8")
     assert 'git -C "${LEROBOT_DIR}" fetch --tags' in script_text
@@ -1210,3 +1211,245 @@ def test_r3_counts_psu_gate_bom_hardening_manifest_edges_and_lerobot_ref(tmp_pat
     assert res_flag_echo.returncode == 2
     assert "--check-env" in res_flag_echo.stderr
     assert "(--check and" not in res_flag_echo.stderr
+
+
+def test_r4_setup_script_zsh_clone_default_pin_and_strict_mode(tmp_path: Path) -> None:
+    # RB-OPUS-R3-15(c): set -euo pipefail must stay enabled
+    script_text = SETUP_SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "\nset -euo pipefail\n" in script_text
+
+    # RB-OPUS-R3-14: default LEROBOT_REF is a non-empty real release tag documented in SO101-BUILD.md
+    m = re.search(r'^DEFAULT_LEROBOT_REF="([^"]+)"', script_text, flags=re.MULTILINE)
+    assert m is not None
+    default_ref = m.group(1)
+    assert re.fullmatch(r"v\d+\.\d+\.\d+", default_ref), default_ref
+    build_md = BUILD_MD_PATH.read_text(encoding="utf-8")
+    assert default_ref in build_md
+    assert "LEROBOT_REF=main" in build_md
+    assert "LEROBOT_REF=main" in script_text
+
+    # R3-NEON-3: --commands git clone line must execute cleanly in BOTH bash and zsh (when set or empty)
+    res_cmds = subprocess.run(
+        ["bash", str(SETUP_SCRIPT_PATH), "--commands"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_cmds.returncode == 0
+    clone_line = next(
+        line for line in res_cmds.stdout.splitlines() if line.startswith("git clone ")
+    )
+    assert "--branch=" in clone_line
+
+    # Create a local dummy git repo tagged with default_ref and verify clone_line under bash and zsh
+    src_repo = tmp_path / "dummy_lerobot"
+    src_repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-b", "main", str(src_repo)], check=True, capture_output=True)
+    (src_repo / "README.md").write_text("dummy\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(src_repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(src_repo), "commit", "-m", "init"],
+        check=True,
+        capture_output=True,
+        env=git_env,
+    )
+    subprocess.run(
+        ["git", "-C", str(src_repo), "tag", default_ref],
+        check=True,
+        capture_output=True,
+    )
+    local_clone_cmd = clone_line.replace(
+        "https://github.com/huggingface/lerobot.git", str(src_repo)
+    )
+
+    shells = ["bash"]
+    if Path("/bin/zsh").exists():
+        shells.append("/bin/zsh")
+    for shell in shells:
+        for idx, ref_val in enumerate((default_ref, "")):
+            dest = tmp_path / f"clone_{Path(shell).name}_{idx}"
+            cmd_env = {**os.environ, "LEROBOT_REF": ref_val, "LEROBOT_DIR": str(dest)}
+            res = subprocess.run(
+                [shell, "-c", local_clone_cmd],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=cmd_env,
+            )
+            assert res.returncode == 0, (shell, ref_val, res.stderr)
+            assert (dest / "README.md").is_file()
+
+
+@pytest.mark.parametrize(
+    ("extra_row", "expected_code"),
+    [
+        (
+            [
+                "SO101-SPR-01",
+                "spares",
+                "Feetech STS3215-C047 12V Smart Bus Servo (spare)",
+                "STS3215-C047",
+                "1",
+                "20.00",
+                "20.00",
+                "US Retail",
+                "https://www.amazon.com/s?k=STS3215-C047",
+                "3",
+                "not_ordered",
+                "",
+                "DO NOT BUY 12V C047",
+            ],
+            "FORBIDDEN_12V_C047",
+        ),
+        (
+            [
+                "SO101-SPR-02",
+                "servos",
+                "Feetech STS3215-C047 12V Smart Bus Servo (spare)",
+                "STS3215-C047",
+                "1",
+                "20.00",
+                "20.00",
+                "US Retail",
+                "https://www.amazon.com/s?k=STS3215-C047",
+                "3",
+                "not_ordered",
+                "",
+                "DO NOT BUY 12V C047",
+            ],
+            "FORBIDDEN_12V_C047",
+        ),
+        (
+            [
+                "SO101-ELC-99",
+                "electronics",
+                "12V 5A DC power supply 5.5x2.1",
+                "PSU-12V-5A",
+                "1",
+                "12.00",
+                "12.00",
+                "US Retail",
+                "https://www.amazon.com/s?k=12V+5A+power+supply",
+                "3",
+                "not_ordered",
+                "",
+                "Wrong voltage brick",
+            ],
+            "WRONG_PSU_VOLTAGE",
+        ),
+    ],
+)
+def test_r4_bom_rejects_miscategorized_servo_and_psu_rows(
+    tmp_path: Path, extra_row: list[str], expected_code: str
+) -> None:
+    # RB-OPUS-R3-3: servos or PSUs placed in spares/servos/electronics must NOT verify clean
+    rows = _load_repo_bom_rows() + [extra_row]
+    bom = _write_bom_csv(tmp_path / f"{extra_row[0]}.csv", rows)
+    report = vs.validate_bom_csv(bom)
+    assert not report.ok
+    codes = {i.code for i in report.issues}
+    assert expected_code in codes, codes
+    assert "MISCATEGORIZED_ROW" in codes, codes
+
+
+def test_r4_variant_text_voltage_and_gear_ratio_contradictions(tmp_path: Path) -> None:
+    # RB-OPUS-R3-9: contradictory voltage or gear ratio written inside variant / BOM text must FAIL
+    for bad_variant, expected_code in (
+        ("STS3215-C001 24V", "WRONG_VOLTAGE"),
+        ("STS3215-C001 6V", "WRONG_VOLTAGE"),
+        ("STS3215-C044 1/345", "GEAR_RATIO_MISMATCH"),
+    ):
+        manifest = _valid_manifest()
+        manifest.pop("counts", None)
+        idx = 6 if "C044" in bad_variant else 0
+        manifest["servos"][idx]["variant"] = bad_variant
+        manifest["servos"][idx].pop("voltage_v", None)
+        manifest["servos"][idx].pop("gear_ratio", None)
+        report = vs.validate_manifest(manifest)
+        assert not report.ok, (bad_variant, report.issues)
+        assert any(i.code == expected_code for i in report.issues), (bad_variant, report.issues)
+
+    # BOM mode: ACT-02 (C044, 1/191) text claiming 1/345 must fail GEAR_RATIO_MISMATCH
+    rows = _load_repo_bom_rows()
+    rows[1][2] = rows[1][2].replace("1/191", "1/345")
+    bom = _write_bom_csv(tmp_path / "bom_bad_ratio.csv", rows)
+    report = vs.validate_bom_csv(bom)
+    assert not report.ok
+    assert any(i.code == "GEAR_RATIO_MISMATCH" for i in report.issues), report.issues
+
+
+def test_r4_large_int_overflow_in_voltage_and_id_fields_no_traceback(tmp_path: Path) -> None:
+    # R3-NEON-5: 350-digit JSON ints in psu_voltage_v, voltage_v, servo_id, joint_idx must not crash
+    big_int = "9" * 350
+    cases = [
+        ("psu_v", '"psu_voltage_v": 5.0', f'"psu_voltage_v": {big_int}', "WRONG_PSU_VOLTAGE"),
+        ("servo_v", '"voltage_v": 7.4', f'"voltage_v": {big_int}', "WRONG_VOLTAGE"),
+        ("servo_id", '"servo_id": 1', f'"servo_id": {big_int}', "INVALID_SERVO_ID"),
+        ("joint_idx", '"joint_idx": 1', f'"joint_idx": {big_int}', "INVALID_ARM_OR_JOINT"),
+    ]
+    for name, old, new, expected_code in cases:
+        raw = json.dumps(_valid_manifest()).replace(old, new, 1)
+        path = tmp_path / f"big_{name}.json"
+        path.write_text(raw, encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, str(VERIFY_SERVOS_PATH), "--manifest", str(path), "--json"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 1, (name, res.returncode, res.stderr)
+        assert "Traceback" not in res.stderr, (name, res.stderr)
+        payload = _strict_json_loads(res.stdout)
+        assert payload["validation"]["ok"] is False
+        assert any(i["code"] == expected_code for i in payload["validation"]["issues"])
+
+
+def test_r4_tolerance_and_id_mapping_boundaries(tmp_path: Path) -> None:
+    # RB-OPUS-R3-15(c): pin PSU current floor (4.5 A), PSU voltage tol (5.4 V), servo voltage tol (7.9 V),
+    # and SERVO_ID_JOINT_MISMATCH (swapped joint/ID).
+    # 1) 4.5 A PSU in BOM rejected
+    rows_45a = _load_repo_bom_rows()
+    rows_45a[4][2] = "5V 4.5A DC Power Supply (5.5x2.1mm)"
+    rows_45a[4][3] = "PSU-5V-4.5A"
+    r_45a = vs.validate_bom_csv(_write_bom_csv(tmp_path / "psu_45a.csv", rows_45a))
+    assert not r_45a.ok
+    assert any(i.code == "INSUFFICIENT_PSU_CURRENT" for i in r_45a.issues)
+
+    # 2) 5.4 V PSU rejected in BOTH BOM and manifest modes (outside 5.0 +/- 0.25 V)
+    rows_54v = _load_repo_bom_rows()
+    rows_54v[4][2] = "5.4V 5A DC Power Supply (5.5x2.1mm)"
+    rows_54v[4][3] = "PSU-5.4V-5A"
+    r_54v_bom = vs.validate_bom_csv(_write_bom_csv(tmp_path / "psu_54v.csv", rows_54v))
+    assert not r_54v_bom.ok
+    assert any(i.code == "WRONG_PSU_VOLTAGE" for i in r_54v_bom.issues)
+
+    m_54v = _valid_manifest()
+    m_54v["psu_voltage_v"] = 5.4
+    r_54v_man = vs.validate_manifest(m_54v)
+    assert not r_54v_man.ok
+    assert any(i.code == "WRONG_PSU_VOLTAGE" for i in r_54v_man.issues)
+
+    # 3) 7.9 V manifest servo voltage rejected (outside 7.4 +/- 0.15 V)
+    m_79v = _valid_manifest()
+    m_79v.pop("counts", None)
+    m_79v["servos"][0]["voltage_v"] = 7.9
+    r_79v = vs.validate_manifest(m_79v)
+    assert not r_79v.ok
+    assert any(i.code == "WRONG_VOLTAGE" for i in r_79v.issues)
+
+    # 4) Swapped bus IDs on follower J1/J2 rejected with SERVO_ID_JOINT_MISMATCH
+    m_swap = _valid_manifest()
+    m_swap.pop("counts", None)
+    m_swap["servos"][0]["servo_id"] = 2
+    m_swap["servos"][1]["servo_id"] = 1
+    r_swap = vs.validate_manifest(m_swap)
+    assert not r_swap.ok
+    assert any(i.code == "SERVO_ID_JOINT_MISMATCH" for i in r_swap.issues)
+

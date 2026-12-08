@@ -38,7 +38,7 @@ jobs:
 
       - name: Validate BOMs, links, pages, leaked paths and generated docs
         run: |
-          python3 tools/validate_repo.py
+          python3 tools/validate_repo.py --strict
           python3 tools/sync_docs.py --check
 
       - name: Check C++17 firmware header, shell script syntax and dashboard JS

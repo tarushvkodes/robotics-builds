@@ -74,6 +74,7 @@ POWER_LOADS_W = (5.0, 10.0, 15.0)
 STATUS_OK = "ok"
 STATUS_OVER_LIMIT = "over_limit"
 STATUS_SLACK = "slack"
+STATUS_UNREACHABLE = "unreachable"
 CORNERS = ("A", "B", "C", "D")
 
 Vec3 = tuple[float, float, float]
@@ -518,15 +519,14 @@ def solve_statics(
     """Exact four-line equilibrium A @ T = [0, 0, W] with the min-max tension distribution.
 
     status is "ok" when some distribution keeps every line in [min, limit],
-    "over_limit" when no non-negative distribution can stay at or below the
-    brake limit (either every taut split exceeds the limit, or even the best
-    non-negative split exceeds the limit), and "slack" when no distribution
-    keeps all four lines at or above the minimum while the best non-negative
-    split still stays at or below the brake limit. T* is the min-max solution
-    over the taut set. With no taut split it is the min-max over non-negative
-    tensions (lines pull, never push), and over all real alpha only if even that
-    set is empty, which happens only for a hub outside the footprint of the four
-    exits.
+    "slack" when no taut distribution stays within [min, limit] but some
+    non-negative distribution stays at or below the brake limit (lines pull,
+    never push), "over_limit" when every non-negative distribution exceeds the
+    brake limit, and "unreachable" when no non-negative distribution exists
+    (at least one line would have to push, e.g. outside the exit footprint).
+    T* is the min-max solution over the taut set when status is "ok", over the
+    non-negative set when non-negative solutions exist, and over all real alpha
+    only when even the non-negative set is empty.
     """
     if isinstance(weight_n, bool) or not (
         isinstance(weight_n, (int, float)) and math.isfinite(weight_n) and weight_n > 0.0
@@ -562,18 +562,18 @@ def solve_statics(
     tp = min_norm_solution(columns, wrench)
     taut_lo, taut_hi = alpha_interval(tp, n, min_tension_n)
     alpha_lo, alpha_hi = alpha_interval(tp, n, min_tension_n, tension_limit_n)
+    status: str | None = None
+    alpha_star = 0.0
     if taut_lo <= taut_hi + PULL_INTERVAL_TOL:
         if taut_lo > taut_hi:
-            alpha_star = 0.5 * (taut_lo + taut_hi)
+            alpha_taut = 0.5 * (taut_lo + taut_hi)
         else:
-            alpha_star = minimax_alpha(tp, n, taut_lo, taut_hi)
-        peak_taut = max(tp[i] + alpha_star * n[i] for i in range(4))
-        status = (
-            STATUS_OK
-            if (alpha_lo <= alpha_hi + PULL_INTERVAL_TOL and peak_taut <= tension_limit_n + 1e-9)
-            else STATUS_OVER_LIMIT
-        )
-    else:
+            alpha_taut = minimax_alpha(tp, n, taut_lo, taut_hi)
+        peak_taut = max(tp[i] + alpha_taut * n[i] for i in range(4))
+        if alpha_lo <= alpha_hi + PULL_INTERVAL_TOL and peak_taut <= tension_limit_n + 1e-9:
+            alpha_star = alpha_taut
+            status = STATUS_OK
+    if status is None:
         pull_lo, pull_hi = alpha_interval(tp, n, 0.0)
         if pull_lo <= pull_hi + PULL_INTERVAL_TOL:
             if pull_lo > pull_hi:
@@ -585,8 +585,7 @@ def solve_statics(
             status = STATUS_OVER_LIMIT if peak_pull > tension_limit_n + 1e-9 else STATUS_SLACK
         else:
             alpha_star = minimax_alpha(tp, n)
-            peak_any = max(tp[i] + alpha_star * n[i] for i in range(4))
-            status = STATUS_OVER_LIMIT if peak_any > tension_limit_n + 1e-9 else STATUS_SLACK
+            status = STATUS_UNREACHABLE
     raw_tensions = tuple(tp[i] + alpha_star * n[i] for i in range(4))
     tensions: Quad = tuple(
         0.0 if -1e-11 <= t < 0.0 else t for t in raw_tensions
@@ -669,12 +668,18 @@ def max_supported_weight_n(
 def solve_hub(
     spec: RoomSpec, x: float, y: float, z: float, payload_kg: float | None = None
 ) -> StaticsSolution:
-    """Statics for a hub at (x, y, z) in a room, using the spec payload unless overridden."""
+    """Statics for a hub at (x, y, z) inside the room, using the spec payload unless overridden."""
     for name, coord in (("x", x), ("y", y), ("z", z)):
         if isinstance(coord, bool) or not (
             isinstance(coord, (int, float)) and math.isfinite(coord)
         ):
             raise ValueError(f"{name} must be a finite number, got {coord!r}")
+    if not (0.0 <= x <= spec.length_m):
+        raise ValueError(f"hub x={x!r} is outside room bounds [0, {spec.length_m}]")
+    if not (0.0 <= y <= spec.width_m):
+        raise ValueError(f"hub y={y!r} is outside room bounds [0, {spec.width_m}]")
+    if not (0.0 <= z < spec.anchor_z_m):
+        raise ValueError(f"hub z={z!r} is outside valid height [0, {spec.anchor_z_m})")
     if payload_kg is None:
         payload = spec.payload_kg
     else:
@@ -1380,7 +1385,7 @@ def _axis_step(extent: float, base_step: float, max_ticks: int = 20) -> float:
 
 
 def _fill_for(sample: Sample, limit_n: float) -> str:
-    if sample.status == STATUS_OVER_LIMIT:
+    if sample.status in (STATUS_OVER_LIMIT, STATUS_UNREACHABLE):
         return _OVER_FILL
     if sample.status == STATUS_SLACK:
         return _SLACK_FILL
@@ -1710,6 +1715,12 @@ def render_svg(analysis: RoomAnalysis) -> str:
     add(_rect(leg_x + 250, sw_y, 14, 14, fill=_SLACK_FILL, stroke=_MUTED, stroke_width=0.8))
     add(_text(leg_x + 272, sw_y + 11, f"Slack: a line falls below {spec.min_tension_n:g} N", 11))
 
+    if center.floor_payload_capacity_kg >= 0.0:
+        svg_cap_text = f"{center.floor_payload_capacity_kg:.2f} kg."
+    else:
+        svg_cap_text = (
+            f"0.00 kg (bare gripper exceeds brake by {-center.floor_payload_capacity_kg:.2f} kg)."
+        )
     summary = [
         (
             f"Safe hub positions: {100 * ws.fraction(STATUS_OK):.0f}% of {len(ws.samples):,} "
@@ -1717,7 +1728,7 @@ def render_svg(analysis: RoomAnalysis) -> str:
         ),
         (
             f"Floor reach, room center: each line {center.floor_line_tension_n:.2f} N; "
-            f"brake-limited payload {center.floor_payload_capacity_kg:.2f} kg."
+            f"brake-limited payload {svg_cap_text}"
         ),
         (
             f"Published {PUBLISHED_FLOOR_PAYLOAD_KG:g} kg payload: statically safe on "

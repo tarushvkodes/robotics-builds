@@ -1449,3 +1449,97 @@ def test_r3_duplicate_rails_boundaries_logic_safety_cli_and_mutations(
             hs.main(["--preflight", "--design-file", str(p), "--json"])
         assert exc.value.code == 2, idx
     capsys.readouterr()
+
+
+def test_r4_boundary_ik_failures_joint_ranges_and_steps_invariance() -> None:
+    # R3-NEON-1 / RB-OPUS-R3-2: contact-event IK failures must not be discarded regardless of --steps
+    for gait in ("wave", "ripple"):
+        for steps in (1, 5, 7, 10, 11, 20, 64, 120):
+            rep = hs.simulate_gait(HEX, gait, steps=steps, stride_mm=160.0)
+            assert not rep.passed(), (gait, steps)
+            assert not rep.stability_ok(), (gait, steps)
+            assert len(rep.failures) > 0, (gait, steps)
+
+    # Wave/ripple at 156 mm (just past ~155.6 mm corner coxa limit) must fail at coarse steps too
+    rep_156 = hs.simulate_gait(HEX, "wave", steps=10, stride_mm=156.0, lift_mm=30.0)
+    assert rep_156.passed() is False
+    assert len(rep_156.failures) > 0
+
+    # Property: passed() is invariant across steps=1..120 for genuinely reachable (150 mm) and unreachable (157 mm)
+    for gait in ("wave", "ripple", "tripod"):
+        for stride, expected in ((150.0, True), (157.0, False)):
+            results = {
+                hs.simulate_gait(HEX, gait, steps=s, stride_mm=stride).passed()
+                for s in range(1, 121)
+            }
+            assert results == {expected}, (gait, stride, results)
+
+    # joint_ranges_deg() must include boundary_samples extrema (not miss peak coxa at non-dividing steps)
+    rep_154 = hs.simulate_gait(HEX, "wave", steps=11, stride_mm=154.0)
+    coxa_lo, coxa_hi = rep_154.joint_ranges_deg()["coxa"]
+    assert coxa_lo < -44.0
+    assert coxa_hi > 44.0
+
+
+def test_r4_logic_rail_wire_drop_brownout_fails_preflight() -> None:
+    # R3-NEON-2: logic rail dropping below LOGIC_MIN_V (4.5 V) at load must FAIL wire.drop
+    base = hs.recommended_design()
+    design = _replace_rail(base, "logic_5v", voltage_v=4.55, wire_awg=26, wire_one_way_m=1.5)
+    report = hs.preflight(design)
+    assert report.failed
+    drop = next(f for f in report.by_check("wire.drop") if f.subject == "logic_5v")
+    assert drop.severity == "FAIL"
+    assert "4.49 V at the load" in drop.message
+    assert "brownout" in drop.message.lower()
+
+
+def test_r4_oversized_design_and_huge_stride_svg_exit_2_without_traceback(
+    tmp_path: Path,
+) -> None:
+    # RB-OPUS-R3-4: 401-digit voltage_v, 401-digit battery cells, and --stride 1e20 --svg must exit 2
+    base = hs.design_to_dict(hs.recommended_design())
+    big_int = "9" * 401
+
+    big_v_path = tmp_path / "bigv.json"
+    big_v_text = json.dumps(base).replace('"voltage_v": 6.0', f'"voltage_v": {big_int}', 1)
+    big_v_path.write_text(big_v_text, encoding="utf-8")
+
+    big_cells_path = tmp_path / "bigcells.json"
+    big_cells_text = json.dumps(base).replace('"cells": 2', f'"cells": {big_int}', 1)
+    big_cells_path.write_text(big_cells_text, encoding="utf-8")
+
+    svg_out = tmp_path / "huge.svg"
+    for argv in (
+        ["--preflight", "--design-file", str(big_v_path)],
+        ["--preflight", "--design-file", str(big_cells_path)],
+        ["--stride", "1e20", "--svg", str(svg_out)],
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(TOOL), *argv],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert proc.returncode == 2, (argv, proc.returncode, proc.stderr)
+        assert "Traceback" not in proc.stderr, (argv, proc.stderr)
+
+    # Physical battery cells bound in API
+    with pytest.raises(ValueError, match="cells"):
+        hs.Battery(cells=100)
+
+
+def test_r4_svg_min_margin_label_stays_inside_canvas_at_phase_one() -> None:
+    # R3-NEON-9: when best.phase == 1.0, label must anchor left (text-anchor="end", x < 800)
+    hexapod = hs.default_hexapod(com_offset=(30.0, -20.0))
+    report = hs.simulate_gait(hexapod, "tripod", stride_mm=80.0)
+    assert report.min_sample.phase == pytest.approx(1.0)
+    svg = hs.render_svg(hexapod, report)
+    root = ET.fromstring(svg.encode("utf-8"))
+    width = float(root.get("width", "0"))
+    label = next(
+        el for el in root.iter(f"{SVG}text") if (el.text or "").startswith("min ")
+    )
+    assert label.get("text-anchor") == "end"
+    assert float(label.get("x", "9999")) < width - 20.0
+

@@ -84,45 +84,63 @@ TORQUE_WARN_FRACTION = 0.5  # rule of thumb: sustained hobby-servo load <= 50% o
 TORQUE_FAIL_FRACTION = 0.9  # >= 90% of nominal stall leaves no dynamic or clone-variance margin
 LOGIC_MIN_V = 4.5  # ATmega328P / Arduino Uno 5V pin & PCA9685 VCC operating window
 LOGIC_MAX_V = 5.5
+MAX_BATTERY_CELLS = 16
 MAX_DESIGN_BYTES = 10 * 1024 * 1024
+
+
+def _safe_repr(value: Any) -> str:
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
+        digits = int(value.bit_length() * 0.30103) + 1
+        return f"<int (~{digits} digits)>"
+    return repr(value)
 
 
 def _require_finite(name: str, value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} must be a finite number, got {value!r}")
-    out = float(value)
+        raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}")
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows IEEE-754 float: {_safe_repr(value)}") from exc
     if not math.isfinite(out):
-        raise ValueError(f"{name} must be finite, got {value!r}")
+        raise ValueError(f"{name} must be finite, got {_safe_repr(value)}")
     return out
 
 
 def _require_positive(name: str, value: Any) -> float:
     out = _require_finite(name, value)
     if out <= 0.0:
-        raise ValueError(f"{name} must be > 0, got {value!r}")
+        raise ValueError(f"{name} must be > 0, got {_safe_repr(value)}")
     return out
 
 
 def _require_non_negative(name: str, value: Any) -> float:
     out = _require_finite(name, value)
     if out < 0.0:
-        raise ValueError(f"{name} must be >= 0, got {value!r}")
+        raise ValueError(f"{name} must be >= 0, got {_safe_repr(value)}")
     return out
 
 
 def _require_fraction(name: str, value: Any) -> float:
     out = _require_finite(name, value)
     if not (0.0 < out <= 1.0):
-        raise ValueError(f"{name} must be in (0, 1], got {value!r}")
+        raise ValueError(f"{name} must be in (0, 1], got {_safe_repr(value)}")
     return out
 
 
 def _require_int_min(name: str, value: Any, minimum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an integer >= {minimum}, got {value!r}")
+        raise TypeError(f"{name} must be an integer >= {minimum}, got {_safe_repr(value)}")
     if value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {value!r}")
+        raise ValueError(f"{name} must be >= {minimum}, got {_safe_repr(value)}")
     return value
+
+
+def _require_int_range(name: str, value: Any, minimum: int, maximum: int) -> int:
+    val = _require_int_min(name, value, minimum)
+    if val > maximum:
+        raise ValueError(f"{name} must be in [{minimum}, {maximum}], got {_safe_repr(value)}")
+    return val
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -130,10 +148,19 @@ def _reject_json_constant(token: str) -> Any:
 
 
 def _check_finite_json_tree(value: Any, path: str = "$") -> None:
-    """Reject any overflowed float (inf/-inf/nan) anywhere in a decoded JSON tree."""
+    """Reject any overflowed float (inf/-inf/nan) or oversized int anywhere in a decoded JSON tree."""
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f"invalid design JSON: non-finite number at {path}: {value!r}")
+    elif isinstance(value, int) and not isinstance(value, bool):
+        try:
+            out = float(value)
+        except OverflowError as exc:
+            raise ValueError(
+                f"invalid design JSON: integer overflows float at {path}: {_safe_repr(value)}"
+            ) from exc
+        if not math.isfinite(out):
+            raise ValueError(f"invalid design JSON: non-finite integer at {path}")
     elif isinstance(value, dict):
         for k, v in value.items():
             _check_finite_json_tree(v, f"{path}.{k}")
@@ -1036,6 +1063,13 @@ class GaitReport:
     min_joint_margin_deg: float
     min_joint_margin_where: str
     boundary_samples: tuple[PhaseSample, ...] = ()
+    targets_total: int | None = None
+
+    @property
+    def total_targets(self) -> int:
+        if self.targets_total is not None:
+            return self.targets_total
+        return self.steps * len(LEG_ORDER)
 
     @property
     def all_samples(self) -> tuple[PhaseSample, ...]:
@@ -1099,7 +1133,7 @@ class GaitReport:
     def joint_ranges_deg(self) -> dict[str, tuple[float, float]]:
         lo = dict.fromkeys(JOINTS, math.inf)
         hi = dict.fromkeys(JOINTS, -math.inf)
-        for s in self.samples:
+        for s in self.all_samples:
             for a in s.angles.values():
                 for joint, value in zip(JOINTS, a.degrees()):
                     lo[joint] = min(lo[joint], value)
@@ -1140,6 +1174,7 @@ class GaitReport:
             "heading_deg": _finite_or_none(self.heading_deg),
             "com_xy_mm": [_finite_or_none(self.com_xy[0]), _finite_or_none(self.com_xy[1])],
             "targets_solved": self.targets_solved,
+            "targets_total": self.total_targets,
             "failures": list(self.failures),
             "max_roundtrip_error_mm": _finite_or_none(self.max_roundtrip_error_mm),
             "min_joint_margin_deg": _finite_or_none(self.min_joint_margin_deg),
@@ -1284,10 +1319,13 @@ def simulate_gait(
     boundary_samples: list[PhaseSample] = []
     failures: list[str] = []
     solved = 0
+    targets_total = steps * len(hexapod.legs)
     max_err = 0.0
     joint_margin = (math.inf, "")
+    grid_phases: set[Fraction] = set()
     for k in range(steps):
         phi = Fraction(k, steps)
+        grid_phases.add(phi)
         targets = foot_targets(
             hexapod, g, phi, stride_mm=stride_mm, lift_mm=lift_mm, heading_deg=heading_deg
         )
@@ -1303,23 +1341,49 @@ def simulate_gait(
 
     # Exact contact-event boundaries (right limit at phi_b and left limit as phi -> phi_b^-),
     # because between events the support polygon translates rigidly so the minimum stability
-    # margin always lies at an interval endpoint regardless of --steps.
+    # margin always lies at an interval endpoint regardless of --steps.  Event-phase IK
+    # failures, round-trip errors, and joint-limit margins are accumulated too so coarse
+    # --steps cannot hide unreachable touchdown/liftoff poses.
     event_phases = sorted(
         {g.swing_start[leg.name] % 1 for leg in hexapod.legs}
         | {(g.swing_start[leg.name] + g.swing_fraction) % 1 for leg in hexapod.legs}
     )
     for event_phi in event_phases:
+        on_grid = event_phi in grid_phases
         right_targets = foot_targets(
             hexapod, g, event_phi, stride_mm=stride_mm, lift_mm=lift_mm, heading_deg=heading_deg
         )
-        r_sample, _, _, _, _ = _evaluate_phase_sample(hexapod, float(event_phi), right_targets, com)
+        r_sample, r_fail, r_solved, r_err, r_jm = _evaluate_phase_sample(
+            hexapod, float(event_phi), right_targets, com
+        )
         boundary_samples.append(r_sample)
+        max_err = max(max_err, r_err)
+        if r_jm[0] < joint_margin[0]:
+            joint_margin = r_jm
+        if not on_grid:
+            failures.extend(r_fail)
+            solved += r_solved
+            targets_total += len(hexapod.legs)
+
         left_targets = _foot_targets_left_limit(
             hexapod, g, event_phi, stride_mm=stride_mm, lift_mm=lift_mm, heading_deg=heading_deg
         )
         left_phase = float(event_phi) if event_phi > 0 else 1.0
-        l_sample, _, _, _, _ = _evaluate_phase_sample(hexapod, left_phase, left_targets, com)
+        l_sample, l_fail, _, l_err, l_jm = _evaluate_phase_sample(
+            hexapod, left_phase, left_targets, com
+        )
         boundary_samples.append(l_sample)
+        max_err = max(max_err, l_err)
+        if l_jm[0] < joint_margin[0]:
+            joint_margin = l_jm
+        # Continuous gaits have identical foot positions at event_phi^- and event_phi^+;
+        # record any left-limit-only failure (e.g. from a discontinuous custom gait) without
+        # double-counting failures already captured at event_phi^+.
+        if l_fail:
+            r_failed_legs = {leg.name for leg in hexapod.legs if leg.name not in r_sample.angles}
+            for msg in l_fail:
+                if not any(f": {leg_name}:" in msg for leg_name in r_failed_legs):
+                    failures.append(msg)
 
     return GaitReport(
         gait=g.name,
@@ -1337,6 +1401,7 @@ def simulate_gait(
         min_joint_margin_deg=joint_margin[0],
         min_joint_margin_where=joint_margin[1],
         boundary_samples=tuple(boundary_samples),
+        targets_total=targets_total,
     )
 
 
@@ -1348,7 +1413,7 @@ def format_gait_report(
     ranges = report.joint_ranges_deg()
     femur = report.peak_torque("femur")
     tibia = report.peak_torque("tibia")
-    total = report.steps * len(hexapod.legs)
+    total = report.total_targets
     stable = "PASS" if report.stability_ok(required_margin_mm) else "FAIL"
     lines = [
         (
@@ -1500,7 +1565,7 @@ class Battery:
     usable_fraction: float = 0.8
 
     def __post_init__(self) -> None:
-        _require_int_min("battery.cells", self.cells, 1)
+        _require_int_range("battery.cells", self.cells, 1, MAX_BATTERY_CELLS)
         _require_positive("battery.capacity_mah", self.capacity_mah)
         _require_positive("battery.c_rating", self.c_rating)
         _require_fraction("battery.c_derate", self.c_derate)
@@ -1950,17 +2015,27 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
         r_loop = 2.0 * rail.wire_one_way_m * awg_resistance_ohm_per_m(rail.wire_awg)
         drop_burst, drop_cont = burst * r_loop, cont * r_loop
         v_at_load = rail.voltage_v - drop_burst
-        brown = bool(n) and v_at_load < servo.min_v
+        servo_brown = bool(n) and v_at_load < servo.min_v
+        logic_brown = rail.feeds_logic and v_at_load < LOGIC_MIN_V
+        brown = servo_brown or logic_brown
         if brown or drop_burst > WIRE_DROP_FAIL_FRACTION * rail.voltage_v:
             sev = "FAIL"
         elif drop_cont > WIRE_DROP_WARN_FRACTION * rail.voltage_v:
             sev = "WARN"
         else:
             sev = "PASS"
+        if logic_brown and servo_brown:
+            brown_note = f" (brownout: below {LOGIC_MIN_V:g} V logic / {servo.min_v:g} V servo min)"
+        elif logic_brown:
+            brown_note = f" (brownout: below {LOGIC_MIN_V:g} V logic min)"
+        elif servo_brown:
+            brown_note = f" (brownout: below {servo.min_v:g} V servo min)"
+        else:
+            brown_note = ""
         add("wire.drop", rail.name, sev,
             f"{rail.wire_awg} AWG x {rail.wire_one_way_m:g} m (loop {r_loop * 1000:.1f} mOhm): "
             f"{drop_burst:.3f} V at burst ({drop_burst / rail.voltage_v:.1%}), "
-            f"{drop_cont:.3f} V continuous; {v_at_load:.2f} V at the load",
+            f"{drop_cont:.3f} V continuous; {v_at_load:.2f} V at the load{brown_note}",
             drop_burst, WIRE_DROP_FAIL_FRACTION * rail.voltage_v, "V")
 
         amp = chassis_ampacity_a(rail.wire_awg)
@@ -2201,7 +2276,13 @@ def render_svg(hexapod: Hexapod, report: GaitReport) -> str:
     v_min = min(-p[0] for p in pts) - pad
     v_max = max(-p[0] for p in pts) + pad
     width, side, top = 820.0, 20.0, 92.0
-    scale = (width - 2.0 * side) / (u_max - u_min)
+    u_span = u_max - u_min
+    v_span = v_max - v_min
+    if not (math.isfinite(u_span) and u_span > 0.0 and math.isfinite(v_span) and v_span > 0.0):
+        raise ValueError("gait geometry coordinates exceed finite SVG bounds")
+    scale = (width - 2.0 * side) / u_span
+    if not (math.isfinite(scale) and scale > 0.0):
+        raise ValueError("gait geometry scale exceeds finite SVG bounds")
     plan_bottom = top + (v_max - v_min) * scale
     legend_y = plan_bottom + 22.0
     chart_top = legend_y + 3 * 16.0 + 34.0
@@ -2303,6 +2384,8 @@ def render_svg(hexapod: Hexapod, report: GaitReport) -> str:
     (sx0, sy0) = px(report.com_xy[0] + 12.0 * hx, report.com_xy[1] + 12.0 * hy)
     (sx1, sy1) = px(report.com_xy[0] + 48.0 * hx, report.com_xy[1] + 48.0 * hy)
     length = math.hypot(sx1 - sx0, sy1 - sy0)
+    if not (math.isfinite(length) and length > 1e-9):
+        raise ValueError("gait geometry scale collapsed below representable SVG resolution")
     dx, dy = (sx1 - sx0) / length, (sy1 - sy0) / length
     _el(plan, "line", x1=sx0, y1=sy0, x2=sx1 - 8 * dx, y2=sy1 - 8 * dy, stroke=_INK,
         stroke_width=1.5)
@@ -2362,8 +2445,12 @@ def render_svg(hexapod: Hexapod, report: GaitReport) -> str:
     bx, by = cpx(best.phase, best.margin_mm)
     _el(chart, "circle", cx=bx, cy=by, r=4, fill=state)
     label_y = by + 15 if by + 15 < y1 - 3 else by - 7  # below the minimum: no curve there
-    _el(chart, "text", f"min {best.margin_mm:.1f} mm", x=bx + 7, y=label_y, font_size=10,
-        fill=state)
+    if bx > x1 - 90.0:
+        _el(chart, "text", f"min {best.margin_mm:.1f} mm", x=bx - 7, y=label_y, font_size=10,
+            fill=state, text_anchor="end")
+    else:
+        _el(chart, "text", f"min {best.margin_mm:.1f} mm", x=bx + 7, y=label_y, font_size=10,
+            fill=state)
     _el(chart, "text", "phase phi", x=(x0 + x1) / 2.0, y=y1 + 30, font_size=10, fill=_MUTED,
         text_anchor="middle")
 
@@ -2507,7 +2594,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         design = _load_design(args) if (args.preflight or args.dump_design) else None
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, ArithmeticError) as exc:
         parser.error(str(exc))
     if args.dump_design and design is not None:
         try:
@@ -2532,7 +2619,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             report = simulate_gait(hexapod, name, steps=args.steps, stride_mm=args.stride,
                                    lift_mm=args.lift, heading_deg=args.heading)
-        except ValueError as exc:
+        except (ValueError, ArithmeticError) as exc:
             parser.error(str(exc))
         reports.append(report)
         if not report.passed(args.min_margin):
@@ -2546,7 +2633,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     out = args.svg.with_name(f"{args.svg.stem}-{name}{args.svg.suffix or '.svg'}")
                 out.parent.mkdir(parents=True, exist_ok=True)
                 out.write_text(render_svg(hexapod, report), encoding="utf-8")
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, ArithmeticError) as exc:
                 print(f"error writing SVG {out}: {exc}", file=sys.stderr)
                 return 2
             if not args.json:
@@ -2558,7 +2645,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.preflight and design is not None:
         try:
             pre = preflight(design, gait_names or None)
-        except ValueError as exc:
+        except (ValueError, ArithmeticError) as exc:
             parser.error(str(exc))
         payload["preflight"] = pre.to_dict()
         if pre.failed:

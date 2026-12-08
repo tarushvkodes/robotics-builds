@@ -47,6 +47,9 @@ _MAX_BATTERY_VOLTAGE_V: float = 100.0
 _MAX_BATTERY_CAPACITY_AH: float = 1000.0
 _MAX_CURRENT_RATING_A: float = 1000.0
 _MAX_BUCK_COUNT: int = 32
+_MIN_BUCK_DROPOUT_V: float = 1.5  # Minimum step-down buck headroom (Vin >= Vout + 1.5 V)
+_MAX_CONTACTOR_COIL_W: float = 50.0
+_DEFAULT_CONTACTOR_COIL_W: float = 1.92  # Typical 12 V / 160 mA automotive SPST contactor coil
 _STS3215_STALL_CURRENT_7V4_A: float = 2.7  # Datasheet approximation at 7.4V
 
 
@@ -603,6 +606,7 @@ class BatterySpec:
     logic_buck_efficiency: float = 0.90
     hub_buck_max_a: float = 5.0
     hub_buck_efficiency: float = 0.90
+    contactor_coil_w: float = _DEFAULT_CONTACTOR_COIL_W
 
     def __post_init__(self) -> None:
         v_nom = _require_finite_positive("nominal_voltage_v", self.nominal_voltage_v)
@@ -636,6 +640,18 @@ class BatterySpec:
                 raise ValueError(
                     f"{label}={rail_v!r} V exceeds supported limit {_MAX_BATTERY_VOLTAGE_V:.1f} V."
                 )
+            min_in_v = val + _MIN_BUCK_DROPOUT_V
+            if v_nom < min_in_v:
+                raise ValueError(
+                    f"nominal_voltage_v={v_nom:.2f} V cannot step-down regulate {label}={val:.2f} V "
+                    f"(requires >= {min_in_v:.2f} V including {_MIN_BUCK_DROPOUT_V:.1f} V buck headroom)."
+                )
+        coil_w = _require_finite_non_negative("contactor_coil_w", self.contactor_coil_w)
+        if coil_w > _MAX_CONTACTOR_COIL_W:
+            raise ValueError(
+                f"contactor_coil_w={self.contactor_coil_w!r} W exceeds supported limit "
+                f"{_MAX_CONTACTOR_COIL_W:.1f} W."
+            )
         buck_n = _require_int_min("servo_buck_count", self.servo_buck_count, 1)
         if buck_n > _MAX_BUCK_COUNT:
             raise ValueError(
@@ -748,6 +764,7 @@ def estimate_power_budget(
     # - Servo branch (15 A fuse, >=14 AWG): 40A DC contactor (driven by NC waist E-stop
     #   with 1N4007 flyback diode) -> Buck #1A (arms) + Buck #1B (base + head) at 7.4 V.
     # - Logic branch (5 A fuse, >=18 AWG, unswitched ahead of contactor):
+    #   * Continuous 12 V / ~160 mA (1.92 W) contactor coil feed through the NC waist E-stop.
     #   * With onboard Pi 5 (use_sbc=True): 5V/5A Buck #2 feeds Pi 5 + UVC cameras on Pi
     #     root ports; 5V/5A Buck #3 (XLE-10C, >=15V input) feeds Powered 7-Port USB 3.0 Hub
     #     + 3x Waveshare UART boards at regulated 5.0 V.
@@ -757,26 +774,37 @@ def estimate_power_budget(
     servo_rail_w = arms_w + base_w + head_w
     logic_5v_avg_w = (sbc_w + cameras_w) if use_sbc else 0.0
     hub_5v_avg_w = driver_boards_and_hub_w if use_sbc else (cameras_w + driver_boards_and_hub_w)
-    total_load_w = servo_rail_w + logic_5v_avg_w + hub_5v_avg_w
+    coil_w = bat.contactor_coil_w
+    total_load_w = servo_rail_w + logic_5v_avg_w + hub_5v_avg_w + coil_w
 
     battery_servo_w = servo_rail_w / bat.servo_buck_efficiency
     battery_logic_w = (
-        logic_5v_avg_w / bat.logic_buck_efficiency + hub_5v_avg_w / bat.hub_buck_efficiency
+        logic_5v_avg_w / bat.logic_buck_efficiency
+        + hub_5v_avg_w / bat.hub_buck_efficiency
+        + coil_w
     )
     battery_avg_power_w = battery_servo_w + battery_logic_w
     battery_avg_current_a = battery_avg_power_w / bat.nominal_voltage_v
 
-    # Typical concurrent transient peak: 4 loaded arm joints + 3 driving wheels + 1 active head.
-    arms_peak_a = 4 * 1.10 + 8 * 0.15  # 5.60 A on Buck #1A (arms)
-    base_head_peak_a = (3 * 1.80) + (1 * 0.70 + 1 * 0.05)  # 6.15 A on Buck #1B (base + head)
-    servo_rail_peak_a = arms_peak_a + base_head_peak_a  # 11.75 A combined typical transient peak
+    servo_rail_avg_a = servo_rail_w / v_servo
+    # Typical concurrent transient peak (always >= profile-scaled average draw):
+    # 4 loaded arm joints + 3 driving wheels + 1 active head, floored by profile averages.
+    arms_peak_a = max(arms_avg_a, 4 * 1.10 + 8 * 0.15)  # >= 5.60 A on Buck #1A (arms)
+    base_head_peak_a = max(
+        base_avg_a + head_avg_a, (3 * 1.80) + (1 * 0.70 + 1 * 0.05)
+    )  # >= 6.15 A on Buck #1B (base + head)
+    servo_rail_peak_a = max(servo_rail_avg_a, arms_peak_a + base_head_peak_a)
     servo_peak_w = servo_rail_peak_a * v_servo
-    logic_5v_peak_w = (12.0 + prof.camera_count * 2.0) if use_sbc else 0.0
-    hub_5v_peak_w = 2.0 if use_sbc else (prof.camera_count * 2.0 + 2.0)
+    logic_5v_peak_w = (
+        max(logic_5v_avg_w, max(12.0, sbc_w) + prof.camera_count * 2.0) if use_sbc else 0.0
+    )
+    hub_5v_peak_w = max(hub_5v_avg_w, 2.0 if use_sbc else (prof.camera_count * 2.0 + 2.0))
 
     servo_branch_peak_w = servo_peak_w / bat.servo_buck_efficiency
     logic_branch_peak_w = (
-        logic_5v_peak_w / bat.logic_buck_efficiency + hub_5v_peak_w / bat.hub_buck_efficiency
+        logic_5v_peak_w / bat.logic_buck_efficiency
+        + hub_5v_peak_w / bat.hub_buck_efficiency
+        + coil_w
     )
     servo_branch_peak_a = servo_branch_peak_w / bat.nominal_voltage_v
     logic_branch_peak_a = logic_branch_peak_w / bat.nominal_voltage_v
@@ -787,7 +815,6 @@ def estimate_power_budget(
     stall_battery_w = (stall_servo_a * v_servo) / bat.servo_buck_efficiency + logic_branch_peak_w
     stall_battery_a = stall_battery_w / bat.nominal_voltage_v
 
-    servo_rail_avg_a = servo_rail_w / v_servo
     logic_rail_avg_a = logic_5v_avg_w / bat.logic_rail_v
     logic_rail_peak_a = logic_5v_peak_w / bat.logic_rail_v
     hub_rail_peak_a = hub_5v_peak_w / bat.logic_rail_v
@@ -875,6 +902,7 @@ def estimate_power_budget(
             "onboard_sbc_w": round(sbc_w, 3),
             "usb_cameras_w": round(cameras_w, 3),
             "drivers_and_hub_w": round(driver_boards_and_hub_w, 3),
+            "contactor_coil_w": round(coil_w, 3),
         },
         total_load_w=round(total_load_w, 3),
         battery_avg_power_w=round(battery_avg_power_w, 3),

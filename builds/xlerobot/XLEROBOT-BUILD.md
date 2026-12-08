@@ -16,8 +16,8 @@
 - **Honest cost rollups (explicitly separating Alibaba baseline vs reconciled US retail — never mixing bases):**
   - **Upstream Alibaba headline reference** (official SO-101 `$229.88` excl. camera/filament + upstream XLeRobot target `~$430`): **`~$660`** (`Vector-Wangel/XLeRobot` headline "starts from $660").
   - **Phase-1 SO-101 US-retail all-in carry-over (`builds/so-101/bom.csv`):** **`$348.18`** (uniform `$20.00` `C001`, `$10.60` `WS-25514`, PLA+ filament, and `$30` `SO101-VIS-01` camera; listed at `$0.00` `reused_from_so101` in [`bom.csv`](bom.csv)). *Note: the `$229.88` official SO-101 Alibaba BOM excludes the `$30` camera and `$15` filament.*
-  - **Phase-2 XLeRobot incremental BOM ([`bom.csv`](bom.csv), with Pi 5 4GB kit + dual 7.4V bucks + dedicated USB hub Buck #3 + 40A DC E-stop contactor + master disconnect):** **`$541.05`** (`$426.05` in Laptop-on-Shelf mode skipping `XLE-06`).
-  - **Reconciled US-retail combined cash-out (Phase-1 `$348.18` + Phase-2 `$541.05`):** **`$889.23`** (**`$774.23`** in Laptop-on-Shelf mode). If you keep `SO101-VIS-01` stationary on a desk instead of remounting it on a wrist, add a second `XLE-08` compact wrist module (`+$16.99`).
+  - **Phase-2 XLeRobot incremental BOM ([`bom.csv`](bom.csv), with Pi 5 4GB kit + dual 7.4V bucks + dedicated USB hub Buck #3 + 40A DC E-stop contactor + master disconnect):** **`$541.05`** (`$413.55` in Laptop-on-Shelf mode skipping both `XLE-06` and Pi-5-only Buck #2 `XLE-10B`).
+  - **Reconciled US-retail combined cash-out (Phase-1 `$348.18` + Phase-2 `$541.05`):** **`$889.23`** (**`$761.73`** in Laptop-on-Shelf mode). If you keep `SO101-VIS-01` stationary on a desk instead of remounting it on a wrist, add a second `XLE-08` compact wrist module (`+$16.99`).
 
 ### Cart Tier & Electrical Architecture
 
@@ -33,7 +33,7 @@
 |   [Option A] Raspberry Pi 5 (4GB) <-- 5 GHz Wi-Fi --> Operator Laptop |
 |     - 3x UVC Cameras spread across Pi 5 root USB ports (MJPEG)        |
 |     - 3x Waveshare Boards on Powered 7-Port USB 3.0 Hub               |
-|   [Option B] Existing Laptop on Shelf (saves $115.00, own battery)    |
+|   [Option B] Existing Laptop on Shelf (saves $127.50: skips XLE-06 & 10B)|
 |     - All 6 USB devices (3x boards + 3x cams) on Powered 7-Port Hub   |
 |   Waist-Height Red NC E-Stop (drops 40A DC servo contactor coil ONLY)   |
 +-----------------------------------------------------------------------+
@@ -44,6 +44,7 @@
 |     |      +--> Buck #1A: >=15V -> 7.4V / 10A (Dual Arms: Bus A + B)  |
 |     |      +--> Buck #1B: >=15V -> 7.4V / 10A (Base + Head: Bus C)    |
 |     +--> [UNSWITCHED LOGIC BRANCH, >=18 AWG] 5A Fuse (stays alive!)   |
+|            +--> Contactor Coil Feed (~1.92 W) -> NC E-Stop -> Coil    |
 |            +--> Buck #2 : >=15V -> 5.0V / 5A USB-C PD (Pi 5 ONLY)     |
 |            +--> Buck #3 : >=15V -> 5.0V / 5A DC-DC (7-Port USB Hub)   |
 |   3x 100 mm Omni Wheels at (0, 120, 240 deg) driven by 3x STS3215-C001|
@@ -76,9 +77,9 @@
    - Disable autofocus or buy fixed-focus UVC cameras (`XLE-07`) and stream `640×480 @ 30 fps MJPEG`. On Raspberry Pi 5, spread the `3×` UVC cameras across the Pi's own root USB ports (putting the `3×` Waveshare UART boards on the powered 7-port hub) so three UVC streams do not fight over one upstream hub link.
    - Generic `12V→5V/5A` USB-C bucks often fail to advertise the Pi 5's `5V/5A` PDO, capping Pi USB ports at `600 mA`; add `usb_max_current_enable=1` to `/boot/firmware/config.txt` when using a non-PD or generic 5V/5A buck.
 6. **DC E-Stop Contactor, Master Battery Disconnect & Wire-Gauge Trap:**
-   - A standard 22 mm mushroom E-stop contact block is only rated `~2.5–4 A` DC-13 — wiring it directly in series with a `15 A` DC servo branch risks contact arcing and welding shut. Always use the 22 mm NC mushroom E-stop to interrupt the low-current coil of a **`12V / 40A` DC automotive SPST relay/contactor** with an anti-parallel **`1N4007` flyback diode** across the coil (`40A DC >= 15A` servo fuse).
-   - Install a **`30A+` DC master battery disconnect switch** right after the battery XT60 ahead of BOTH fuses so a single switch de-energizes the entire robot (both servo and logic branches) without unplugging XT60 connectors under load.
-   - Use **`>= 14 AWG`** silicone wire on the `15 A` servo branch (battery → master disconnect → `15 A` fuse → `40 A` contactor → Bucks `#1A`/`#1B`) and **`>= 18 AWG`** silicone wire on the `5 A` logic branch (master disconnect → `5 A` fuse → Bucks `#2`/`#3`).
+   - A standard 22 mm mushroom E-stop contact block is only rated `~2.5–4 A` DC-13 — wiring it directly in series with a `15 A` DC servo branch risks contact arcing and welding shut. Always use the 22 mm NC mushroom E-stop to interrupt the low-current coil (`~160 mA / 1.92 W` continuous at 12 V) of a **`12V / 40A` DC automotive SPST relay/contactor** with an anti-parallel **`1N4007` flyback diode** across the coil (`40A DC >= 15A` servo fuse). Feed the contactor coil from the **load side of the `5 A` logic-branch fuse** through the NC waist E-stop using **`>= 18 AWG`** silicone wire.
+   - Install a **`30A+` DC master battery disconnect switch** right after the battery XT60 ahead of BOTH fuses so a single switch de-energizes the entire robot (both servo and logic branches, including the contactor coil) without unplugging XT60 connectors under load.
+   - Use **`>= 14 AWG`** silicone wire on the `15 A` servo branch (battery → master disconnect → `15 A` fuse → `40 A` contactor contacts → Bucks `#1A`/`#1B`) and **`>= 18 AWG`** silicone wire on the `5 A` logic branch (master disconnect → `5 A` fuse → NC E-stop/contactor coil + Bucks `#2`/`#3`).
 7. **PETG Instead of PLA for Structural Base & Arm Mounts:**
    - Print the omni-wheel motor brackets, cart U-bolt clamps, and arm risers in **PETG** (`XLE-13`). Under continuous 10–15 kg cart load and warm servo housings, PLA creeps and loosens wheel alignment.
 
@@ -109,15 +110,15 @@ Full machine-validated CSV BOM (13 columns, UTF-8, LF) lives in [`builds/xlerobo
 | `XLE-13` | structure | PETG Filament Spool (1 kg; base mounts, arm clamps, head bracket) | 1 | `$15.00` | `$15.00` | `not_ordered` |
 | `XLE-14` | hardware | Metric Fasteners, U-Bolts, Standoffs, Blue Loctite & Cable Ties | 1 | `$12.99` | `$12.99` | `not_ordered` |
 | | | **Phase-2 Incremental Subtotal (with Pi 5 kit)** | | | **`$541.05`** | |
-| | | **Phase-2 Incremental Subtotal (Laptop-on-Shelf, skipping `XLE-06`)** | | | **`$426.05`** | |
+| | | **Phase-2 Incremental Subtotal (Laptop-on-Shelf, skipping `XLE-06` & Pi-5-only `XLE-10B`)** | | | **`$413.55`** | |
 | | | **Reconciled US-Retail Combined Total (Phase-1 `$348.18` + Phase-2 `$541.05`)** | | | **`$889.23`** | |
-| | | **Reconciled US-Retail Combined Total (Laptop-on-Shelf: `$348.18` + `$426.05`)** | | | **`$774.23`** | |
+| | | **Reconciled US-Retail Combined Total (Laptop-on-Shelf: `$348.18` + `$413.55`)** | | | **`$761.73`** | |
 
 ### Optional Upgrade Paths (Outside Base Incremental BOM)
 
 | Option | Delta Cost | When to Choose |
 | :--- | ---: | :--- |
-| **Skip Pi 5; place existing laptop on middle shelf** | `-$115.00` | Lowest cash-out (`$426.05` incremental); laptop runs on its own battery while robot LiFePO4 powers only servos + Buck #3 USB hub/cameras. |
+| **Skip Pi 5 (`XLE-06`) & Pi-5-only Buck #2 (`XLE-10B`); place existing laptop on middle shelf** | `-$127.50` | Lowest cash-out (`$413.55` incremental / `$761.73` combined); laptop runs on its own battery while robot LiFePO4 powers only servos, contactor coil, and Buck #3 USB hub/cameras. |
 | **Dedicated second compact wrist module (`XLE-08` ×2)** | `+$16.99` | Keep the Phase-1 `SO101-VIS-01` desk webcam separate instead of remounting it on the left wrist. |
 | **Swap 5 former-leader servos (`C044/C046`) to `C001`** | `+$100.00` | Needed if both arms require symmetric `1/345` (`~19.5 kg·cm` stall @ 7.4V) lift capacity for light household items (bench-verify actual payload at full reach). |
 | **Anker SOLIX C300 power station instead of LiFePO4 + bucks** | `+$130–$180` *(unverified retail est.)* | Plug-and-play consumer enclosure with AC/USB-C ports; heavier and larger footprint on the bottom shelf. |
@@ -146,8 +147,8 @@ Connect **one new servo at a time** to Waveshare Bus C (`XLE-05`) on a bench 7.4
 
 ### Step 4 — Split-Branch Power Distribution, Master Disconnect, Contactor E-Stop & Commissioning
 1. Wire `12V LiFePO4 (+)` through the **`30A+` DC master battery disconnect switch** (ahead of BOTH fuses, using **`>= 14 AWG`** silicone wire on the battery trunk and servo branch and **`>= 18 AWG`** on the `5A` logic branch) into two independent fused branches:
-   - **Switched Servo Branch (`>= 14 AWG`):** `15A inline blade fuse` → **`12V / 40A` DC automotive SPST contactor** (with an anti-parallel **`1N4007` flyback diode** across its coil, driven by the waist-height 22 mm NC Red E-Stop switch) → parallel split to **`Buck #1A (>=15V → 7.4V/10A, Arms: Bus A + Bus B)`** and **`Buck #1B (>=15V → 7.4V/10A, Omni Base + Head: Bus C)`**.
-   - **Unswitched Logic Branch (`>= 18 AWG`):** `5A inline blade fuse` → **`Buck #2 (>=15V → 5V/5A USB-C PD, Pi 5 ONLY)`** + **`Buck #3 (>=15V → 5V/5A DC-DC, XLE-10C)`** feeding the 5V barrel input of the Powered 7-Port USB 3.0 Hub (`XLE-12`). Keeping the logic branch upstream of the servo contactor ensures hitting E-stop cuts all servo torque immediately **without** hard-killing the Pi 5, risking SD card corruption, or dropping ZMQ telemetry — while flipping the master battery disconnect de-energizes the entire robot cleanly.
+   - **Switched Servo Branch (`>= 14 AWG`):** `15A inline blade fuse` → **`12V / 40A` DC automotive SPST contactor** contacts → parallel split to **`Buck #1A (>=15V → 7.4V/10A, Arms: Bus A + Bus B)`** and **`Buck #1B (>=15V → 7.4V/10A, Omni Base + Head: Bus C)`**.
+   - **Unswitched Logic Branch (`>= 18 AWG`):** `5A inline blade fuse` → three protected feeds: (a) the **contactor coil control loop** (`18 AWG` → waist-height 22 mm NC Red E-Stop → `12V` contactor coil with anti-parallel **`1N4007` flyback diode** → ground; `~160 mA / 1.92 W` continuous while E-stop is released), (b) **`Buck #2 (>=15V → 5V/5A USB-C PD, Pi 5 ONLY)`**, and (c) **`Buck #3 (>=15V → 5V/5A DC-DC, XLE-10C)`** feeding the 5V barrel input of the Powered 7-Port USB 3.0 Hub (`XLE-12`). Keeping the logic branch upstream of the servo contactor ensures hitting E-stop de-energizes the contactor coil and cuts all servo torque immediately **without** hard-killing the Pi 5, risking SD card corruption, or dropping ZMQ telemetry — while flipping the master battery disconnect de-energizes the entire robot cleanly.
 2. **Mandatory multimeter gate:** Disconnect all boards, USB hub, and Pi 5. Close Master Disconnect and release E-Stop. Measure `Buck #1A` (`7.35–7.40V DC`), `Buck #1B` (`7.35–7.40V DC`), `Buck #2` (`5.00–5.10V DC`), and **`Buck #3` (`5.00–5.10V DC` for USB hub)**. Put a drop of nail polish / hot glue on any trimmer pot so vibration cannot shift voltage upward.
 3. Open Master Disconnect and press E-Stop. Wire `Buck #1A` to Waveshare Bus A and Bus B power terminals, and `Buck #1B` to Waveshare Bus C power terminals.
 4. Wire `Buck #2` exclusively to Raspberry Pi 5 USB-C power input (add `usb_max_current_enable=1` to `/boot/firmware/config.txt` if using a generic 5V/5A buck that does not negotiate Pi 5's 5V/5A PDO), and connect `Buck #3` (`5.00–5.10V DC`) exclusively to the powered 7-port USB hub's 5V barrel input (never raw `14.6V` pack voltage).
@@ -180,12 +181,12 @@ $$w_i = \frac{1}{R}\Big(-\sin(\theta_i)\,v_x + \cos(\theta_i)\,v_y + L\,\omega\B
 
 | Duty Profile | Load Power (W) | Battery Draw (W / A) | Typical Peak Draw (A) | Est. Runtime (with Pi 5) | Est. Runtime (Laptop-on-Shelf) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `idle_standby` | `23.8 W` | `26.7 W` / `2.09 A` | `9.46 A` | `5.17 h` (`310.5 min`) | `6.71 h` (`402.5 min`) |
-| `chore_teleop` | `49.6 W` | `56.1 W` / `4.38 A` | `9.46 A` | `2.47 h` (`148.0 min`) | `2.93 h` (`175.8 min`) |
-| `heavy_navigation` | `71.9 W` | `81.3 W` / `6.35 A` | `9.46 A` | `1.70 h` (`102.0 min`) | `1.97 h` (`118.2 min`) |
-| *Hard-stall ref (6 arm + 3 wheel stalled @ ~2.7 A)* | *~199.8 W* | *~226.6 W / 17.70 A* | *`17.70 A` (24.3 A @ 7.4V)* | *Fault condition — cap via EEPROM* | *Fault condition (`16.66 A` batt)* |
+| `idle_standby` | `25.7 W` | `28.6 W` / `2.24 A` | `9.61 A` | `4.83 h` (`289.6 min`) | `6.14 h` (`368.2 min`) |
+| `chore_teleop` | `51.6 W` | `58.0 W` / `4.53 A` | `9.61 A` | `2.38 h` (`143.1 min`) | `2.82 h` (`169.0 min`) |
+| `heavy_navigation` | `73.8 W` | `83.2 W` / `6.50 A` | `9.61 A` | `1.66 h` (`99.7 min`) | `1.92 h` (`115.0 min`) |
+| *Hard-stall ref (6 arm + 3 wheel stalled @ ~2.7 A)* | *~201.7 W* | *~228.5 W / 17.85 A* | *`17.85 A` (24.3 A @ 7.4V)* | *Fault condition — cap via EEPROM* | *Fault condition (`16.81 A` batt)* |
 
-> **Engineering Note on Dual 7.4V Rails, Dedicated USB Hub Buck #3, Split Branch Fuses & Stall Protection:** Under **typical transient peak surges** (`4` loaded arm joints + `3` driving omni wheels + `1` active head joint = `11.75 A` combined across `7.4V`), the BOM's **two independent `7.4V/10A` buck rails** (`XLE-10A`) split the load cleanly: `5.60 A` peak on **Buck #1A** (dual arms, `4.40 A` headroom) and `6.15 A` peak on **Buck #1B** (omni base + head, `3.85 A` headroom), with `7.72 A` servo-branch peak battery draw (`< 15 A` servo fuse, `>= 14 AWG`, switched by `40 A` DC contactor) and `1.74 A` logic-branch peak draw (`< 5 A` logic fuse, `>= 18 AWG`, feeding `90%`-efficient Buck #2 + Buck #3; `9.46 A` combined `< 20 A` BMS). In Laptop-on-Shelf mode (`--no-sbc`), 5V Buck #2 is absent (`0.0 A`) and the UVC cameras + Waveshare boards run off the powered USB 3.0 hub fed by `90%`-efficient **Buck #3** (`XLE-10C`). Because a simultaneous **hard stall** of 9 servos (`~24.3 A` @ 7.4V / `~17.70 A` battery-side) would exceed the `15 A` servo fuse and Buck #1A's `10 A` rating, configure STS3215 EEPROM protection-current / torque limits before floor trials.
+> **Engineering Note on Dual 7.4V Rails, Dedicated USB Hub Buck #3, Contactor Coil, Split Branch Fuses & Stall Protection:** Under **typical transient peak surges** (`4` loaded arm joints + `3` driving omni wheels + `1` active head joint = `11.75 A` combined across `7.4V`), the BOM's **two independent `7.4V/10A` buck rails** (`XLE-10A`) split the load cleanly: `5.60 A` peak on **Buck #1A** (dual arms, `4.40 A` headroom) and `6.15 A` peak on **Buck #1B** (omni base + head, `3.85 A` headroom), with `7.72 A` servo-branch peak battery draw (`< 15 A` servo fuse, `>= 14 AWG`, switched by `40 A` DC contactor) and `1.89 A` logic-branch peak draw (`< 5 A` logic fuse, `>= 18 AWG`, feeding `90%`-efficient Buck #2 + Buck #3 plus the continuous `1.92 W` / `~160 mA` contactor coil through the NC E-stop; `9.61 A` combined `< 20 A` BMS). In Laptop-on-Shelf mode (`--no-sbc`), 5V Buck #2 is absent (`0.0 A`) and the UVC cameras + Waveshare boards run off the powered USB 3.0 hub fed by `90%`-efficient **Buck #3** (`XLE-10C`) alongside the continuous `1.92 W` contactor coil. Because a simultaneous **hard stall** of 9 servos (`~24.3 A` @ 7.4V / `~17.85 A` battery-side) would exceed the `15 A` servo fuse and Buck #1A's `10 A` rating, configure STS3215 EEPROM protection-current / torque limits before floor trials.
 
 ---
 
@@ -241,7 +242,7 @@ Once the cart drives smoothly and teleop latency stays `< 50 ms` over 5 GHz Wi-F
 - [ ] **Phase-1 Complete:** SO-101 leader + follower arms built, calibrated, and teleop-verified on desktop.
 - [ ] **Voltage Audit:** Confirm every incremental servo (`XLE-03`, `XLE-04`) is `7.4V STS3215-C001` (not `12V C047`).
 - [ ] **Cart Check:** Confirm full-size IKEA RÅSKOG (`35×45×77 cm`), not RÅSHULT.
-- [ ] **Compute Decision:** Decide Pi 5 Wi-Fi bridge (`+$115.00`) vs. existing laptop on middle shelf (`$0`).
+- [ ] **Compute Decision:** Decide Pi 5 Wi-Fi bridge + Buck #2 (`+$127.50`: `XLE-06` + `XLE-10B`) vs. existing laptop on middle shelf (`$0`).
 - [ ] **Power & USB Check:** Confirm `2× 7.4V/10A` servo bucks (`XLE-10A`, `>=15V` input), `1× 5V/5A` Pi PD buck (`XLE-10B`, `>=15V` input), `1× 5V/5A` USB hub buck (`XLE-10C`, `>=15V` input), `30A+` master disconnect + `40A` DC E-stop contactor + `1N4007` flyback diode + `14 AWG`/`18 AWG` wire (`XLE-11`), powered **7-port** USB 3.0 hub (`XLE-12`), and 3rd data USB-C cable (`XLE-05B`).
 - [ ] **PETG Prints & Test Fits:** Verify omni hub fitment and servo pocket clearance before printing all 3 brackets.
 - [ ] **Multimeter Sign-Off:** Lock BOTH `7.4V` servo bucks at `<= 7.40V`, verify `Buck #2` and `Buck #3` at `5.00–5.10V`, test waist E-stop under load (both servo buck inputs drop to `0 V` while Pi 5 stays powered), confirm Master Disconnect kills all rails, and ring out 5264 extension polarity before connecting any Waveshare board.

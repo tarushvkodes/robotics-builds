@@ -202,6 +202,10 @@ def _non_negative_finite_float_arg(raw: str) -> float:
     return val
 
 
+def _normalize_zero(val: float) -> float:
+    return 0.0 if val == 0.0 else val
+
+
 def clamp_pan(pan_deg: float) -> float:
     """Clamp pan angle strictly to [-60, +60] degrees; NaN/non-numeric falls back to 0.0."""
     if isinstance(pan_deg, bool) or not isinstance(pan_deg, (int, float)):
@@ -211,7 +215,7 @@ def clamp_pan(pan_deg: float) -> float:
         return 0.0
     if math.isinf(val):
         return PAN_MAX_DEG if val > 0.0 else PAN_MIN_DEG
-    return max(PAN_MIN_DEG, min(PAN_MAX_DEG, val))
+    return _normalize_zero(max(PAN_MIN_DEG, min(PAN_MAX_DEG, val)))
 
 
 def clamp_tilt(tilt_deg: float) -> float:
@@ -223,16 +227,23 @@ def clamp_tilt(tilt_deg: float) -> float:
         return 0.0
     if math.isinf(val):
         return TILT_MAX_DEG if val > 0.0 else TILT_MIN_DEG
-    return max(TILT_MIN_DEG, min(TILT_MAX_DEG, val))
+    return _normalize_zero(max(TILT_MIN_DEG, min(TILT_MAX_DEG, val)))
+
+
+_IDIOMATIC_RIGHT_RE = re.compile(
+    r"(?:,\s*(?:all\s+)?right\s*\??(?=\s|$|[.!?])|\ball\s+right\b|\bright\s+(?:now|away|here|there)\b)",
+    re.IGNORECASE,
+)
 
 
 def _normalize_text(text: str) -> str:
     lowered = text.strip().lower()
-    # Normalize curly/grave apostrophes to ASCII ', turn sentence periods into spaces
-    # while keeping decimal points between digits, preserve unary minus before digits,
-    # and replace remaining punctuation with spaces.
+    # Normalize curly/grave apostrophes to ASCII ', treat comma-decimals like 30,5 as 30.5,
+    # turn sentence periods into spaces while keeping decimal points between digits,
+    # preserve unary minus before digits, and replace remaining punctuation with spaces.
     for apos in ("\u2018", "\u2019", "\u02bc", "`"):
         lowered = lowered.replace(apos, "'")
+    lowered = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))", ".", lowered)
     lowered = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", lowered)
     lowered = re.sub(r"([a-z])'([a-z])", r"\1'\2", lowered)
     cleaned = re.sub(r"(?<!\w)-(\d)", r" -\1", lowered)
@@ -280,9 +291,8 @@ def _extract_angle_deg(normalized: str) -> float | None:
     return value
 
 
-# Ordered intent patterns: explicit wake/sleep first so phrases like
-# "wake up and look centered" or "goodnight" resolve unambiguously.
-_INTENT_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
+# Ordered non-directional intent patterns: explicit wake/sleep/center first.
+_NON_DIRECTIONAL_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
     (
         Intent.WAKE,
         (
@@ -312,45 +322,82 @@ _INTENT_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
         (
             r"\bcenter(?:\s+(?:head|yourself|up))?\b",
             r"\brecenter\b",
-            r"\blook\s+(?:straight|forward|ahead|at\s+me)\b",
-            r"\bface\s+(?:forward|front|me|straight)\b",
+            r"\blook\s+(?:straight(?:\s+(?:ahead|forward))?(?!\s+(?:up|upward|upwards|down|downward|downwards|left|right)\b)|forward|ahead|at\s+me)\b",
+            r"\bface\s+(?:forward|front|me|straight(?!\s+(?:up|upward|upwards|down|downward|downwards|left|right)\b))\b",
             r"\breset\s+(?:head|pose|gaze)\b",
             r"\bstraight\s+ahead\b",
         ),
     ),
+)
+
+_MOTION_VERB_RE = re.compile(r"\b(look|turn|glance|pan|face|tilt|point|check)\b")
+_PAN_VERBS = frozenset({"look", "turn", "glance", "pan", "face", "check"})
+_TILT_VERBS = frozenset({"look", "tilt", "glance", "point", "face"})
+_DIRECTION_TOKEN_RE = re.compile(
+    r"\b(?P<left>left)|(?P<right>\bright\b)|(?P<up>\b(?:up|upward|upwards|ceiling|sky)\b)|"
+    r"(?P<down>\b(?:down|downward|downwards|desk|floor)\b)"
+)
+_PRE_TOKEN_CONTRAST_RE = re.compile(
+    r"\b(?:not|but\s+not|leave)\s+(?:to\s+)?(?:the\s+|your\s+)?$"
+)
+_BARE_DIRECTION_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
     (
         Intent.LOOK_LEFT,
         (
-            r"\b(?:look|turn|glance|pan|face)\b.*\bleft\b",
-            r"\bcheck\s+(?:to\s+(?:the|your)\s+|on\s+(?:the|your)\s+)?left\b",
-            r"\bleft\s+(?:side|please|now)\b",
+            r"\bleft\s+(?:side|please)\b",
             r"^left(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
         ),
     ),
     (
         Intent.LOOK_RIGHT,
         (
-            r"\b(?:look|turn|glance|pan|face)\b.*\bright\b",
-            r"\bcheck\s+(?:to\s+(?:the|your)\s+|on\s+(?:the|your)\s+)?right\b",
-            r"\bright\s+(?:side|please|now)\b",
+            r"\bright\s+(?:side|please)\b",
             r"^right(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
         ),
     ),
     (
         Intent.LOOK_UP,
         (
-            r"\b(?:look|tilt|glance|point|face)\b.*\b(?:up|upward|upwards|ceiling|sky)\b",
             r"^up(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
         ),
     ),
     (
         Intent.LOOK_DOWN,
         (
-            r"\b(?:look|tilt|glance|point|face)\b.*\b(?:down|downward|downwards|desk|floor)\b",
             r"^down(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
         ),
     ),
 )
+
+
+def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
+    """Resolve look/turn/tilt direction by token position after the verb, ignoring contrasts."""
+    verb_match = _MOTION_VERB_RE.search(dir_norm)
+    if verb_match is not None:
+        pre_verb = dir_norm[: verb_match.start()]
+        if re.search(r"\bnot\s+$", pre_verb):
+            return None
+        verb = verb_match.group(1)
+        after = dir_norm[verb_match.end() :]
+        for tok in _DIRECTION_TOKEN_RE.finditer(after):
+            prefix = after[: tok.start()]
+            if _PRE_TOKEN_CONTRAST_RE.search(prefix):
+                continue
+            if tok.lastgroup == "left" and verb in _PAN_VERBS:
+                return Intent.LOOK_LEFT, 1.0
+            if tok.lastgroup == "right" and verb in _PAN_VERBS:
+                return Intent.LOOK_RIGHT, 1.0
+            if tok.lastgroup == "up" and verb in _TILT_VERBS:
+                return Intent.LOOK_UP, 1.0
+            if tok.lastgroup == "down" and verb in _TILT_VERBS:
+                return Intent.LOOK_DOWN, 1.0
+
+    for intent, patterns in _BARE_DIRECTION_PATTERNS:
+        for pattern in patterns:
+            m = re.search(pattern, dir_norm)
+            if m and not _PRE_TOKEN_CONTRAST_RE.search(dir_norm[: m.start()]):
+                return intent, 0.85
+    return None
 
 
 def parse_voice_intent(transcript: str) -> ParsedIntent:
@@ -376,7 +423,7 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
         )
 
     angle_deg = _extract_angle_deg(normalized)
-    for intent, patterns in _INTENT_PATTERNS:
+    for intent, patterns in _NON_DIRECTIONAL_PATTERNS:
         for idx, pattern in enumerate(patterns):
             if re.search(pattern, normalized):
                 confidence = 1.0 if idx == 0 else 0.85
@@ -387,6 +434,19 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
                     requested_angle_deg=angle_deg,
                     confidence=confidence,
                 )
+
+    # Strip idiomatic non-directional "right" phrases before positional direction scanning.
+    dir_norm = _normalize_text(_IDIOMATIC_RIGHT_RE.sub(" ", raw.strip().lower()))
+    resolved = _resolve_directional_intent(dir_norm)
+    if resolved is not None:
+        intent, confidence = resolved
+        return ParsedIntent(
+            intent=intent,
+            raw_text=raw,
+            normalized_text=normalized,
+            requested_angle_deg=angle_deg,
+            confidence=confidence,
+        )
 
     return ParsedIntent(
         intent=Intent.UNKNOWN,
@@ -417,7 +477,7 @@ class RockyBrain:
         px = max(-1.0, min(1.0, pan_deg / PAN_MAX_DEG))
         tilt_span = TILT_MAX_DEG if tilt_deg >= 0.0 else abs(TILT_MIN_DEG)
         py = max(-1.0, min(1.0, tilt_deg / tilt_span))
-        return round(px, 3), round(py, 3)
+        return _normalize_zero(round(px, 3)), _normalize_zero(round(py, 3))
 
     def on_wake_word(self) -> HeadFrame:
         """Transition into attentive `LISTENING` state when wake word is heard."""
@@ -459,11 +519,11 @@ class RockyBrain:
             schema=FRAME_SCHEMA,
             intent=intent.value,
             state=self.state.value,
-            pan_deg=round(clamp_pan(self.pan_deg), 2),
-            tilt_deg=round(clamp_tilt(self.tilt_deg), 2),
-            pupil_x=round(max(-1.0, min(1.0, self.pupil_x)), 3),
-            pupil_y=round(max(-1.0, min(1.0, self.pupil_y)), 3),
-            eyelid_openness=round(max(0.0, min(1.0, self.eyelid_openness)), 3),
+            pan_deg=_normalize_zero(round(clamp_pan(self.pan_deg), 2)),
+            tilt_deg=_normalize_zero(round(clamp_tilt(self.tilt_deg), 2)),
+            pupil_x=_normalize_zero(round(max(-1.0, min(1.0, self.pupil_x)), 3)),
+            pupil_y=_normalize_zero(round(max(-1.0, min(1.0, self.pupil_y)), 3)),
+            eyelid_openness=_normalize_zero(round(max(0.0, min(1.0, self.eyelid_openness)), 3)),
             blink=blink,
             spoken_reply=spoken_reply,
             sleeping_gated=sleeping_gated,
@@ -787,12 +847,12 @@ def _run_demo(*, as_json: bool = False) -> list[HeadFrame]:
     for line in script:
         frame = brain.handle_command(line)
         frames.append(frame)
-        if as_json:
-            print(frame.to_esp32_json())
-        else:
+        if not as_json:
             print(f">>> {line}")
             print(render_ascii_face(frame))
             print(f"    JSON: {frame.to_esp32_json()}")
+    if as_json:
+        print(json.dumps([f.to_dict() for f in frames], indent=2, allow_nan=False))
     return frames
 
 

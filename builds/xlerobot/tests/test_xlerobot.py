@@ -134,10 +134,17 @@ def test_bom_schema_and_exact_penny_arithmetic() -> None:
 
     assert len(reused_rows) == 1
     assert incremental_total == Decimal("541.05")
-    laptop_incremental = incremental_total - Decimal(by_id["XLE-06"]["line_usd"])
-    assert laptop_incremental == Decimal("426.05")
+    # RB-OPUS-R3-7: Laptop-on-Shelf omits BOTH Pi 5 kit (XLE-06) and Pi-5-only Buck #2 (XLE-10B)
+    pi5_only_rows = [
+        r for r in rows if r["id"] == "XLE-06" or "PI 5 ONLY" in r["item"].upper()
+    ]
+    assert {r["id"] for r in pi5_only_rows} == {"XLE-06", "XLE-10B"}
+    laptop_incremental = incremental_total - sum(
+        (Decimal(r["line_usd"]) for r in pi5_only_rows), Decimal("0.00")
+    )
+    assert laptop_incremental == Decimal("413.55")
     assert PHASE1_SO101_ALLIN_USD + incremental_total == Decimal("889.23")
-    assert PHASE1_SO101_ALLIN_USD + laptop_incremental == Decimal("774.23")
+    assert PHASE1_SO101_ALLIN_USD + laptop_incremental == Decimal("761.73")
 
 
 def test_bom_contains_required_xlerobot_components_and_trap_warnings() -> None:
@@ -214,13 +221,14 @@ def test_guide_fixes_torque_usb_power_and_totals() -> None:
         "usb_max_current_enable=1",
         "$541.05",
         "$889.23",
-        "$426.05",
-        "$774.23",
-        "402.5 min",
+        "$413.55",
+        "$761.73",
         "40 RPM",
     ):
         assert token in guide, f"Missing {token!r} in XLEROBOT-BUILD.md"
 
+    assert "$426.05" not in guide
+    assert "$774.23" not in guide
     assert "C001 (1/345, ~30 kg·cm)" not in guide
     assert "C044 (1/191, ~16.5 kg·cm)" not in guide
     assert "C046 (1/147, ~12.8 kg·cm)" not in guide
@@ -228,8 +236,8 @@ def test_guide_fixes_torque_usb_power_and_totals() -> None:
     assert "Powered 4-Port USB" not in guide
     assert "Direct 12V Barrel Feed" not in guide
 
-    # RB-OPUS-39: assert EVERY numeric cell in the XLEROBOT-BUILD.md power/runtime table
-    # dynamically against estimate_power_budget() so doc drift can never pass silently.
+    # RB-OPUS-39 & RB-OPUS-R3-15(b): assert EVERY numeric cell in the XLEROBOT-BUILD.md power/runtime
+    # table (including the hard-stall reference row) dynamically against estimate_power_budget().
     for prof_name in ("idle_standby", "chore_teleop", "heavy_navigation"):
         pi = estimate_power_budget(prof_name, include_onboard_sbc=True)
         lp = estimate_power_budget(prof_name, include_onboard_sbc=False)
@@ -241,6 +249,20 @@ def test_guide_fixes_torque_usb_power_and_totals() -> None:
             f"`{lp.estimated_runtime_hours:.2f} h` (`{lp.estimated_runtime_minutes:.1f} min`) |"
         )
         assert expected_row in guide, f"Power table mismatch for {prof_name}:\nExpected: {expected_row}"
+
+    stall_pi = estimate_power_budget("chore_teleop", include_onboard_sbc=True)
+    stall_lp = estimate_power_budget("chore_teleop", include_onboard_sbc=False)
+    bat = BatterySpec()
+    stall_load_w = stall_pi.stall_servo_current_a * bat.servo_rail_v + 18.0 + 2.0 + bat.contactor_coil_w
+    stall_batt_w = stall_pi.stall_battery_current_a * bat.nominal_voltage_v
+    expected_stall_row = (
+        f"| *Hard-stall ref (6 arm + 3 wheel stalled @ ~2.7 A)* | *~{stall_load_w:.1f} W* | "
+        f"*~{stall_batt_w:.1f} W / {stall_pi.stall_battery_current_a:.2f} A* | "
+        f"*`{stall_pi.stall_battery_current_a:.2f} A` ({stall_pi.stall_servo_current_a:.1f} A @ 7.4V)* | "
+        f"*Fault condition — cap via EEPROM* | "
+        f"*Fault condition (`{stall_lp.stall_battery_current_a:.2f} A` batt)* |"
+    )
+    assert expected_stall_row in guide, f"Hard-stall row mismatch:\nExpected: {expected_stall_row}"
 
 
 def test_no_personal_local_paths_in_committed_build_files() -> None:
@@ -806,10 +828,58 @@ def test_r3_roundtrip_gate_battery_overflow_demo_conflicts_and_bool_guards() -> 
         assert proc.returncode == 2, (bad_cli, proc.stdout, proc.stderr)
         assert "Traceback" not in proc.stderr
 
-    # RB-OPUS-39: Laptop-on-Shelf mode accounts for Buck #3 conversion efficiency (90%)
+    # RB-OPUS-39 & RB-OPUS-R3-8: Laptop-on-Shelf mode accounts for Buck #3 efficiency (90%) + contactor coil
     idle_lp = estimate_power_budget("idle_standby", include_onboard_sbc=False)
-    assert math.isclose(idle_lp.estimated_runtime_hours, 6.709, abs_tol=0.005)
+    assert math.isclose(idle_lp.estimated_runtime_hours, 6.137, abs_tol=0.005)
     assert idle_lp.warnings == ()
     tiny_hub_buck = BatterySpec(hub_buck_max_a=1.0)
     hub_warn = estimate_power_budget("chore_teleop", tiny_hub_buck, include_onboard_sbc=False)
     assert any("hub" in w.lower() for w in hub_warn.warnings)
+
+
+def test_r4_battery_stepdown_coil_peak_monotonicity_and_kinematic_pins() -> None:
+    # R3-NEON-11 & RB-OPUS-R3-8: impossible step-down buck voltages (Vin <= Vout or below dropout) rejected
+    for bad_v in (3.0, 5.0, 7.4, 8.0):
+        with pytest.raises(ValueError, match="step-down|nominal_voltage_v"):
+            BatterySpec(nominal_voltage_v=bad_v, capacity_ah=20.0, servo_rail_v=7.4, logic_rail_v=5.0)
+    # hub_buck_max_a validation (RB-OPUS-R3-15(b))
+    for bad_a in (0.0, -1.0, float("nan"), float("inf"), 1e6):
+        with pytest.raises(ValueError):
+            BatterySpec(hub_buck_max_a=bad_a)
+
+    # RB-OPUS-R3-8: contactor coil draw is included in subsystem_load_w, total_load_w, and runtime
+    idle_pi = estimate_power_budget("idle_standby", include_onboard_sbc=True)
+    assert idle_pi.subsystem_load_w["contactor_coil_w"] == pytest.approx(1.92, abs=1e-6)
+    assert math.isclose(idle_pi.estimated_runtime_hours, 4.826, abs_tol=0.005)
+    # Coil feed, fuse, and wire gauge documented in XLEROBOT-BUILD.md
+    guide = GUIDE_PATH.read_text(encoding="utf-8")
+    assert "contactor coil" in guide.lower() and "1.92 w" in guide.lower()
+
+    # RB-OPUS-R3-8: average current NEVER exceeds peak current on any rail or battery across profile grid
+    for arm_d in (0.0, 0.5, 0.9, 1.0):
+        for base_d in (0.0, 0.5, 1.0):
+            for sbc_w in (0.0, 8.0, 15.0, 25.0):
+                for use_sbc in (True, False):
+                    prof = PowerProfile(
+                        "grid", "test", arm_d, base_d, 0.5, sbc_load_w=sbc_w, camera_count=3
+                    )
+                    rep = estimate_power_budget(prof, include_onboard_sbc=use_sbc)
+                    assert rep.servo_rail_avg_current_a <= rep.servo_rail_peak_current_a + 1e-9
+                    assert rep.logic_rail_avg_current_a <= rep.logic_rail_peak_current_a + 1e-9
+                    assert rep.battery_avg_current_a <= rep.battery_peak_current_a + 1e-9
+
+    # RB-OPUS-R3-15(b): pin pure +y sideways drive wheel-speed sign against hand-derived [20, -10, -10]
+    geom = OmniBaseGeometry.from_degrees(
+        wheel_radius_m=0.050, base_radius_m=0.185, wheel_azimuths_deg=(0.0, 120.0, 240.0)
+    )
+    w_left = inverse_kinematics(ChassisTwist(0.0, 1.0, 0.0), geom)
+    assert w_left == pytest.approx((20.0, -10.0, -10.0), abs=1e-12)
+
+    # RB-OPUS-R3-15(b): pin exact SE(2) exponential-map arc pose on a single 90-deg turn step
+    odom = OmniOdometry(geom)
+    pose = odom.step_twist(ChassisTwist(0.30, 0.0, math.pi / 2.0), dt_s=1.0)
+    r_arc = 0.30 / (math.pi / 2.0)  # 0.60 / pi ~= 0.1909859 m
+    assert pose.x_m == pytest.approx(r_arc, abs=1e-12)
+    assert pose.y_m == pytest.approx(r_arc, abs=1e-12)
+    assert pose.yaw_rad == pytest.approx(math.pi / 2.0, abs=1e-12)
+

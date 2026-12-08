@@ -386,6 +386,58 @@ def test_python_non_finite_sleep_gating_cost_cli_and_nlp_hardening() -> None:
             assert exc.value.code == 2, (huge_cli, extra)
 
 
+@pytest.mark.parametrize(
+    ("phrase", "expected_intent", "expected_pan", "expected_tilt"),
+    [
+        ("look right not left", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
+        ("turn right not left", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
+        ("turn right, and leave the left alone", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
+        ("pan right toward the left monitor", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
+        ("look up right now", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("look down right now", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0),
+        ("look down right away", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0),
+        ("look up, right?", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("look up, all right?", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("look straight up", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("look right 30,5 degrees", rocky_brain.Intent.LOOK_RIGHT, 30.5, 0.0),
+        ("look left 0 degrees", rocky_brain.Intent.LOOK_LEFT, 0.0, 0.0),
+    ],
+)
+def test_r4_positional_direction_idiomatic_right_contrast_and_zero_sign(
+    phrase: str,
+    expected_intent: Any,
+    expected_pan: float,
+    expected_tilt: float,
+) -> None:
+    # R3-NEON-6 & RB-OPUS-R3-1: directional phrases with "right now"/"all right"/"not left"/
+    # "straight up"/comma decimals/zero angle resolve accurately without -0.0 sign leaks.
+    brain = rocky_brain.RockyBrain()
+    frame = brain.handle_command(phrase)
+    assert frame.intent == expected_intent.value, (phrase, frame)
+    assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (phrase, frame)
+    assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (phrase, frame)
+    assert str(frame.pan_deg) != "-0.0"
+    assert str(frame.tilt_deg) != "-0.0"
+    assert str(frame.pupil_x) != "-0.0"
+    assert str(frame.pupil_y) != "-0.0"
+    assert "-0 deg" not in frame.spoken_reply
+    assert '"-0.0"' not in frame.to_esp32_json()
+    assert "-0.0" not in frame.to_esp32_json()
+
+
+def test_r4_demo_json_emits_single_valid_json_document(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # R3-NEON-6: --demo --json must emit one valid RFC-8259 JSON array (not multi-root NDJSON)
+    assert rocky_brain.main(["--demo", "--json"]) == 0
+    raw = capsys.readouterr().out
+    parsed = json.loads(raw)
+    assert isinstance(parsed, list)
+    assert len(parsed) == 9
+    assert all(item["schema"] == rocky_brain.FRAME_SCHEMA for item in parsed)
+
+
+
 def test_no_personal_local_paths_committed() -> None:
     forbidden_prefix = "/" + "Users" + "/"
     for path in BUILD_DIR.rglob("*"):

@@ -462,13 +462,25 @@ def build_plan(
             continue
         if c.match is None:
             source = by_slug[c.source]
-            if remaining_only and all(r.status in PURCHASED_STATUSES for r in source.purchases):
-                continue
-            key, item, lead = f"build:{source.slug}", f"{source.name}, whole build", source.max_lead
+            if remaining_only:
+                remaining_rows = [
+                    r for r in source.purchases if r.status not in PURCHASED_STATUSES
+                ]
+                if not remaining_rows:
+                    continue
+                carry_value = bs.to_money(
+                    sum((r.line_usd for r in remaining_rows), bs.ZERO) * c.row.qty
+                )
+                lead = max(r.lead for r in remaining_rows)
+            else:
+                carry_value = c.value
+                lead = source.max_lead
+            key, item = f"build:{source.slug}", f"{source.name}, whole build"
             vendor, url, part, category = f"see builds/{source.slug}/bom.csv", "", "", "build"
             status = "not_ordered"
         else:
             hit = c.match
+            carry_value = c.value
             key, item, lead = cart_key(hit), hit.item, hit.lead
             vendor, url, part, category = hit.vendor, hit.url, hit.part_number, hit.category
             status = hit.status
@@ -483,7 +495,7 @@ def build_plan(
                 url=url,
                 lead=lead,
                 qty=c.row.qty,
-                total=c.value,
+                total=carry_value,
                 vendors=[vendor],
                 sources=[(c.build, c.row.id)],
                 statuses=[(c.build, c.row.id, status)],
@@ -492,7 +504,7 @@ def build_plan(
         else:
             # Carry-overs are reused in turn, so one physical set serves every dependent.
             line.qty = max(line.qty, c.row.qty)
-            line.total = max(line.total, c.value)
+            line.total = max(line.total, carry_value)
             line.sources.append((c.build, c.row.id))
             line.statuses.append((c.build, c.row.id, status))
 
@@ -768,7 +780,14 @@ def _wave_summaries(plan: Plan) -> list[dict[str, object]]:
     for wave in (1, 2, 3):
         lines = plan.wave_lines(wave)
         lead = max((line.lead for line in lines), default=0)
-        vendors = sorted({line.vendor for line in lines}, key=str.casefold)
+        vendors = sorted(
+            {
+                primary_vendor(v)
+                for line in lines
+                for v in (line.vendors or ["Unspecified vendor"])
+            },
+            key=str.casefold,
+        )
         waves.append(
             {
                 "wave": wave,

@@ -63,7 +63,7 @@ Details live in [study/TOTAL_KINEMATICS_PORTFOLIO.md](study/TOTAL_KINEMATICS_POR
 
 Made:
 
-- **November 25:** self-source the SO-101 pair instead of buying WowRobo's $259 unassembled kit. Self-sourcing costs about the same; the payoff is knowing every part.
+- **November 25:** self-source the SO-101 pair instead of buying WowRobo's $259 unassembled kit. Self-sourcing costs $89.18 more at US-retail BOM prices ($348.18 vs $259, +34.4%); the payoff is owning the print tolerances and knowing every part.
 - **December 7:** Stringman takes the PCBs-and-wires route. Buy Neufangled's $55 custom PCB and wire set, self-source everything else, and build to the Arpeggio spec, whose gripper has no BNO085 IMU.
 - **December 7:** put dog1's MAD motor order on hold, and put glove1's printing and powered wear on hold after the audit.
 

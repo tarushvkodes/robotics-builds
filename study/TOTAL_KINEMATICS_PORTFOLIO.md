@@ -21,7 +21,10 @@ flowchart LR
         SO101["SO-101 Pair ($348.18 US retail / $229.88 Alibaba, 12x STS3215)"]
         SM["Stringman Arpeggio ($631.05 BOM, $55 PCBs+Wires)"]
         AH["AmazingHand ($171.82 DIY / $99 Seeed, 8x SCS0009)"]
-        XLE["XLeRobot Phase 2 ($541.05 repo BOM / $426.05 laptop-on-shelf; +$430 Alibaba target)"]
+    end
+
+    subgraph NEXT["Next-Tier Open-Source Builds (Phase 2)"]
+        XLE["XLeRobot Phase 2 ($541.05 repo BOM / $413.55 laptop-on-shelf; +$430 Alibaba target)"]
     end
 
     subgraph EN["Force Multipliers & Sim"]
@@ -71,7 +74,7 @@ Every committed open-source build contributes concrete, reusable hardware parts,
 
 | Bridge | Source (Committed Open-Source / Enabler) | Target (Total Kinematics) | Exact Technical Transfer | Value & Risk Reduction |
 |---|---|---|---|---|
-| **B1 — Grippers & Bus Servos** | **`SO-101`** (`12×` Feetech `STS3215` `7.4 V`: `7× C001` `1/345`, `2× C044` `1/191`, `3× C046` `1/147`; Waveshare bus boards) | **`TK1`** (hands + neck) & **`XLeRobot`** (`$541.05` repo BOM / `$426.05` laptop-on-shelf vs `+$430` upstream Alibaba target) | `SO-101` two-finger grippers literally serve as **`TK1`'s hands** (`FIXED_JAW_FACE` tested against vendor SO-101 model in `tests/test_grasp.py`). `TK1` also uses `4× STS3215` (`neck_pan`, `neck_tilt`, `left_gripper`, `right_gripper`). | Eliminates custom gripper design; validates Feetech ID setup, `7.4 V` variant sourcing (never `12 V C047`), and zero-clearance `24.700 mm` printer gauge calibration before printing `TK1` parts |
+| **B1 — Grippers & Bus Servos** | **`SO-101`** (`12×` Feetech `STS3215` `7.4 V`: `7× C001` `1/345`, `2× C044` `1/191`, `3× C046` `1/147`; Waveshare bus boards) | **`TK1`** (hands + neck) & **`XLeRobot`** (`$541.05` repo BOM / `$413.55` laptop-on-shelf vs `+$430` upstream Alibaba target) | `SO-101` two-finger grippers literally serve as **`TK1`'s hands** (`FIXED_JAW_FACE` tested against vendor SO-101 model in `tests/test_grasp.py`). `TK1` also uses `4× STS3215` (`neck_pan`, `neck_tilt`, `left_gripper`, `right_gripper`). | Eliminates custom gripper design; validates Feetech ID setup, `7.4 V` variant sourcing (never `12 V C047`), and zero-clearance `24.700 mm` printer gauge calibration before printing `TK1` parts |
 | **B2 — Dexterous Hand Progression** | **`AmazingHand`** (`8× SCS0009` in-palm parallel linkage, `~400 g`, mounts on `SO-101` wrist, sequentially reuses `SO-101` Waveshare board & `5 V` PSU) | **`hand1`** & **`TK1`** | Teaches multi-finger manipulation, flexible TPE/TPU finger shells, and bus-servo hand kinematics (`rustypot` SCS vs `LeRobot` STS protocol integration). Contrasts in-palm linkage (`AmazingHand`) against remote tendon compliance (`hand1`). | Gives `SO-101` real multi-finger manipulation at `$99` (Seeed kit) or `$171.82` whole-spool (`$133.49` parts basis) DIY while validating soft fingertip geometry before committing to `hand1`'s `70`-print tendon build |
 | **B3 — Live MCP Agent Hardware Reference** | **`Stringman`** (Arpeggio rev; `4× DM-H6215` FOC hub motors; `2.2 kg` floor / `1.9 kg` avg lift; `28 N` tension brake; `20+` homes deployed; **`LeRobot` + `MCP` server**) | **`TK1`** (`mcp_server/` + `KineBench`) & **`dog1`** | `Stringman` exposes physical room-scale motion directly to AI agents via **`MCP`**—the identical architecture `TK1` uses for frontier-model embodiment. Also transfers brushless FOC commissioning, AprilTag/Kalman pose fusion, and hard tension safety cutoffs (`28 N`). | De-risks real-world LLM-over-MCP tool latency, camera-feedback loops, and safety reflexes on a `$631.05` ceiling rig before risking a `$9.5k+` humanoid |
 | **B4 — Camera-Only Hand Teleop** | **Aykhan Shahbazov Webcam Hand-Landmark Tracking** (Dec 6 reel: webcam → near-real-time 3D-printed servo hand teleop) | **`hand1`** (unblocking `glove1` dependency) | Standard webcam + MediaPipe hand-landmark tracking drives `hand1`'s `15` hand joints directly (`app/main.py --camera 0`) with **zero glove** and **zero leader arm**. | Completely decouples `hand1`'s first physical demonstration from both `SO-101` completion and `glove1`'s four Dec 7 CAD redesign holds |

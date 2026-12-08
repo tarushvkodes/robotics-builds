@@ -10,7 +10,8 @@
 set -euo pipefail
 
 LEROBOT_DIR="${LEROBOT_DIR:-$HOME/src/lerobot}"
-LEROBOT_REF="${LEROBOT_REF:-}"
+DEFAULT_LEROBOT_REF="v0.5.0"
+LEROBOT_REF="${LEROBOT_REF:-${DEFAULT_LEROBOT_REF}}"
 MODE="check"
 MODE_FLAG="--check-env"
 MODE_SET=0
@@ -23,7 +24,7 @@ Options:
   --check-env   Read-only inspection of Apple Silicon toolchain, Python 3.12+, USB serial devices, and LeRobot.
   --commands    Print copy-paste SO-101 LeRobot commands (ID setup, calibrate, teleop, record, ACT train).
   --install     Clone & install huggingface/lerobot with [feetech] extras into $LEROBOT_DIR (default: ~/src/lerobot).
-                Set LEROBOT_REF=<tag> to pin a specific upstream release tag.
+                Defaults to pinned release tag LEROBOT_REF=v0.5.0 (set LEROBOT_REF=main to opt into moving HEAD).
   --help, -h    Show this help message.
 EOF
 }
@@ -148,9 +149,10 @@ print_commands() {
   cat <<'EOF'
 === SO-101 macOS LeRobot Copy-Paste Workflow ===
 
-# 0. Install LeRobot with Feetech STS3215 support (Python 3.12+ via uv — upstream requires >=3.12)
-#    Optionally pin an upstream release tag first: export LEROBOT_REF="v0.4.x"
-git clone ${LEROBOT_REF:+--branch "$LEROBOT_REF"} https://github.com/huggingface/lerobot.git "${LEROBOT_DIR:-$HOME/src/lerobot}"
+# 0. Install LeRobot with Feetech STS3215 support (Python 3.12+ via uv — upstream v0.5.0+ requires >=3.12)
+#    Pinned to release tag v0.5.0 by default for reproducible CLI flags; set LEROBOT_REF=main to opt into moving HEAD.
+export LEROBOT_REF="${LEROBOT_REF:-v0.5.0}"
+git clone ${LEROBOT_REF:+--branch="$LEROBOT_REF"} https://github.com/huggingface/lerobot.git "${LEROBOT_DIR:-$HOME/src/lerobot}"
 cd "${LEROBOT_DIR:-$HOME/src/lerobot}"
 uv venv --allow-existing --python 3.12
 source .venv/bin/activate
@@ -237,10 +239,11 @@ install_lerobot() {
     exit 1
   fi
 
+  echo "Target LeRobot ref: ${LEROBOT_REF} (default: ${DEFAULT_LEROBOT_REF}; override with LEROBOT_REF=main)"
   if [[ ! -d "${LEROBOT_DIR}/.git" ]]; then
     mkdir -p "$(dirname "${LEROBOT_DIR}")"
     if [[ -n "${LEROBOT_REF}" ]]; then
-      git clone --branch "${LEROBOT_REF}" https://github.com/huggingface/lerobot.git "${LEROBOT_DIR}"
+      git clone --branch="${LEROBOT_REF}" https://github.com/huggingface/lerobot.git "${LEROBOT_DIR}"
     else
       git clone https://github.com/huggingface/lerobot.git "${LEROBOT_DIR}"
     fi

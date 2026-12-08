@@ -322,6 +322,7 @@ class Report:
     issues: list[bs.Issue]
     stats: Counter[str] = field(default_factory=Counter)
     skipped: dict[str, str] = field(default_factory=dict)
+    strict: bool = False
 
     @property
     def errors(self) -> list[bs.Issue]:
@@ -333,7 +334,15 @@ class Report:
 
     @property
     def ok(self) -> bool:
+        if self.strict:
+            return not self.errors and not self.warnings
         return not self.errors
+
+    @property
+    def mode(self) -> str:
+        if self.allow_empty:
+            return "allow-empty-builds"
+        return "strict" if self.strict else "full"
 
     def status(self, check: str) -> str:
         levels = {issue.level for issue in self.issues if issue.check == check}
@@ -457,17 +466,16 @@ class Report:
             out.append(f"Findings ({len(self.issues)})")
             out.extend(f"  {issue}" for issue in self.issues)
         out.append("")
-        mode = "allow-empty-builds" if self.allow_empty else "strict"
         verdict = "PASS" if self.ok else "FAIL"
         out.append(
-            f"{verdict}: {len(self.errors)} error(s), {len(self.warnings)} warning(s) ({mode})"
+            f"{verdict}: {len(self.errors)} error(s), {len(self.warnings)} warning(s) ({self.mode})"
         )
         return "\n".join(out)
 
     def as_dict(self) -> dict[str, object]:
         return {
             "ok": self.ok,
-            "mode": "allow-empty-builds" if self.allow_empty else "strict",
+            "mode": self.mode,
             "errors": len(self.errors),
             "warnings": len(self.warnings),
             "builds": self.cost_rows(),
@@ -481,9 +489,10 @@ class Report:
 
 
 class Validator:
-    def __init__(self, root: Path, allow_empty: bool) -> None:
+    def __init__(self, root: Path, allow_empty: bool, *, strict: bool = False) -> None:
         self.root = root
         self.allow_empty = allow_empty
+        self.strict = strict
         self.issues: list[bs.Issue] = []
         self.stats: Counter[str] = Counter()
         self.skipped: dict[str, str] = {}
@@ -534,7 +543,14 @@ class Validator:
             key=lambda i: (i.level != "error", order.get(i.check, 99), i.path, i.line or 0)
         )
         return Report(
-            self.root, self.allow_empty, builds, plan, self.issues, self.stats, self.skipped
+            self.root,
+            self.allow_empty,
+            builds,
+            plan,
+            self.issues,
+            self.stats,
+            self.skipped,
+            strict=self.strict,
         )
 
     # builds and references ------------------------------------------------------------
@@ -945,36 +961,83 @@ class Validator:
                     portfolio_doc = self.root / "study" / "TOTAL_KINEMATICS_PORTFOLIO.md"
                     if portfolio_doc.is_file():
                         doc_text = bs.read_text(portfolio_doc) or ""
+                        row_map: dict[str, tuple[str, Decimal | None]] = {}
+                        for doc_line in doc_text.splitlines():
+                            rm = re.match(
+                                r"^\|\s*\*\*([A-Za-z0-9_-]+)\*\*[^|]*\|([^|]*)\|([^|]*)\|",
+                                doc_line,
+                            )
+                            if rm:
+                                slug_key = rm.group(1).lower()
+                                cell = rm.group(3)
+                                cm = re.search(
+                                    r"`\$([0-9,]+(?:\.\d{2})?)`\s*(?:parts|BOM)\b",
+                                    cell,
+                                    flags=re.IGNORECASE,
+                                )
+                                parsed_cost = (
+                                    bs._decimal(cm.group(1).replace(",", "")) if cm else None
+                                )
+                                row_map[slug_key] = (doc_line, parsed_cost)
                         for design in data.get("designs", ()):
                             if not isinstance(design, dict):
                                 continue
                             design_slug = design.get("slug")
-                            if isinstance(design_slug, str) and design_slug.upper() not in doc_text.upper():
+                            if not isinstance(design_slug, str):
+                                continue
+                            row_entry = row_map.get(design_slug.lower())
+                            if row_entry is None:
                                 self.error(
                                     "html",
                                     rel,
                                     line,
-                                    f"#portfolio-data lists {design_slug!r}, which is absent "
-                                    "from study/TOTAL_KINEMATICS_PORTFOLIO.md",
+                                    f"#portfolio-data lists {design_slug!r}, which has no snapshot "
+                                    "table row in study/TOTAL_KINEMATICS_PORTFOLIO.md",
                                 )
+                                continue
+                            doc_row_line, doc_primary_cost = row_entry
                             cost_raw = design.get("cost_usd")
                             if isinstance(cost_raw, str):
                                 cost_dec = bs._decimal(cost_raw)
-                                if cost_dec is not None:
-                                    full_fmt = bs.usd(cost_dec)
-                                    whole_fmt = (
-                                        f"${int(cost_dec):,}"
-                                        if cost_dec == cost_dec.to_integral_value()
-                                        else full_fmt
+                                if cost_dec is not None and (
+                                    doc_primary_cost is None
+                                    or bs.to_money(cost_dec) != bs.to_money(doc_primary_cost)
+                                ):
+                                    expected_txt = (
+                                        bs.usd(doc_primary_cost)
+                                        if doc_primary_cost is not None
+                                        else "none"
                                     )
-                                    if full_fmt not in doc_text and whole_fmt not in doc_text:
-                                        self.error(
-                                            "html",
-                                            rel,
-                                            line,
-                                            f"#portfolio-data cost {full_fmt} for {design_slug!r} "
-                                            "does not match study/TOTAL_KINEMATICS_PORTFOLIO.md",
+                                    self.error(
+                                        "html",
+                                        rel,
+                                        line,
+                                        f"#portfolio-data cost {bs.usd(cost_dec)} for "
+                                        f"{design_slug!r} does not match {expected_txt} on "
+                                        "its row in study/TOTAL_KINEMATICS_PORTFOLIO.md",
+                                    )
+                            for comp in design.get("compare", ()):
+                                if not isinstance(comp, dict):
+                                    continue
+                                comp_raw = comp.get("usd")
+                                if isinstance(comp_raw, str):
+                                    comp_dec = bs._decimal(comp_raw)
+                                    if comp_dec is not None:
+                                        full_fmt = bs.usd(comp_dec)
+                                        whole_fmt = (
+                                            f"${int(comp_dec):,}"
+                                            if comp_dec == comp_dec.to_integral_value()
+                                            else full_fmt
                                         )
+                                        if full_fmt not in doc_row_line and whole_fmt not in doc_row_line:
+                                            self.error(
+                                                "html",
+                                                rel,
+                                                line,
+                                                f"#portfolio-data compare figure {full_fmt} for "
+                                                f"{design_slug!r} does not appear on its row in "
+                                                "study/TOTAL_KINEMATICS_PORTFOLIO.md",
+                                            )
             elif kind in ("", "module", "text/javascript", "application/javascript"):
                 starts = _line_index(body)
                 for match in NETWORK_CALL_RE.finditer(body):
@@ -1046,9 +1109,9 @@ class Validator:
                 self.error("sync", rel, None, problem)
 
 
-def validate(root: Path, *, allow_empty_builds: bool = False) -> Report:
+def validate(root: Path, *, allow_empty_builds: bool = False, strict: bool = False) -> Report:
     """Run every check against the repository at ``root``."""
-    return Validator(Path(root).resolve(), allow_empty_builds).run()
+    return Validator(Path(root).resolve(), allow_empty_builds, strict=strict).run()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1076,12 +1139,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.strict and args.allow_empty_builds:
         parser.error("--strict cannot be combined with --allow-empty-builds")
-    report = validate(args.root, allow_empty_builds=args.allow_empty_builds)
+    report = validate(args.root, allow_empty_builds=args.allow_empty_builds, strict=args.strict)
     print(
         json.dumps(report.as_dict(), indent=2, allow_nan=False) if args.json else report.render()
     )
-    if args.strict:
-        return 0 if (report.ok and not report.warnings) else 1
     return 0 if report.ok else 1
 
 

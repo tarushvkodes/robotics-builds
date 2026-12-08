@@ -281,10 +281,18 @@ def test_dual_hand_id_allocation_and_collision_rejection() -> None:
             shared_physical_bus=True,
         )
 
-    # Sharing physical bus with non-overlapping IDs (11..18) passes ID check with protocol warning
+    # RB-OPUS-R3-10: sharing physical bus even with non-overlapping IDs (11..18) fails by default
+    # unless caller explicitly acknowledges mixed-protocol sequential bench use
+    with pytest.raises(BusCollisionError, match="dedicated"):
+        validate_bus_topology(
+            [HandConfig(side="right", bus_name="sts_arm_bus", start_id=11)],
+            shared_physical_bus=True,
+        )
+
     shared_ok = validate_bus_topology(
         [HandConfig(side="right", bus_name="sts_arm_bus", start_id=11)],
         shared_physical_bus=True,
+        allow_mixed_protocol=True,
     )
     assert shared_ok.valid is True
     assert len(shared_ok.warnings) == 1
@@ -422,7 +430,8 @@ def test_bridge_presets_and_lerobot_gripper_mapping() -> None:
     )
     assert set(custom_res.servo_ticks.keys()) == set(range(9, 17))
     assert custom_res.any_clamped is True
-    assert custom_res.finger_poses["thumb"] == FingerPose(flex_deg=95.0, abd_deg=-25.0)
+    # RB-OPUS-R3-11: finger_poses reports executed FK of actually sent servos (105.0, -70.0) on left palm
+    assert custom_res.finger_poses["thumb"] == FingerPose(flex_deg=87.5, abd_deg=-17.5)
 
 
 def test_cli_demo_and_validate_bus_guardrails() -> None:
@@ -655,3 +664,165 @@ def test_r3_hand_side_int_guards_cli_safety_and_doc_truth() -> None:
     assert "12 V / 3 A" in bom_md
     assert "5 V / 3 A adapter" not in bom_md
     assert "5 V/3 A PSU" not in bom_md
+
+
+def test_r4_shared_bus_merging_arm_id_bounds_and_warning_surfacing() -> None:
+    # RB-OPUS-R3-10: two hands with DIFFERENT bus_names on shared_physical_bus=True must collide
+    with pytest.raises(BusCollisionError, match="ID 7"):
+        validate_bus_topology(
+            [
+                HandConfig(side="right", bus_name="hand_a", start_id=7),
+                HandConfig(side="left", bus_name="hand_b", start_id=7),
+            ],
+            shared_physical_bus=True,
+            allow_mixed_protocol=True,
+        )
+
+    # RB-OPUS-R3-10: arm_sts_ids must be in 0..253 and unique
+    for bad_arm_ids in ((0, 999, 999, -4), (-1, 2), (1, 254), (1, 2, 2)):
+        with pytest.raises(ValueError):
+            validate_bus_topology(
+                [HandConfig(side="right", start_id=11)],
+                arm_sts_ids=bad_arm_ids,
+                shared_physical_bus=True,
+                allow_mixed_protocol=True,
+            )
+
+    # RB-OPUS-R3-10: CLI --shared-with-so101 without --allow-mixed-protocol must exit non-zero (2)
+    for argv in (
+        ["--validate-bus", "--hands", "right", "--shared-with-so101", "--right-start-id", "7"],
+        ["--preset", "pinch", "--hands", "right", "--shared-with-so101", "--right-start-id", "7"],
+        ["--lerobot-gripper", "50", "--hands", "right", "--shared-with-so101", "--right-start-id", "7"],
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE_CLI_PATH), *argv],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, (argv, proc.stdout, proc.stderr)
+
+    # R3-NEON-8: when acknowledged via --allow-mixed-protocol, --preset and --lerobot-gripper MUST
+    # surface shared-bus warnings in BOTH JSON and text output
+    for action_args in (["--preset", "pinch"], ["--lerobot-gripper", "50"]):
+        base = [
+            *action_args,
+            "--hands",
+            "right",
+            "--shared-with-so101",
+            "--allow-mixed-protocol",
+            "--right-start-id",
+            "7",
+        ]
+        proc_json = subprocess.run(
+            [sys.executable, str(BRIDGE_CLI_PATH), *base, "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_json.returncode == 0, proc_json.stderr
+        data = json.loads(proc_json.stdout)
+        assert len(data["warnings"]) >= 1
+        assert "SCS" in data["warnings"][0] and "STS" in data["warnings"][0]
+
+        proc_txt = subprocess.run(
+            [sys.executable, str(BRIDGE_CLI_PATH), *base],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_txt.returncode == 0, proc_txt.stderr
+        assert "WARNING:" in proc_txt.stdout
+
+
+def test_r4_center_tick_bounds_fk_clamped_pose_and_tick_saturation() -> None:
+    # R3-NEON-8: center_tick must be within [0, 1023]
+    for bad_center in (-100, -1, 1024, 2000):
+        with pytest.raises(ValueError, match="center_tick"):
+            deg_to_scs_ticks(0.0, center_tick=bad_center)
+        with pytest.raises(ValueError, match="center_tick"):
+            scs_ticks_to_deg(512, center_tick=bad_center)
+
+    # RB-OPUS-R3-11: servo_min_deg / servo_max_deg outside +/-150 deg tick window rejected
+    with pytest.raises(ValueError, match="150"):
+        DifferentialKinematicsParams(k_flex=1.7, servo_min_deg=-170.0, servo_max_deg=170.0)
+
+    # RB-OPUS-R3-11: right-hand index (95, 25) clamps servo_a to 105 -> executed FK is (87.5, 17.5)
+    bus = SimulatedSCSBus(supply_voltage_v=5.0)
+    bridge = SO101HandBridge([HandConfig(side="right", start_id=1)], bus)
+    res = bridge.command_finger_targets(
+        {
+            "index": FingerPose(flex_deg=95.0, abd_deg=25.0),
+            "middle": FingerPose(flex_deg=0.0, abd_deg=0.0),
+            "ring": FingerPose(flex_deg=0.0, abd_deg=0.0),
+            "thumb": FingerPose(flex_deg=0.0, abd_deg=0.0),
+        },
+        hand_side="right",
+    )
+    assert res.any_clamped is True
+    assert res.finger_poses["index"] == FingerPose(flex_deg=87.5, abd_deg=17.5)
+
+    # RB-OPUS-R3-11: k_flex=1.7 with valid +/-150 deg bounds hits clamp & sets any_clamped=True
+    params_17 = DifferentialKinematicsParams(k_flex=1.7, servo_min_deg=-150.0, servo_max_deg=150.0)
+    bridge_17 = SO101HandBridge(
+        [HandConfig(side="right", start_id=1)],
+        SimulatedSCSBus(supply_voltage_v=5.0),
+        kinematics=params_17,
+    )
+    res_17 = bridge_17.command_finger_targets(
+        {
+            "index": FingerPose(flex_deg=95.0, abd_deg=0.0),
+            "middle": FingerPose(flex_deg=0.0, abd_deg=0.0),
+            "ring": FingerPose(flex_deg=0.0, abd_deg=0.0),
+            "thumb": FingerPose(flex_deg=0.0, abd_deg=0.0),
+        },
+        hand_side="right",
+    )
+    assert res_17.any_clamped is True
+    assert res_17.finger_poses["index"].flex_deg < 90.0
+
+    # Tick saturation at +150 deg (center_tick=512 -> raw 1024 clamped to 1023) must set any_clamped
+    bridge_sat = SO101HandBridge(
+        [HandConfig(side="right", start_id=1)],
+        SimulatedSCSBus(supply_voltage_v=5.0),
+        kinematics=DifferentialKinematicsParams(
+            flex_max_deg=150.0, servo_min_deg=-150.0, servo_max_deg=150.0
+        ),
+    )
+    res_sat = bridge_sat.command_finger_targets(
+        {
+            "index": FingerPose(flex_deg=150.0, abd_deg=0.0),
+            "middle": FingerPose(flex_deg=0.0, abd_deg=0.0),
+            "ring": FingerPose(flex_deg=0.0, abd_deg=0.0),
+            "thumb": FingerPose(flex_deg=0.0, abd_deg=0.0),
+        },
+        hand_side="right",
+    )
+    assert res_sat.any_clamped is True
+
+
+def test_r4_cli_flags_without_action_exit_2() -> None:
+    # RB-OPUS-R3-12: --gripper-scale unit and --voltage 12.0 --json without action MUST exit 2
+    for argv in (
+        ["--gripper-scale", "unit"],
+        ["--voltage", "12.0", "--json"],
+        ["--voltage", "5.0"],
+        ["--variant", "C013"],
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE_CLI_PATH), *argv],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, (argv, proc.stdout, proc.stderr)
+        assert "Traceback" not in proc.stderr
+    # 12 V without action specifically reports the hardware safety block
+    proc_12v = subprocess.run(
+        [sys.executable, str(BRIDGE_CLI_PATH), "--voltage", "12.0", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "12.00 V" in proc_12v.stderr or "12 V" in proc_12v.stderr
+

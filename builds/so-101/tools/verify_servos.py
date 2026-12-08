@@ -69,6 +69,10 @@ _NEGATED_VOLT_RE = re.compile(
     r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+(?:DC\s*)?\d+(?:\.\d+)?\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])",
     re.IGNORECASE,
 )
+_NEGATED_RATIO_RE = re.compile(
+    r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+1\s*[:/]\s*\d{2,4}\b",
+    re.IGNORECASE,
+)
 _TWELVE_V_RE = re.compile(
     r"(?<![.\d])12(?:\.0+)?\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])",
     re.IGNORECASE,
@@ -81,7 +85,34 @@ _AMP_RE = re.compile(
     r"(?<![.\d])(\d+(?:\.\d+)?)\s*-?\s*A(?:MP(?:S|ERES?)?)?(?![A-Z])",
     re.IGNORECASE,
 )
+_GEAR_RATIO_RE = re.compile(r"(?<![.\d])1\s*[:/]\s*(\d{2,4})(?![.\d])")
 _C_CODE_RE = re.compile(r"(?:(?<![A-Z0-9])|STS?3215[-_ ]?)(C\d{3})(?![A-Z0-9])")
+_SERVO_CONTENT_RE = re.compile(
+    r"\b(?:STS?3215|SCS0009|101090141|101090142)\b",
+    re.IGNORECASE,
+)
+_PSU_CONTENT_RE = re.compile(
+    r"\b(?:PSU|POWER\s+SUPPL(?:Y|IES)|POWER\s+BRICK|WALL\s+ADAPTER|DC\s+ADAPTER|AC\s*/?\s*DC\s+ADAPTER|PHONE\s+CHARGER|BARREL\s+SUPPLY)\b",
+    re.IGNORECASE,
+)
+_SERVO_NON_ACTUATOR_EXCLUDE = (
+    "cable",
+    "wire",
+    "harness",
+    "extension",
+    "hub",
+    "splitter",
+    "cord",
+    "driver",
+    "adapter",
+    "controller",
+    "screwdriver",
+    "screw",
+    "horn",
+    "bracket",
+    "clamp",
+    "tester",
+)
 
 _MAX_MANIFEST_BYTES = 10_000_000
 _MAX_JSON_DEPTH = 64
@@ -439,6 +470,17 @@ def _strip_negated_voltages(text: str) -> str:
     return _NEGATED_VOLT_RE.sub("", text)
 
 
+def _strip_negated_ratios(text: str) -> str:
+    """Remove negated gear-ratio warnings like 'NOT 1/345' before scanning."""
+    return _NEGATED_RATIO_RE.sub("", text)
+
+
+def _extract_gear_ratios(text: str) -> list[str]:
+    """Return normalized '1/NNN' gear ratios present in non-negated text."""
+    cleaned = _strip_negated_ratios(text)
+    return [f"1/{denom}" for denom in _GEAR_RATIO_RE.findall(cleaned)]
+
+
 def _parse_has_camera(raw: Any) -> bool:
     """Strictly interpret usb_camera: only True or positive integer counts as present."""
     return (raw is True) or (isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1)
@@ -583,6 +625,34 @@ def _check_variant_traps(
         )
         return variant
 
+    # Validate any voltage or gear-ratio token embedded directly in the variant string
+    volts_in_text = [float(v) for v in _VOLT_RE.findall(raw_no_neg)]
+    if any(not math.isclose(v, REQUIRED_SERVO_VOLTAGE_V, abs_tol=0.15) for v in volts_in_text):
+        _add_issue(
+            issues,
+            "ERROR",
+            "WRONG_VOLTAGE",
+            location,
+            (
+                f"Variant string '{raw_variant}' specifies non-7.4 V rating {volts_in_text} V; "
+                "SO-101 requires 7.4 V nominal STS3215 servos."
+            ),
+        )
+
+    expected_ratio = VARIANT_SPECS[variant]["gear_ratio"]
+    ratios_in_text = _extract_gear_ratios(raw_upper)
+    if any(r != expected_ratio for r in ratios_in_text):
+        _add_issue(
+            issues,
+            "ERROR",
+            "GEAR_RATIO_MISMATCH",
+            location,
+            (
+                f"Variant string '{raw_variant}' states gear ratio {ratios_in_text}, "
+                f"contradicting {variant} ({expected_ratio})."
+            ),
+        )
+
     return variant
 
 
@@ -656,7 +726,7 @@ def _check_system_peripherals(
             else:
                 try:
                     psu_v = float(psu_voltage)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     psu_v = -1.0
             if not (math.isfinite(psu_v) and math.isclose(psu_v, 5.0, abs_tol=0.25)):
                 _add_issue(
@@ -665,7 +735,7 @@ def _check_system_peripherals(
                     "WRONG_PSU_VOLTAGE",
                     "psu_voltage_v",
                     (
-                        f"Power supply rail is {psu_voltage!r} V; SO-101 requires 5 V (never 12 V) "
+                        f"Power supply rail is {_safe_int_repr(psu_voltage)} V; SO-101 requires 5 V (never 12 V) "
                         "to protect 7.4 V STS3215 servos and downstream 6 V-class AmazingHand reuse."
                     ),
                 )
@@ -711,7 +781,10 @@ def _validate_joint_entries(
                 "ERROR",
                 "INVALID_ARM_OR_JOINT",
                 loc,
-                f"Invalid arm/joint_idx ({arm!r}, {joint_idx!r}); expected arm in follower|leader and joint_idx 1..6.",
+                (
+                    f"Invalid arm/joint_idx ({arm!r}, {_safe_int_repr(joint_idx)}); "
+                    "expected arm in follower|leader and joint_idx 1..6."
+                ),
             )
             _check_variant_traps(issues, entry.get("variant"), loc)
             continue
@@ -738,7 +811,7 @@ def _validate_joint_entries(
                 "ERROR",
                 "INVALID_SERVO_ID",
                 slot_loc,
-                f"Invalid servo_id {servo_id!r}; each arm bus must assign integer IDs 1..6.",
+                f"Invalid servo_id {_safe_int_repr(servo_id)}; each arm bus must assign integer IDs 1..6.",
             )
         else:
             if servo_id in seen_ids_by_arm[arm]:
@@ -805,7 +878,7 @@ def _validate_joint_entries(
             else:
                 try:
                     volts = float(raw_volts)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     volts = -1.0
             if math.isfinite(volts) and math.isclose(volts, 12.0, abs_tol=0.5):
                 _add_issue(
@@ -823,7 +896,7 @@ def _validate_joint_entries(
                     "ERROR",
                     "WRONG_VOLTAGE",
                     slot_loc,
-                    f"Servo nominal voltage is {raw_volts!r} V at {slot_loc}; must be 7.4 V.",
+                    f"Servo nominal voltage is {_safe_int_repr(raw_volts)} V at {slot_loc}; must be 7.4 V.",
                 )
 
     for spec in CANONICAL_JOINTS:
@@ -987,6 +1060,31 @@ def _is_driver_board_row(item: str, part_number: str) -> bool:
     return ("servo" in low or "bus" in low) and any(kw in low for kw in _DRIVER_BOARD_KEYWORDS)
 
 
+def _is_servo_row(item: str, part_number: str) -> bool:
+    """Detect actuator/servo rows by content regardless of BOM category."""
+    if _is_driver_board_row(item, part_number):
+        return False
+    combined = f"{part_number} {item}".strip()
+    upper = combined.upper()
+    if _SERVO_CONTENT_RE.search(combined) or _C_CODE_RE.search(upper):
+        return True
+    low = combined.lower()
+    if any(excl in low for excl in _SERVO_NON_ACTUATOR_EXCLUDE):
+        return False
+    return bool(re.search(r"\bservos?\b", low))
+
+
+def _is_psu_row(item: str, part_number: str) -> bool:
+    """Detect power-supply/brick rows by content regardless of BOM category."""
+    if _is_driver_board_row(item, part_number) or _is_servo_row(item, part_number):
+        return False
+    combined = f"{part_number} {item}".strip()
+    if _PSU_CONTENT_RE.search(combined):
+        return True
+    clean = _strip_negated_voltages(combined)
+    return bool(_VOLT_RE.search(clean) and _AMP_RE.search(clean))
+
+
 def validate_bom_csv(bom_path: Path) -> ValidationReport:
     """Validate an SO-101 bom.csv file for schema, servo variants, quantities, and peripherals."""
     counts: Counter[str] = Counter()
@@ -1051,7 +1149,31 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                 continue
             qty = int(raw_qty)
 
-            if category == "actuators":
+            if _is_driver_board_row(item, part_number):
+                driver_boards += qty
+                if category != "electronics":
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "MISCATEGORIZED_ROW",
+                        row_loc,
+                        (
+                            f"Driver board row {row_id!r} is filed under category {category!r}; "
+                            "expected 'electronics'."
+                        ),
+                    )
+            elif category == "actuators" or _is_servo_row(item, part_number):
+                if category != "actuators":
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "MISCATEGORIZED_ROW",
+                        row_loc,
+                        (
+                            f"Servo row {row_id!r} is filed under category {category!r}; "
+                            "expected 'actuators'."
+                        ),
+                    )
                 combined = f"{part_number} {item}".strip()
                 variant = normalize_variant(combined)
                 counts[variant] += qty
@@ -1080,9 +1202,32 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                                 "SO-101 requires 7.4 V nominal STS3215 servos."
                             ),
                         )
-            elif category == "electronics" and _is_driver_board_row(item, part_number):
-                driver_boards += qty
-            elif category == "power":
+                if variant in VARIANT_SPECS:
+                    expected_ratio = VARIANT_SPECS[variant]["gear_ratio"]
+                    ratios_found = _extract_gear_ratios(combined)
+                    if any(r != expected_ratio for r in ratios_found):
+                        _add_issue(
+                            bom_issues,
+                            "ERROR",
+                            "GEAR_RATIO_MISMATCH",
+                            row_loc,
+                            (
+                                f"Actuator row {row_id!r} states gear ratio {ratios_found}, "
+                                f"contradicting {variant} ({expected_ratio})."
+                            ),
+                        )
+            elif category == "power" or _is_psu_row(item, part_number):
+                if category != "power":
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "MISCATEGORIZED_ROW",
+                        row_loc,
+                        (
+                            f"Power supply row {row_id!r} is filed under category {category!r}; "
+                            "expected 'power'."
+                        ),
+                    )
                 clean_power = _strip_negated_voltages(f"{part_number} {item}")
                 volts_found = [float(v) for v in _VOLT_RE.findall(clean_power)]
                 amps_found = [float(a) for a in _AMP_RE.findall(clean_power)]

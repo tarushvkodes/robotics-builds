@@ -1122,8 +1122,9 @@ def test_live_repo_passes_strict_validation_once_every_build_is_merged() -> None
     absent = [info.slug for info in bs.CATALOG if not (ROOT / "builds" / info.slug).is_dir()]
     if absent:
         pytest.skip("partial checkout without builds/" + ", builds/".join(absent))
-    report = vr.validate(ROOT)
+    report = vr.validate(ROOT, strict=True)
     assert report.ok, report.render()
+    assert not report.warnings, report.render()
 
 
 def test_live_order_plan(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1178,7 +1179,7 @@ def test_live_license_and_ci_workflow() -> None:
         "contents: read",
         "ruff check .",
         "pytest",
-        "python3 tools/validate_repo.py",
+        "python3 tools/validate_repo.py --strict",
     ):
         assert needle in ci, needle
     actions = re.findall(r"uses:\s*(\S+)", ci)
@@ -1554,3 +1555,197 @@ def test_r3_intra_bom_price_conflict_extra_bom_refs_and_lead_conflicts(
     )
     pool_plan = op.build_plan(load(pool_root), today=TODAY)
     assert any("Spool pooling note on PLAPLUS1KG" in n for n in pool_plan.notes)
+
+
+def test_r4_remaining_partial_whole_build_and_multivendor_waves(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # R3-NEON-4: --remaining on partially ordered whole-build carry-over charges ONLY unpurchased rows + lead
+    partial_root = tmp_path / "partial_carry"
+    write_bom(
+        partial_root,
+        "alpha",
+        make_row(
+            id="A01",
+            item="Motor pack",
+            part_number="MOT-1",
+            qty="1",
+            unit_usd="100.00",
+            line_usd="100.00",
+            lead_time_days="10",
+            status="received",
+        ),
+        make_row(
+            id="A02",
+            item="Webcam",
+            part_number="CAM-1",
+            qty="1",
+            unit_usd="30.00",
+            line_usd="30.00",
+            lead_time_days="3",
+            status="not_ordered",
+        ),
+    )
+    write_bom(
+        partial_root,
+        "beta",
+        make_row(
+            id="B01",
+            item="Mobile cart",
+            part_number="CART-1",
+            qty="1",
+            unit_usd="50.00",
+            line_usd="50.00",
+            lead_time_days="5",
+            status="not_ordered",
+        ),
+        make_row(
+            **(
+                CARRY
+                | {
+                    "id": "B02",
+                    "item": "alpha whole build carry-over",
+                    "part_number": "ALPHA-PAIR",
+                    "status": "reused_from_alpha",
+                }
+            )
+        ),
+    )
+    rem_plan = op.build_plan(
+        load(partial_root), selected=["beta"], today=TODAY, remaining_only=True
+    )
+    assert rem_plan.cash_out == Decimal("80.00")  # 50 (beta) + 30 (only unpurchased alpha row)
+    carry_lines = [line for line in rem_plan.cart if line.kind == "carry"]
+    assert len(carry_lines) == 1
+    assert carry_lines[0].total == Decimal("30.00")
+    assert carry_lines[0].lead == 3
+
+    # R3-NEON-10: _wave_summaries includes ALL primary vendors on multi-vendor merged CartLines
+    mv_root = tmp_path / "multivendor"
+    write_bom(
+        mv_root,
+        "alpha",
+        make_row(
+            id="A01",
+            item="Shared Widget",
+            part_number="TEST-SKU",
+            qty="1",
+            unit_usd="10.00",
+            line_usd="10.00",
+            vendor="Vendor Alpha / Backup",
+            lead_time_days="5",
+        ),
+    )
+    write_bom(
+        mv_root,
+        "beta",
+        make_row(
+            id="B01",
+            item="Shared Widget",
+            part_number="TEST-SKU",
+            qty="2",
+            unit_usd="10.00",
+            line_usd="20.00",
+            vendor="Vendor Beta",
+            lead_time_days="5",
+        ),
+    )
+    mv_plan = op.build_plan(load(mv_root), today=TODAY)
+    payload = op.plan_json(mv_plan)
+    wave2 = next(w for w in payload["waves"] if w["wave"] == 2)
+    assert wave2["vendors"] == ["Vendor Alpha", "Vendor Beta"]
+    capsys.readouterr()
+
+
+def test_r4_strict_warning_prints_fail_and_portfolio_cost_mutation_caught(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # RB-OPUS-R3-13(a): --strict failing on a warning MUST print FAIL (never PASS) and exit 1
+    warn_root = tmp_path / "warn_strict"
+    catalog_repo(warn_root)
+    # Add an unmatched carry-over row to stringman so refs check emits 1 warning, 0 errors
+    sm_path = warn_root / "builds" / "stringman" / "bom.csv"
+    with sm_path.open("a", encoding="utf-8", newline="") as fh:
+        fh.write(
+            "ST99,tools,Hex driver bits carried over,TOOL-HEX-BITS,1,0.00,0.00,"
+            "Carry-over,https://example.com/hex,0,reused_from_so-101,so-101,\n"
+        )
+    assert sync_docs.main(["--root", str(warn_root)]) == 0
+    capsys.readouterr()
+
+    rc_strict = vr.main(["--root", str(warn_root), "--strict"])
+    strict_out = capsys.readouterr().out
+    assert rc_strict == 1
+    assert "FAIL: 0 error(s), 1 warning(s) (strict)" in strict_out
+    assert "PASS:" not in strict_out
+
+    rc_strict_json = vr.main(["--root", str(warn_root), "--strict", "--json"])
+    strict_data = json.loads(capsys.readouterr().out)
+    assert rc_strict_json == 1
+    assert strict_data["ok"] is False
+    assert strict_data["mode"] == "strict"
+
+    # Non-strict mode still exits 0 on warnings and prints mode != strict
+    rc_default = vr.main(["--root", str(warn_root)])
+    default_out = capsys.readouterr().out
+    assert rc_default == 0
+    assert "PASS: 0 error(s), 1 warning(s)" in default_out
+    assert "(strict)" not in default_out
+
+    # RB-OPUS-R3-13(b): mutating dog1 cost_usd to 2200.00 (the budget figure) MUST fail validation
+    port_root = tmp_path / "port_mut"
+    catalog_repo(port_root)
+    study_src = (ROOT / "study" / "TOTAL_KINEMATICS_PORTFOLIO.md").read_text(encoding="utf-8")
+    write(port_root, "study/TOTAL_KINEMATICS_PORTFOLIO.md", study_src)
+    dash_src = (ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+    # Point all relative links inside dashboard to valid files or just test with minimal dashboard
+    port_script = re.search(
+        r'<script type="application/json" id="portfolio-data">.*?</script>',
+        dash_src,
+        flags=re.DOTALL,
+    )
+    assert port_script is not None
+    mutated_port = port_script.group(0).replace('"cost_usd":"2370.53"', '"cost_usd":"2200.00"', 1)
+    assert mutated_port != port_script.group(0)
+    dash_html = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>T</title></head><body>'
+        f'{mutated_port}<script type="application/json" id="bom-data">{{}}</script></body></html>\n'
+    )
+    write(port_root, "docs/dashboard.html", dash_html)
+    assert sync_docs.main(["--root", str(port_root)]) == 0
+    capsys.readouterr()
+
+    rc_mut = vr.main(["--root", str(port_root), "--strict"])
+    mut_out = capsys.readouterr().out
+    assert rc_mut == 1
+    assert "dog1" in mut_out and "$2,200.00" in mut_out
+
+
+def test_r4_roadmap_so101_cost_honesty_and_portfolio_tier_alignment() -> None:
+    # RB-OPUS-R3-6: ROADMAP.md must quote live SO-101 BOM total ($348.18) and never say "about the same"
+    so101_builds, _ = bs.load_builds(ROOT)
+    so101 = next(b for b in so101_builds if b.slug == "so-101")
+    roadmap = (ROOT / "ROADMAP.md").read_text(encoding="utf-8")
+    so101_line = next(line for line in roadmap.splitlines() if "November 25" in line)
+    assert bs.usd(so101.total) in so101_line
+    assert "about the same" not in so101_line.lower()
+
+    # RB-OPUS-R3-7: Every build node inside "Committed Open-Source Builds (Build First)" must be tier=="committed"
+    portfolio = (ROOT / "study" / "TOTAL_KINEMATICS_PORTFOLIO.md").read_text(encoding="utf-8")
+    os_block = re.search(
+        r'subgraph OS\["Committed Open-Source Builds \(Build First\)"\](.*?)end',
+        portfolio,
+        flags=re.DOTALL,
+    )
+    assert os_block is not None
+    committed_slugs = {info.slug for info in bs.CATALOG if info.tier == "committed"}
+    node_to_slug = {"SO101": "so-101", "SM": "stringman", "AH": "amazinghand", "XLE": "xlerobot"}
+    nodes_in_os = re.findall(r"^\s*([A-Z0-9]+)\[", os_block.group(1), flags=re.MULTILINE)
+    assert nodes_in_os
+    for node_id in nodes_in_os:
+        assert node_id in node_to_slug, node_id
+        assert node_to_slug[node_id] in committed_slugs, (node_id, committed_slugs)
+    assert "XLE" not in nodes_in_os
+    assert "$426.05" not in portfolio
+    assert "$413.55" in portfolio
+

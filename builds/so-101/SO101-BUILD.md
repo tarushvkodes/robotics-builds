@@ -18,7 +18,7 @@ The **SO-101** is a pair of open-source 6-DOF desktop robotic arms from [TheRobo
 ### Portfolio Leverage (Why SO-101 Is Build #1)
 Everything else in the robotics roadmap builds directly on this rig:
 1. **AmazingHand (Build #3):** Uses Feetech `SCS0009` serial-bus servos in the same family; a Waveshare driver board and 5 V power supply carry over sequentially at **$0** incremental cost for standalone hand bring-up (running both SO-101 arms + AmazingHand simultaneously requires a 3rd `WS-25514` board `+$10.60`, since `rustypot` SCS and LeRobot STS cannot share an active half-duplex UART bus).
-2. **XLeRobot (Phase 2):** Mounts this exact SO-101 pair on a mobile cart (`$541.05` realistic US-retail incremental with Pi 5 kit, or `$426.05` laptop-on-shelf vs upstream `~$430`/`~$660` Alibaba baseline).
+2. **XLeRobot (Phase 2):** Mounts this exact SO-101 pair on a mobile cart (`$541.05` realistic US-retail incremental with Pi 5 kit, or `$413.55` laptop-on-shelf skipping `XLE-06` + `XLE-10B` vs upstream `~$430`/`~$660` Alibaba baseline).
 3. **TK1 (Humanoid):** Uses SO-101 grippers as TK1's hands.
 
 ---
@@ -118,7 +118,7 @@ Use [`scripts/setup_lerobot_mac.sh`](scripts/setup_lerobot_mac.sh) for read-only
 ./builds/so-101/scripts/setup_lerobot_mac.sh --check-env
 ./builds/so-101/scripts/setup_lerobot_mac.sh --commands
 ```
-Install `lerobot` with the `feetech` extra (`uv pip install -e ".[feetech]"` inside a **Python 3.12+** virtualenv — upstream `huggingface/lerobot` `pyproject.toml` declares `requires-python = ">=3.12"`).
+Install `lerobot` with the `feetech` extra (`uv pip install -e ".[feetech]"` inside a **Python 3.12+** virtualenv — upstream `huggingface/lerobot` `v0.5.0`+ `pyproject.toml` declares `requires-python = ">=3.12"`). Both `--commands` and `--install` default to pinned release tag `LEROBOT_REF=v0.5.0` so the `lerobot-*` CLI entry points and flags remain reproducible (override with `LEROBOT_REF=main` if you explicitly want the moving upstream branch; note that no physical install or run has been executed yet).
 
 ### Step 2 — Identify Both USB Serial Ports
 1. Verify each Waveshare Bus Servo Adapter (A) jumper is set to **USB** mode.
