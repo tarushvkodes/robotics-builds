@@ -138,8 +138,8 @@ flowchart LR
 
 - **One brake, on tension.** When any line's tension reading reaches 28 N, all four motors relax together and the load comes down with a damped motion. The robot's own motors therefore cannot pull the anchors out of the studs.
 - **Tension rises near the ceiling.** Lines flatten as the gripper climbs, so tension rises quickly. In the example room:
-  - bare gripper: the highest safe hub at the room center is 2.153 m, 0.157 m below the line exits;
-  - 2.2 kg in the gripper: that limit drops to 1.589 m.
+  - bare gripper: the highest safe hub at the room center is 2.152 m, 0.158 m below the line exits;
+  - 2.2 kg in the gripper: that limit drops to 1.588 m.
 
   Above those heights a static hang trips the brake.
 - **No obstacle avoidance yet.** Clear the floor of the work area, or steer around furniture by hand.
@@ -328,7 +328,7 @@ Workspace: 24 x 24 cells x 12 hub heights, hub z 0.50 m up to 2.16 m (anchor pla
 
 Room center column (closed form, four equal tensions)
   floor reach: each line 2.89 N; brake-limited static payload 5.54 kg
-  highest safe hub: z 2.153 m, 0.157 m below the anchor plane (gripper tip at 1.653 m)
+  highest safe hub: z 2.152 m, 0.158 m below the anchor plane (gripper tip at 1.652 m)
 
 Floor-reach lift (hub 0.50 m, gripper tip on the floor)
   published 2.2 kg payload is statically safe on 84.0 % of floor cells

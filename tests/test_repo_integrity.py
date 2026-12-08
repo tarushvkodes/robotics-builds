@@ -1837,3 +1837,50 @@ def test_r4_carbon_remaining_savings_root_validation_and_secondary_bom_leads(
     ), lead_rep.issues
 
 
+def test_r5_order_planner_carry_vendor_and_oneshot_iterator(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # RB-R4-NEON-3: primary_vendor must NOT split "see builds/so-101/bom.csv" to "see builds"
+    assert op.primary_vendor("see builds/so-101/bom.csv") == "see builds/so-101/bom.csv"
+    assert op.primary_vendor("Seeed Studio / Waveshare") == "Seeed Studio"
+    assert (
+        op.main(
+            [
+                "--root",
+                str(ROOT),
+                "--builds",
+                "xlerobot",
+                "--today",
+                "2026-12-08",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    item_vendors = [item["vendor"] for w in payload["waves"] for item in w["items"]]
+    table_vendors = [v["vendor"] for v in payload["vendors"]]
+    wave_vendors = [v for w in payload["waves"] for v in w["vendors"]]
+    for group in (item_vendors, table_vendors, wave_vendors):
+        assert "see builds" not in group, group
+        assert "see builds/so-101/bom.csv" in group, group
+
+    # RB-OPUS-R4-10 #9: passing a one-shot iterator to build_plan(..., remaining_only=True) matches list
+    it_root = tmp_path / "iter_plan"
+    write_bom(
+        it_root,
+        "alpha",
+        make_row(id="A01", part_number="P1", qty="1", unit_usd="240.00", line_usd="240.00", status="ordered"),
+        make_row(id="A02", part_number="P2", qty="1", unit_usd="108.18", line_usd="108.18", status="not_ordered"),
+    )
+    loaded = load(it_root)
+    plan_list = op.build_plan(loaded, selected=["alpha"], today=TODAY, remaining_only=True)
+    plan_iter = op.build_plan(
+        loaded, selected=(slug for slug in ["alpha"]), today=TODAY, remaining_only=True
+    )
+    assert plan_iter.already_ordered == plan_list.already_ordered == Decimal("240.00")
+    assert plan_iter.cash_out == plan_list.cash_out == Decimal("108.18")
+    assert plan_iter.savings == plan_list.savings == Decimal("0.00")
+
+
+

@@ -70,7 +70,14 @@ _NEGATED_VOLT_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATED_RATIO_RE = re.compile(
-    r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+1\s*[:/]\s*\d{2,4}\b",
+    r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+"
+    r"(?:1(?:\.0+)?\s*[:/]\s*\d{2,4}(?:\.\d+)?|\d{2,4}(?:\.\d+)?\s*:\s*1(?:\.0+)?)(?![.\d])",
+    re.IGNORECASE,
+)
+_AC_MAINS_VOLT_RE = re.compile(
+    r"(?:\bAC\s*)?(?<![.\d])(?:100|110|115|120)\s*[-–~/]\s*(?:220|230|240)\s*-?\s*V(?:AC|OLTS?)?(?:\s*AC)?(?![A-Z])"
+    r"|\bAC\s*(?:100|110|115|120|220|230|240)\s*-?\s*V(?:AC|OLTS?)?(?![A-Z])"
+    r"|(?<![.\d])(?:100|110|115|120|220|230|240)\s*-?\s*V(?:AC|\s*AC)\b",
     re.IGNORECASE,
 )
 _TWELVE_V_RE = re.compile(
@@ -85,14 +92,19 @@ _AMP_RE = re.compile(
     r"(?<![.\d])(\d+(?:\.\d+)?)\s*-?\s*A(?:MP(?:S|ERES?)?)?(?![A-Z])",
     re.IGNORECASE,
 )
-_GEAR_RATIO_RE = re.compile(r"(?<![.\d])1\s*[:/]\s*(\d{2,4})(?![.\d])")
+_GEAR_RATIO_RE = re.compile(
+    r"(?<![.\d])(?:1(?:\.0+)?\s*[:/]\s*(\d{2,4}(?:\.\d+)?)|(\d{2,4}(?:\.\d+)?)\s*:\s*1(?:\.0+)?)(?![.\d])"
+)
 _C_CODE_RE = re.compile(r"(?:(?<![A-Z0-9])|STS?3215[-_ ]?)(C\d{3})(?![A-Z0-9])")
 _SERVO_CONTENT_RE = re.compile(
     r"\b(?:STS?3215|SCS0009|101090141|101090142)\b",
     re.IGNORECASE,
 )
 _PSU_CONTENT_RE = re.compile(
-    r"\b(?:PSU|POWER\s+SUPPL(?:Y|IES)|POWER\s+BRICK|WALL\s+ADAPTER|DC\s+ADAPTER|AC\s*/?\s*DC\s+ADAPTER|PHONE\s+CHARGER|BARREL\s+SUPPLY)\b",
+    r"\b(?:PSU|POWER\s+SUPPL(?:Y|IES)|SWITCHING\s+(?:POWER\s+)?SUPPL(?:Y|IES)|POWER\s+BRICK|"
+    r"(?:AC\s*/?\s*DC|DC)\s+BRICK|POWER\s+ADAPTER|WALL\s+ADAPTER|WALL\s+WART|DC\s+ADAPTER|"
+    r"AC\s*/?\s*DC\s+ADAPTER|PHONE\s+CHARGER|BATTERY\s+CHARGER|CHARGER|BARREL\s+SUPPLY|"
+    r"SMPS|LRS-\d+|SUPPLY)\b",
     re.IGNORECASE,
 )
 _SERVO_NON_ACTUATOR_EXCLUDE = (
@@ -120,8 +132,16 @@ _MAX_SANE_COUNT = 1_000
 REQUIRED_SERVO_VOLTAGE_V = 7.4
 REQUIRED_PSU_MIN_AMPS = 5.0
 _DRIVER_BOARD_PARTS = frozenset({"WS-25514", "WS25514"})
-_DRIVER_BOARD_KEYWORDS = ("driver", "adapter", "controller", "uart")
+_DRIVER_BOARD_PHRASES = (
+    "driver board",
+    "servo driver",
+    "bus driver",
+    "bus servo adapter",
+    "bus adapter",
+    "uart",
+)
 _DRIVER_BOARD_EXCLUDE = ("cable", "wire", "harness", "extension", "hub", "splitter", "cord")
+_PSU_BARE_VOLT_EXCLUDE = ("cable", "wire", "cord", "webcam", "camera")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -470,15 +490,33 @@ def _strip_negated_voltages(text: str) -> str:
     return _NEGATED_VOLT_RE.sub("", text)
 
 
+def _strip_ac_mains_voltages(text: str) -> str:
+    """Remove universal AC mains input specs (e.g. 'AC 100-240V', '120V AC') before DC voltage checks."""
+    return _AC_MAINS_VOLT_RE.sub("", text)
+
+
 def _strip_negated_ratios(text: str) -> str:
-    """Remove negated gear-ratio warnings like 'NOT 1/345' before scanning."""
+    """Remove negated gear-ratio warnings like 'NOT 1/345' or 'NOT 345:1' before scanning."""
     return _NEGATED_RATIO_RE.sub("", text)
+
+
+def _format_ratio_denom(raw_denom: str) -> str:
+    """Normalize integer/decimal ratio denominators (e.g. '345.0' -> '345', '345.50' -> '345.5')."""
+    if "." in raw_denom:
+        whole, frac = raw_denom.split(".", 1)
+        frac_clean = frac.rstrip("0")
+        return f"{int(whole)}.{frac_clean}" if frac_clean else str(int(whole))
+    return str(int(raw_denom))
 
 
 def _extract_gear_ratios(text: str) -> list[str]:
     """Return normalized '1/NNN' gear ratios present in non-negated text."""
     cleaned = _strip_negated_ratios(text)
-    return [f"1/{denom}" for denom in _GEAR_RATIO_RE.findall(cleaned)]
+    ratios: list[str] = []
+    for fwd_denom, rev_denom in _GEAR_RATIO_RE.findall(cleaned):
+        denom = fwd_denom or rev_denom
+        ratios.append(f"1/{_format_ratio_denom(denom)}")
+    return ratios
 
 
 def _parse_has_camera(raw: Any) -> bool:
@@ -529,11 +567,17 @@ def normalize_variant(raw: str | None) -> str:
 
 
 def normalize_gear_ratio(raw: str | None) -> str | None:
-    """Normalize gear ratio notation (e.g., '1:191' or '1/191') to '1/NNN'."""
+    """Normalize gear ratio notation (e.g., '1:191', '1/191', '191:1', '1:191.0') to '1/NNN'."""
     if raw is None:
         return None
-    text = str(raw).strip().replace(":", "/").replace(" ", "")
-    return text or None
+    text = str(raw).strip()
+    if not text:
+        return None
+    m = _GEAR_RATIO_RE.fullmatch(text)
+    if m is not None:
+        denom = m.group(1) or m.group(2)
+        return f"1/{_format_ratio_denom(denom)}"
+    return text.replace(":", "/").replace(" ", "") or None
 
 
 def _add_issue(
@@ -792,6 +836,21 @@ def _validate_joint_entries(
         slot = (arm, joint_idx)
         spec = CANONICAL_BY_SLOT[slot]
         slot_loc = f"{arm}.J{joint_idx} ({spec.joint_name})"
+
+        # Validate optional joint_name when present so swapped J1/J2 labels cannot pass silently
+        if "joint_name" in entry:
+            raw_joint_name = entry["joint_name"]
+            if not isinstance(raw_joint_name, str) or raw_joint_name.strip().lower() != spec.joint_name:
+                _add_issue(
+                    issues,
+                    "ERROR",
+                    "JOINT_NAME_MISMATCH",
+                    slot_loc,
+                    (
+                        f"Joint name mismatch at {slot_loc}: got {raw_joint_name!r}, "
+                        f"expected canonical {spec.joint_name!r}."
+                    ),
+                )
 
         if slot in seen_slots:
             _add_issue(
@@ -1061,14 +1120,26 @@ def validate_manifest(
 
 
 def _is_driver_board_row(item: str, part_number: str) -> bool:
-    """Match Waveshare WS-25514 or explicit UART servo driver boards without counting cables/hubs."""
+    """Match Waveshare WS-25514 or explicit UART servo driver boards without counting cables/PSUs/kits."""
+    combined = f"{part_number} {item}".strip()
+    upper = combined.upper()
+    clean_volts = _strip_ac_mains_voltages(_strip_negated_voltages(combined))
+    # Never treat a servo, servo+controller kit, or power supply row as a bare driver board.
+    if (
+        _C_CODE_RE.search(upper)
+        or _SERVO_CONTENT_RE.search(combined)
+        or _PSU_CONTENT_RE.search(combined)
+        or _VOLT_RE.search(clean_volts)
+        or _AMP_RE.search(clean_volts)
+    ):
+        return False
     pn_upper = part_number.strip().upper()
     if pn_upper in _DRIVER_BOARD_PARTS or any(code in pn_upper for code in _DRIVER_BOARD_PARTS):
         return True
-    low = f"{part_number} {item}".lower()
+    low = combined.lower()
     if any(excl in low for excl in _DRIVER_BOARD_EXCLUDE):
         return False
-    return ("servo" in low or "bus" in low) and any(kw in low for kw in _DRIVER_BOARD_KEYWORDS)
+    return ("servo" in low or "bus" in low) and any(kw in low for kw in _DRIVER_BOARD_PHRASES)
 
 
 def _is_servo_row(item: str, part_number: str) -> bool:
@@ -1092,8 +1163,13 @@ def _is_psu_row(item: str, part_number: str) -> bool:
     combined = f"{part_number} {item}".strip()
     if _PSU_CONTENT_RE.search(combined):
         return True
-    clean = _strip_negated_voltages(combined)
-    return bool(_VOLT_RE.search(clean) and _AMP_RE.search(clean))
+    clean = _strip_ac_mains_voltages(_strip_negated_voltages(combined))
+    if _VOLT_RE.search(clean) and _AMP_RE.search(clean):
+        return True
+    low = combined.lower()
+    return bool(
+        _VOLT_RE.search(clean) and not any(excl in low for excl in _PSU_BARE_VOLT_EXCLUDE)
+    )
 
 
 def validate_bom_csv(bom_path: Path) -> ValidationReport:
@@ -1239,7 +1315,7 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                             "expected 'power'."
                         ),
                     )
-                clean_power = _strip_negated_voltages(f"{part_number} {item}")
+                clean_power = _strip_ac_mains_voltages(_strip_negated_voltages(f"{part_number} {item}"))
                 volts_found = [float(v) for v in _VOLT_RE.findall(clean_power)]
                 amps_found = [float(a) for a in _AMP_RE.findall(clean_power)]
                 row_bad = False
@@ -1290,8 +1366,40 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                 else:
                     power_supplies_5v += qty
                     seen_valid_5v_psu = True
-            elif category == "vision" and qty >= 1:
-                usb_camera = True
+            else:
+                if category == "vision" and qty >= 1:
+                    usb_camera = True
+                # Universal guardrail: catch stray forbidden C-codes or non-5V/non-logic ratings
+                # even on wiring/accessory rows that do not trigger servo or PSU classification.
+                combined_other = f"{part_number} {item}".strip()
+                upper_other = combined_other.upper()
+                if "C047" in upper_other:
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "FORBIDDEN_12V_C047",
+                        row_loc,
+                        f"Forbidden 12 V C047 token found on row {row_id!r} ({category!r}).",
+                    )
+                clean_other = _strip_ac_mains_voltages(_strip_negated_voltages(combined_other))
+                other_volts = [float(v) for v in _VOLT_RE.findall(clean_other)]
+                if any(
+                    not (
+                        math.isclose(v, 5.0, abs_tol=0.25)
+                        or math.isclose(v, 3.3, abs_tol=0.15)
+                    )
+                    for v in other_volts
+                ):
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "WRONG_PSU_VOLTAGE",
+                        row_loc,
+                        (
+                            f"Non-5 V voltage rating {other_volts} V found on row {row_id!r} "
+                            f"({category!r}); SO-101 power/accessory rows must not introduce 12 V / 24 V rails."
+                        ),
+                    )
 
     manifest: dict[str, Any] = {
         "revision": "SO-101",
@@ -1427,6 +1535,13 @@ def _parse_counts_arg(raw: str) -> dict[str, int]:
         seen_canonical[canonical] = clean_key
         parsed[clean_key] = int(val.strip())
     return parsed
+
+
+def _print_safe(text: str) -> None:
+    """Print text to stdout without crashing on lone Unicode surrogates from crafted JSON."""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    safe = text.encode(enc, errors="backslashreplace").decode(enc, errors="replace")
+    print(safe)
 
 
 def _format_report_text(report: ValidationReport) -> str:
@@ -1616,14 +1731,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if (report is None or report.ok) else 1
 
     if args.checklist:
-        print(format_checklist())
+        _print_safe(format_checklist())
         if report is not None:
             print()
-            print(_format_report_text(report))
+            _print_safe(_format_report_text(report))
         return 0 if (report is None or report.ok) else 1
 
     if report is not None:
-        print(_format_report_text(report))
+        _print_safe(_format_report_text(report))
         return 0 if report.ok else 1
 
     # Default output: concise spec summary + usage hint

@@ -137,4 +137,9 @@ python3 builds/amazinghand/tools/so101_hand_bridge.py --validate-bus --hands bot
 python3 builds/amazinghand/tools/so101_hand_bridge.py --preset pinch
 python3 builds/amazinghand/tools/so101_hand_bridge.py --lerobot-gripper 75
 python3 builds/amazinghand/tools/so101_hand_bridge.py --lerobot-gripper 0.75 --gripper-scale unit
+
+# 5. Sequential bench-test opt-in when sharing one UART bus with SO-101 STS IDs 1..6
+#    (requires non-overlapping hand IDs such as --right-start-id 7; simultaneous active
+#    arm+hand control still requires a dedicated 3rd Waveshare WS-25514 driver board)
+python3 builds/amazinghand/tools/so101_hand_bridge.py --validate-bus --hands right --right-start-id 7 --shared-with-so101 --allow-mixed-protocol
 ```

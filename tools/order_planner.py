@@ -119,7 +119,10 @@ def cart_key(row: bs.BomRow) -> str:
 
 def primary_vendor(vendor: str) -> str:
     """'Seeed Studio / Waveshare' -> 'Seeed Studio'; 'US Retail (eSUN / Hatchbox)' -> 'US Retail'."""
-    first = re.sub(r"\([^)]*\)", "", vendor).split("/")[0].strip()
+    cleaned = re.sub(r"\([^)]*\)", "", vendor).strip()
+    if cleaned.lower().startswith("see builds/"):
+        return cleaned
+    first = cleaned.split("/")[0].strip()
     return first or "Unspecified vendor"
 
 
@@ -420,7 +423,8 @@ def build_plan(
     """Plan the orders for ``selected`` builds (default: all), pricing carry-overs
     against any build in ``builds``."""
     by_slug = {b.slug: b for b in builds}
-    wanted = None if selected is None else set(selected)
+    selected_list = None if selected is None else list(selected)
+    wanted = None if selected_list is None else set(selected_list)
     chosen = [b for b in builds if wanted is None or b.slug in wanted]
     chosen.sort(key=lambda b: (b.sequence, b.slug))
     chosen_slugs = {b.slug for b in chosen}
@@ -524,7 +528,7 @@ def build_plan(
     if remaining_only:
         full_plan = build_plan(
             builds,
-            selected=selected,
+            selected=selected_list,
             today=today,
             deadline=deadline,
             window_end=window_end,

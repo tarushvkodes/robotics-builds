@@ -105,6 +105,15 @@ check_env() {
   echo "--- USB Serial Ports (Waveshare Bus Servo Adapter A) ---"
   local found_ports=0
   local port
+  if [[ -n "${ZSH_VERSION:-}" ]]; then
+    setopt local_options null_glob
+  elif [[ -n "${BASH_VERSION:-}" ]]; then
+    local _prev_nullglob _prev_failglob
+    _prev_nullglob="$(shopt -p nullglob || true)"
+    _prev_failglob="$(shopt -p failglob || true)"
+    shopt -u failglob
+    shopt -s nullglob
+  fi
   for port in /dev/tty.usbmodem* /dev/cu.usbmodem* /dev/tty.usbserial* /dev/cu.usbserial* /dev/ttyACM*; do
     [[ -e "${port}" ]] || continue
     found_ports=1
@@ -115,6 +124,10 @@ check_env() {
       warn_count=$((warn_count + 1))
     fi
   done
+  if [[ -n "${BASH_VERSION:-}" ]]; then
+    eval "${_prev_failglob}"
+    eval "${_prev_nullglob}"
+  fi
   if [[ "${found_ports}" -eq 0 ]]; then
     echo "[INFO] No USB serial servo adapters currently connected."
     echo "       Expected on macOS once plugged in: /dev/tty.usbmodem* (ensure data-capable USB-C cable + USB jumper)."

@@ -225,7 +225,7 @@ How the columns are built, per MG996R at 6 V:
 | Item | Naive | Finding | Recommended | Finding |
 |---|---|---|---|---|
 | Servo supply | One 6 V UBEC, 3 A / 5 A burst, for all 18 servos and the Uno | FAIL: standing 4.60 A, walking 12.70 A, burst 30.70 A, start-up 45.10 A | One ≥10 A / ≥20 A UBEC per side | PASS: walking 6.30 A, burst 17.70 A, start-up 9.00 A |
-| Servo harness | 22 AWG, 0.5 m | FAIL: 1.626 V drop (27.1%), 4.37 V at the servos; 7 A rating | 14 AWG, 0.3 m | PASS: 0.088 V drop (1.5%), 5.91 V at the servos |
+| Servo harness | 22 AWG, 0.5 m | FAIL: 2.388 V drop (39.8%), 3.61 V at the servos; 7 A rating | 14 AWG, 0.3 m | PASS: 0.088 V drop (1.5%), 5.91 V at the servos |
 | Logic supply | Shares the 6 V servo rail | FAIL: 6.0 V exceeds 4.5–5.5 V logic window; WARN: servo surges reset the Uno | Own 5 V UBEC, shared ground | PASS: 5.0 V within 4.5–5.5 V |
 | Battery | 2S 2200 mAh 25C | FAIL: 40.6 A peak against 27.5 A derated | 2S 5000 mAh 50C | PASS: 27.7 A against 125 A derated |
 | Main feed | 18 AWG | WARN: 16 A rating against 40.6 A peak | 12 AWG | PASS: 41 A rating |

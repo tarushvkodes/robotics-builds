@@ -883,3 +883,70 @@ def test_r4_battery_stepdown_coil_peak_monotonicity_and_kinematic_pins() -> None
     assert pose.y_m == pytest.approx(r_arc, abs=1e-12)
     assert pose.yaw_rad == pytest.approx(math.pi / 2.0, abs=1e-12)
 
+
+def test_r5_xle_overflow_mutable_azimuths_rail_bounds_and_r4_8_mutants() -> None:
+    # RB-OPUS-R4-10 #4: ultra-low logic_rail_v=1e-310 rejected cleanly (no inf rail currents)
+    with pytest.raises(ValueError, match="logic_rail_v"):
+        BatterySpec(logic_rail_v=1e-310)
+    with pytest.raises(ValueError, match="servo_rail_v"):
+        BatterySpec(servo_rail_v=1e-310)
+
+    # RB-R4-NEON-8 & RB-OPUS-R4-10 #5: 10**400 raises ValueError (no OverflowError); rad_s_to_rpm(1e308) raises ValueError
+    with pytest.raises(ValueError):
+        ChassisTwist(10**400, 0.0, 0.0)
+    with pytest.raises(ValueError):
+        OmniBaseGeometry(wheel_radius_m=10**400)
+    with pytest.raises(ValueError):
+        forward_kinematics((10**400, 0.0, 0.0))
+    with pytest.raises(ValueError):
+        PowerProfile("huge_cams", "test", 0.1, 0.1, 0.1, sbc_load_w=5.0, camera_count=10**400)
+    with pytest.raises(ValueError):
+        rad_s_to_rpm(1e308)
+
+    # RB-OPUS-R4-10 #6: mutable list passed for wheel_azimuths_rad is coerced to immutable tuple
+    az_list = [0.0, math.radians(120.0), math.radians(240.0)]
+    geom = OmniBaseGeometry(wheel_azimuths_rad=az_list)  # type: ignore[arg-type]
+    det_before = geom.dimensionless_determinant()
+    az_list[:] = [0.0, 0.0, 0.0]
+    assert isinstance(geom.wheel_azimuths_rad, tuple)
+    assert geom.dimensionless_determinant() == pytest.approx(det_before, abs=1e-12)
+
+    # RB-OPUS-R4-8 XLE M1 & M2: pin arms_peak_a (5.60 A floor AND high-duty arms_avg_a=6.60 A) and base_head_peak_a (6.15 A floor)
+    low_prof = PowerProfile("low", "test", 0.0, 0.0, 0.0, sbc_load_w=5.0, camera_count=0)
+    rep_low = estimate_power_budget(low_prof, include_onboard_sbc=True)
+    assert rep_low.servo_rail_peak_current_a == pytest.approx(5.60 + 6.15, abs=1e-9)
+
+    high_arms = PowerProfile("high_arms", "test", 1.0, 0.0, 0.0, sbc_load_w=5.0, camera_count=0)
+    rep_high_arms = estimate_power_budget(high_arms, include_onboard_sbc=True)
+    assert rep_high_arms.servo_rail_peak_current_a == pytest.approx(6.60 + 6.15, abs=1e-9)
+
+    # RB-OPUS-R4-8 XLE M3: max(12.0, sbc_w) + camera_count*2.0 vs 12.0 + camera_count*2.0
+    sbc_heavy = PowerProfile("sbc_heavy", "test", 0.1, 0.0, 0.0, sbc_load_w=20.0, camera_count=2)
+    rep_sbc = estimate_power_budget(sbc_heavy, include_onboard_sbc=True)
+    assert rep_sbc.logic_rail_peak_current_a == pytest.approx((20.0 + 4.0) / 5.0, abs=1e-9)
+
+    # RB-OPUS-R4-8 XLE M5: step-down buck headroom enforced on logic_rail_v too (not just servo_rail_v)
+    with pytest.raises(ValueError, match="logic_rail_v"):
+        BatterySpec(nominal_voltage_v=12.0, servo_rail_v=7.4, logic_rail_v=11.0)
+
+    # RB-OPUS-R4-8 XLE M6: _MIN_BUCK_DROPOUT_V == 1.5 V (8.5 V < 7.4 + 1.5 rejected; 8.9 V accepted)
+    with pytest.raises(ValueError, match="step-down|nominal_voltage_v"):
+        BatterySpec(nominal_voltage_v=8.5, servo_rail_v=7.4, logic_rail_v=5.0)
+    assert BatterySpec(nominal_voltage_v=8.9, servo_rail_v=7.4, logic_rail_v=5.0).nominal_voltage_v == 8.9
+
+    # RB-OPUS-R4-8 XLE M7: contactor_coil_w validation
+    for bad_coil in (-1.0, 100.0, math.nan, math.inf):
+        with pytest.raises(ValueError):
+            BatterySpec(contactor_coil_w=bad_coil)
+
+    # RB-OPUS-R4-8 XLE M11: logic_fuse_rating_a validation
+    for bad_fuse in (0.0, -5.0, 2000.0, math.nan):
+        with pytest.raises(ValueError):
+            BatterySpec(logic_fuse_rating_a=bad_fuse)
+
+    # RB-OPUS-R4-8 XLE M12: hub_buck_efficiency validation
+    for bad_eff in (0.0, -0.5, 1.5, math.nan):
+        with pytest.raises(ValueError):
+            BatterySpec(hub_buck_efficiency=bad_eff)
+
+

@@ -462,6 +462,66 @@ def test_r4_carbon_sleep_gates_unknown_and_cli_modes_mutually_exclusive() -> Non
         assert exc.value.code == 2, bad_argv
 
 
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "look at the leftovers",
+        "check the leftovers",
+        "check leftover pizza",
+        "turn to the leftmost monitor",
+        "look lefty",
+    ],
+)
+def test_r5_left_word_boundary_blocks_leftovers_and_leftmost(phrase: str) -> None:
+    # RB-R4-NEON-4 & RB-OPUS-R4-1 & R4-8: trailing \b prevents false LOOK_LEFT actuation
+    parsed = rocky_brain.parse_voice_intent(phrase)
+    assert parsed.intent == rocky_brain.Intent.UNKNOWN, (phrase, parsed)
+    assert parsed.confidence == 0.0
+
+
+def test_r5_symmetric_leftward_rightward_huge_int_clamp_thousands_and_cli_modifiers() -> None:
+    # RB-R4-NEON-4: symmetric leftward(s) / rightward(s) parsing
+    for phrase, expected in (
+        ("look leftward", rocky_brain.Intent.LOOK_LEFT),
+        ("look leftwards", rocky_brain.Intent.LOOK_LEFT),
+        ("look rightward", rocky_brain.Intent.LOOK_RIGHT),
+        ("look rightwards", rocky_brain.Intent.LOOK_RIGHT),
+    ):
+        assert rocky_brain.parse_voice_intent(phrase).intent == expected, phrase
+
+    # RB-R4-NEON-4: clamp_pan / clamp_tilt handle huge ints without OverflowError
+    assert rocky_brain.clamp_pan(10**400) == rocky_brain.PAN_MAX_DEG
+    assert rocky_brain.clamp_pan(-(10**400)) == rocky_brain.PAN_MIN_DEG
+    assert rocky_brain.clamp_tilt(10**400) == rocky_brain.TILT_MAX_DEG
+    assert rocky_brain.clamp_tilt(-(10**400)) == rocky_brain.TILT_MIN_DEG
+
+    # RB-OPUS-R4-10 #2: thousands separators parse properly (not truncated to 0)
+    brain = rocky_brain.RockyBrain()
+    f_left = brain.handle_command("look left 1,000 degrees")
+    assert f_left.intent == rocky_brain.Intent.LOOK_LEFT.value
+    assert f_left.pan_deg == pytest.approx(-60.0)
+    assert "-60 deg" in f_left.spoken_reply
+    f_right = brain.handle_command("look right 1,000,000 degrees")
+    assert f_right.pan_deg == pytest.approx(60.0)
+    # Decimal comma (e.g. 30,5) remains intact
+    f_dec = brain.handle_command("look right 30,5 degrees")
+    assert f_dec.pan_deg == pytest.approx(30.5)
+
+    # RB-OPUS-R4-10 #3: modifier flags rejected outside their mode with exit 2
+    for bad_argv in (
+        ["--cost", "--ascii"],
+        ["--demo", "--ascii"],
+        ["--ascii"],
+        ["--command", "look left", "--interactions-per-day", "99999"],
+        ["--demo", "--interactions-per-day", "10"],
+        ["--interactions-per-day", "10"],
+        ["--json"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            rocky_brain.main(bad_argv)
+        assert exc.value.code == 2, bad_argv
+
+
 
 
 def test_no_personal_local_paths_committed() -> None:

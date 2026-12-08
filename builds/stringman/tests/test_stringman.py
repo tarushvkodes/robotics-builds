@@ -312,14 +312,14 @@ def test_manual_quotes_current_calculator_numbers(manual: str, example_analysis)
     first_z = 0.5 * (a.spec.floor_reach_z_m + a.center.max_hub_z_m)
     for needle in (
         f"{a.center.floor_payload_capacity_kg:.2f} kg",
-        f"{a.center.max_hub_z_m:.3f} m",
+        f"{rc._floor_mm(a.center.max_hub_z_m):.3f} m",
         f"{a.braided_to_cut_m:.2f} m",
         f"{a.power_line_min_direct_m:.2f} m",
         f"{a.power_line_min_routed_m:.2f} m",
         f"{a.pendulum_period_s:.2f} s",
         f"{100 * a.floor.published_ok_fraction:.0f}%",
         # RB-OPUS-R3-15(a): pin the 7 additional calculator-derived manual numbers in context
-        f"drops to {a22.center.max_hub_z_m:.3f} m",
+        f"drops to {rc._floor_mm(a22.center.max_hub_z_m):.3f} m",
         f"({a.spec.anchor_z_m:.2f} m in the example room)",
         (
             f"falls from {100 * a22.workspace.fraction(rc.STATUS_OK):.1f}% "
@@ -924,5 +924,51 @@ def test_r4_carbon_first_z_millimeter_precision_stays_inside_narrow_band() -> No
     first_z = float(m.group(1))
     sol = rc.solve_hub(narrow, narrow.length_m / 2.0, narrow.width_m / 2.0, first_z, payload_kg=0.0)
     assert sol.feasible, (first_z, sol)
+
+
+def test_r5_inward_safe_hub_rounding_sub_mm_band_and_huge_int_overflow() -> None:
+    # RB-OPUS-R4-9: printed highest safe hub & lowest taut hub must round INWARD so solve_hub returns ok
+    for kwargs in ({}, {"payload_kg": 2.2}, {"min_tension_n": 3.5}):
+        spec = rc.RoomSpec(**EXAMPLE_ROOM, **kwargs)
+        rep = rc.report_text(rc.analyze(spec, nx=4, ny=4, nz=3, section_nz=3))
+        cx, cy = spec.length_m / 2.0, spec.width_m / 2.0
+        m_hi = re.search(r"highest safe hub: z ([0-9]+\.[0-9]{3}) m", rep)
+        assert m_hi is not None, (kwargs, rep)
+        hi_z = float(m_hi.group(1))
+        assert rc.solve_hub(spec, cx, cy, hi_z).status == rc.STATUS_OK, (kwargs, hi_z)
+        m_lo = re.search(r"lowest taut hub: z ([0-9]+\.[0-9]{3}) m", rep)
+        if m_lo is not None:
+            lo_z = float(m_lo.group(1))
+            assert rc.solve_hub(spec, cx, cy, lo_z).status == rc.STATUS_OK, (kwargs, lo_z)
+
+    # Default room must print 2.152 m (never infeasible 2.153 m)
+    default_rep = rc.report_text(rc.analyze(rc.RoomSpec(**EXAMPLE_ROOM), nx=4, ny=4, nz=3, section_nz=3))
+    assert "highest safe hub: z 2.152 m, 0.158 m below the anchor plane (gripper tip at 1.652 m)" in default_rep
+
+    # Sub-millimeter feasible band (--min-tension 27.95) must skip Step 4 motion and report < 1 mm band
+    sub_mm = rc.RoomSpec(**EXAMPLE_ROOM, min_tension_n=27.95)
+    sub_rep = rc.report_text(rc.analyze(sub_mm, nx=4, ny=4, nz=3, section_nz=3))
+    assert "narrower than 1 mm" in sub_rep
+    assert "4. First powered motion" not in sub_rep
+    assert "4. WARNING:" in sub_rep
+
+    # RB-R4-NEON-8: huge ints (10**400) raise ValueError cleanly (never OverflowError)
+    spec0 = rc.RoomSpec(**EXAMPLE_ROOM)
+    exits = rc.line_exits(spec0)
+    with pytest.raises(ValueError):
+        rc.RoomSpec(length_m=10**400, width_m=3.66, height_m=2.44)
+    with pytest.raises(ValueError):
+        rc.solve_statics((10**400, 1.0, 1.0), exits, spec0.weight_n)
+    with pytest.raises(ValueError):
+        rc.solve_statics((2.0, 1.8, 1.0), exits, 10**400)
+    with pytest.raises(ValueError):
+        rc.max_supported_weight_n((10**400, 1.0, 1.0), exits)
+    with pytest.raises(ValueError):
+        rc.solve_hub(spec0, 10**400, 1.0, 1.0)
+    with pytest.raises(ValueError):
+        rc.power_line_budget(10**400)
+    with pytest.raises(ValueError):
+        rc.tension_fill(10**400, 28.0)
+
 
 

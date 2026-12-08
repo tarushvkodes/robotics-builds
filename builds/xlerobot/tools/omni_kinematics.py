@@ -43,10 +43,12 @@ _PLAUSIBLE_WHEEL_RADIUS_M: tuple[float, float] = (0.02, 0.20)
 _PLAUSIBLE_BASE_RADIUS_M: tuple[float, float] = (0.05, 1.00)
 _MAX_SUPPORTED_RADIUS_M: float = 1000.0
 _MAX_SUPPORTED_WHEEL_RAD_S: float = 1e6
+_MIN_RAIL_VOLTAGE_V: float = 1.0
 _MAX_BATTERY_VOLTAGE_V: float = 100.0
 _MAX_BATTERY_CAPACITY_AH: float = 1000.0
 _MAX_CURRENT_RATING_A: float = 1000.0
 _MAX_BUCK_COUNT: int = 32
+_MAX_CAMERA_COUNT: int = 1000
 _MIN_BUCK_DROPOUT_V: float = 1.5  # Minimum step-down buck headroom (Vin >= Vout + 1.5 V)
 _MAX_CONTACTOR_COIL_W: float = 50.0
 _DEFAULT_CONTACTOR_COIL_W: float = 1.92  # Typical 12 V / 160 mA automotive SPST contactor coil
@@ -54,10 +56,13 @@ _STS3215_STALL_CURRENT_7V4_A: float = 2.7  # Datasheet approximation at 7.4V
 
 
 def _require_finite(name: str, value: float) -> float:
-    """Validate that a numeric input is a finite float (never bool, NaN, or Inf)."""
+    """Validate that a numeric input is a finite float (never bool, NaN, Inf, or int overflow)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a finite number (got {value!r}).")
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows IEEE-754 float.") from exc
     if not math.isfinite(val):
         raise ValueError(f"{name} must be finite (got {value!r}).")
     return val
@@ -102,13 +107,19 @@ def _finite_float_arg(raw: str) -> float:
 def rpm_to_rad_s(rpm: float) -> float:
     """Convert revolutions per minute to radians per second."""
     val = _require_finite("rpm", rpm)
-    return val * (2.0 * math.pi / 60.0)
+    out = val * (2.0 * math.pi / 60.0)
+    if not math.isfinite(out):
+        raise ValueError(f"rpm={rpm!r} overflows finite rad/s.")
+    return out
 
 
 def rad_s_to_rpm(rad_s: float) -> float:
     """Convert radians per second to revolutions per minute."""
     val = _require_finite("rad_s", rad_s)
-    return val * (60.0 / (2.0 * math.pi))
+    out = val * (60.0 / (2.0 * math.pi))
+    if not math.isfinite(out):
+        raise ValueError(f"rad_s={rad_s!r} overflows finite RPM.")
+    return out
 
 
 def wrap_angle(rad: float) -> float:
@@ -216,10 +227,17 @@ class OmniBaseGeometry:
                 f"max_wheel_rad_s={self.max_wheel_rad_s!r} rad/s exceeds maximum supported "
                 f"limit {_MAX_SUPPORTED_WHEEL_RAD_S:.1f} rad/s."
             )
+        if isinstance(self.wheel_azimuths_rad, (str, bytes)) or not isinstance(
+            self.wheel_azimuths_rad, Sequence
+        ):
+            raise TypeError("wheel_azimuths_rad must be a 3-element sequence of finite angles.")
         if len(self.wheel_azimuths_rad) != 3:
             raise ValueError("wheel_azimuths_rad must contain exactly 3 angles.")
-        for idx, angle in enumerate(self.wheel_azimuths_rad):
+        azimuths = tuple(
             _require_finite(f"wheel_azimuths_rad[{idx}]", angle)
+            for idx, angle in enumerate(self.wheel_azimuths_rad)
+        )
+        object.__setattr__(self, "wheel_azimuths_rad", azimuths)
 
         # Period-safe, scale-free geometric determinant |D| = |det(J) * R^3 / L|.
         geom_det = self.dimensionless_determinant()
@@ -545,7 +563,11 @@ class PowerProfile:
             if not (0.0 <= val <= 1.0):
                 raise ValueError(f"{label} must be within [0.0, 1.0] (got {duty!r}).")
         _require_finite_non_negative("sbc_load_w", self.sbc_load_w)
-        _require_int_min("camera_count", self.camera_count, 0)
+        cams = _require_int_min("camera_count", self.camera_count, 0)
+        if cams > _MAX_CAMERA_COUNT:
+            raise ValueError(
+                f"camera_count={self.camera_count!r} exceeds supported limit {_MAX_CAMERA_COUNT}."
+            )
         if not isinstance(self.include_onboard_sbc, bool):
             raise TypeError(
                 f"include_onboard_sbc must be a bool (got {self.include_onboard_sbc!r})."
@@ -636,9 +658,10 @@ class BatterySpec:
                 )
         for label, rail_v in (("servo_rail_v", self.servo_rail_v), ("logic_rail_v", self.logic_rail_v)):
             val = _require_finite_positive(label, rail_v)
-            if val > _MAX_BATTERY_VOLTAGE_V:
+            if val < _MIN_RAIL_VOLTAGE_V or val > _MAX_BATTERY_VOLTAGE_V:
                 raise ValueError(
-                    f"{label}={rail_v!r} V exceeds supported limit {_MAX_BATTERY_VOLTAGE_V:.1f} V."
+                    f"{label}={rail_v!r} V must be within [{_MIN_RAIL_VOLTAGE_V:.1f}, "
+                    f"{_MAX_BATTERY_VOLTAGE_V:.1f}] V."
                 )
             min_in_v = val + _MIN_BUCK_DROPOUT_V
             if v_nom < min_in_v:
@@ -826,6 +849,11 @@ def estimate_power_budget(
         ("total_load_w", total_load_w),
         ("battery_avg_power_w", battery_avg_power_w),
         ("battery_avg_current_a", battery_avg_current_a),
+        ("servo_rail_avg_current_a", servo_rail_avg_a),
+        ("servo_rail_peak_current_a", servo_rail_peak_a),
+        ("logic_rail_avg_current_a", logic_rail_avg_a),
+        ("logic_rail_peak_current_a", logic_rail_peak_a),
+        ("hub_rail_peak_current_a", hub_rail_peak_a),
         ("servo_branch_peak_current_a", servo_branch_peak_a),
         ("logic_branch_peak_current_a", logic_branch_peak_a),
         ("battery_peak_current_a", battery_peak_current_a),

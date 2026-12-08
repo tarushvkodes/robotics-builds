@@ -210,7 +210,10 @@ def clamp_pan(pan_deg: float) -> float:
     """Clamp pan angle strictly to [-60, +60] degrees; NaN/non-numeric falls back to 0.0."""
     if isinstance(pan_deg, bool) or not isinstance(pan_deg, (int, float)):
         return 0.0
-    val = float(pan_deg)
+    try:
+        val = float(pan_deg)
+    except OverflowError:
+        return PAN_MAX_DEG if pan_deg > 0 else PAN_MIN_DEG
     if math.isnan(val):
         return 0.0
     if math.isinf(val):
@@ -222,7 +225,10 @@ def clamp_tilt(tilt_deg: float) -> float:
     """Clamp tilt angle strictly to [-25, +35] degrees; NaN/non-numeric falls back to 0.0."""
     if isinstance(tilt_deg, bool) or not isinstance(tilt_deg, (int, float)):
         return 0.0
-    val = float(tilt_deg)
+    try:
+        val = float(tilt_deg)
+    except OverflowError:
+        return TILT_MAX_DEG if tilt_deg > 0 else TILT_MIN_DEG
     if math.isnan(val):
         return 0.0
     if math.isinf(val):
@@ -243,6 +249,8 @@ def _normalize_text(text: str) -> str:
     # preserve unary minus before digits, and replace remaining punctuation with spaces.
     for apos in ("\u2018", "\u2019", "\u02bc", "`"):
         lowered = lowered.replace(apos, "'")
+    # Strip thousands separators (e.g. 1,000 or 1,000,000) before normalizing decimal commas (e.g. 30,5).
+    lowered = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", lowered)
     lowered = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))", ".", lowered)
     lowered = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", lowered)
     lowered = re.sub(r"([a-z])'([a-z])", r"\1'\2", lowered)
@@ -270,7 +278,7 @@ _ANGLE_WITH_UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 _ANGLE_AFTER_DIR_RE = re.compile(
-    r"\b(?:left|right|up|upward|upwards|down|downward|downwards)\s+"
+    r"\b(?:left(?:wards?)?|right(?:wards?)?|up(?:wards?)?|down(?:wards?)?)\s+"
     r"(-?\d+(?:\.\d+)?)"
     r"(?!\s*(?:times?|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|"
     r"monitors?|screens?|feet|ft|inches?|in|cm|mm|m)\b)\b",
@@ -322,8 +330,8 @@ _NON_DIRECTIONAL_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
         (
             r"\bcenter(?:\s+(?:head|yourself|up))?\b",
             r"\brecenter\b",
-            r"\blook\s+(?:straight(?:\s+(?:ahead|forward))?(?!\s+(?:up|upward|upwards|down|downward|downwards|left|right)\b)|forward|ahead|at\s+me)\b",
-            r"\bface\s+(?:forward|front|me|straight(?!\s+(?:up|upward|upwards|down|downward|downwards|left|right)\b))\b",
+            r"\blook\s+(?:straight(?:\s+(?:ahead|forward))?(?!\s+(?:up(?:wards?)?|down(?:wards?)?|left(?:wards?)?|right(?:wards?)?)\b)|forward|ahead|at\s+me)\b",
+            r"\bface\s+(?:forward|front|me|straight(?!\s+(?:up(?:wards?)?|down(?:wards?)?|left(?:wards?)?|right(?:wards?)?)\b))\b",
             r"\breset\s+(?:head|pose|gaze)\b",
             r"\bstraight\s+ahead\b",
         ),
@@ -334,8 +342,8 @@ _MOTION_VERB_RE = re.compile(r"\b(look|turn|glance|pan|face|tilt|point|check)\b"
 _PAN_VERBS = frozenset({"look", "turn", "glance", "pan", "face", "check"})
 _TILT_VERBS = frozenset({"look", "tilt", "glance", "point", "face"})
 _DIRECTION_TOKEN_RE = re.compile(
-    r"\b(?P<left>left)|(?P<right>\bright\b)|(?P<up>\b(?:up|upward|upwards|ceiling|sky)\b)|"
-    r"(?P<down>\b(?:down|downward|downwards|desk|floor)\b)"
+    r"\b(?P<left>left(?:wards?)?)\b|\b(?P<right>right(?:wards?)?)\b|"
+    r"\b(?P<up>up(?:wards?)?|ceiling|sky)\b|\b(?P<down>down(?:wards?)?|desk|floor)\b"
 )
 _PRE_TOKEN_CONTRAST_RE = re.compile(
     r"\b(?:not|but\s+not|leave)\s+(?:to\s+)?(?:the\s+|your\s+)?$"
@@ -885,7 +893,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--interactions-per-day",
         type=_non_negative_finite_float_arg,
-        default=30.0,
+        default=None,
         help="Average daily voice interactions for --cost (default: 30).",
     )
     parser.add_argument(
@@ -896,9 +904,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.ascii and args.command is None:
+        parser.error("--ascii is only valid with --command.")
+    if args.interactions_per_day is not None and not args.cost:
+        parser.error("--interactions-per-day is only valid with --cost.")
+    if args.json_only and not (args.cost or args.demo or args.command is not None):
+        parser.error("--json requires one of --command, --demo, or --cost.")
+
     if args.cost:
         try:
-            comparison = compare_cloud_vs_local(args.interactions_per_day)
+            interactions = 30.0 if args.interactions_per_day is None else args.interactions_per_day
+            comparison = compare_cloud_vs_local(interactions)
             if args.json_only:
                 payload = {k: v.to_dict() for k, v in comparison.items()}
                 rendered = json.dumps(payload, indent=2, allow_nan=False)

@@ -1570,3 +1570,116 @@ def test_r4_carbon_svg_status_color_and_nominal_headroom_fail(tmp_path: Path) ->
     assert "nominal pack" in hdr.message
 
 
+def test_r5_svg_boundary_samples_verdict_text_and_worst_contact_state(tmp_path: Path) -> None:
+    # RB-R4-NEON-1: render_svg must enclose boundary_samples in y-axis, polyline, and _worst_per_contact_state
+    for com_x, steps in ((78.9, 120), (78.9, 5), (90.0, 5)):
+        hexapod = hs.default_hexapod(com_offset=(com_x, 0.0))
+        rep = hs.simulate_gait(hexapod, "tripod", steps=steps)
+        assert rep.min_margin_mm < 0.0
+        # _worst_per_contact_state must report the true negative boundary minimum
+        worst_states = hs._worst_per_contact_state(rep)
+        assert min(s.margin_mm for s in worst_states) == pytest.approx(rep.min_margin_mm, abs=1e-9)
+
+        svg = hs.render_svg(hexapod, rep)
+        root = ET.fromstring(svg.encode("utf-8"))
+        chart = next(el for el in root.iter(f"{SVG}g") if el.get("id") == "margin-chart")
+        frame = next(el for el in chart.findall(f"{SVG}rect"))
+        y0 = float(frame.get("y", "0"))
+        y1 = y0 + float(frame.get("height", "0"))
+        dot = next(el for el in chart.findall(f"{SVG}circle"))
+        cy = float(dot.get("cy", "-1"))
+        assert y0 - 1e-6 <= cy <= y1 + 1e-6, (com_x, steps, y0, cy, y1)
+        # Red zero-line must be present whenever min_margin < 0
+        red_lines = [
+            el for el in chart.findall(f"{SVG}line") if el.get("stroke") == hs._BAD
+        ]
+        assert len(red_lines) == 1, (com_x, steps)
+
+    # RB-OPUS-R4-5: SVG verdict text must report the actual failure cause (margin / torque / IK / CoM)
+    svg_out = tmp_path / "margin_999.svg"
+    assert hs.main(["--gait", "tripod", "--min-margin", "999", "--svg", str(svg_out)]) == 1
+    margin_svg = svg_out.read_text(encoding="utf-8")
+    assert "below the required" in margin_svg
+    assert "leaves the support polygon" not in margin_svg
+
+    torque_hex = hs.default_hexapod(com_offset=(0.0, 135.0))
+    torque_rep = hs.simulate_gait(torque_hex, "tripod")
+    assert torque_rep.stability_ok() and torque_rep.torque_status() == "FAIL"
+    torque_svg = hs.render_svg(torque_hex, torque_rep)
+    assert "servo torque over limit" in torque_svg
+    assert "leaves the support polygon" not in torque_svg
+
+
+def test_r5_high_lift_reachability_steps_invariance_and_r4_8_mutants() -> None:
+    # RB-OPUS-R4-4: high-lift (60 mm) reachability must FAIL consistently across coarse and fine --steps
+    for gait in ("wave", "tripod", "ripple"):
+        for steps in (1, 8, 24, 120):
+            rep = hs.simulate_gait(HEX, gait, steps=steps, lift_mm=60.0)
+            assert not rep.passed(), (gait, steps)
+            assert len(rep.failures) > 0, (gait, steps)
+
+    # RB-OPUS-R4-8 HEX-a & HEX-b: pin event/checkpoint min_joint_margin_deg, max_err, and targets_total
+    rep_wave_120 = hs.simulate_gait(HEX, "wave", steps=120)
+    rep_wave_1 = hs.simulate_gait(HEX, "wave", steps=1)
+    assert rep_wave_1.min_joint_margin_deg == pytest.approx(
+        rep_wave_120.min_joint_margin_deg, abs=1e-6
+    )
+    assert rep_wave_1.total_targets > 6
+    assert rep_wave_1.targets_solved == rep_wave_1.total_targets
+
+    # Tight stride near coxa limit at steps=1: event contact phase has much tighter margin than phi=0
+    rep_154_1 = hs.simulate_gait(HEX, "wave", steps=1, stride_mm=154.0, heading_deg=25.0)
+    rep_154_120 = hs.simulate_gait(HEX, "wave", steps=120, stride_mm=154.0, heading_deg=25.0)
+    assert rep_154_1.min_joint_margin_deg == pytest.approx(
+        rep_154_120.min_joint_margin_deg, abs=1e-6
+    )
+
+
+def test_r5_wire_drop_startup_surge_ground_workspace_and_steps_cap() -> None:
+    # RB-OPUS-R4-6: wire.drop must check BOTH burst AND power-up startup surge
+    base = hs.recommended_design()
+    surge_rail = hs.Rail(
+        "servo_left",
+        "25A 5V UBEC",
+        voltage_v=5.0,
+        continuous_a=15.0,
+        burst_a=25.0,
+        legs=("LF", "LM", "LR"),
+        wire_awg=14,
+        wire_one_way_m=0.6,
+    )
+    surge_design = dataclasses.replace(
+        base,
+        rails=(surge_rail, base.rails[1], base.rails[2]),
+        startup_group_servos=9,
+    )
+    rep = hs.preflight(surge_design)
+    assert rep.failed
+    drop = next(f for f in rep.by_check("wire.drop") if f.subject == "servo_left")
+    assert drop.severity == "FAIL"
+    assert "at startup" in drop.message
+    assert "below 4.8 V servo min" in drop.message
+
+    # RB-R4-NEON-7: ground_workspace validates coxa_samples >= 2 (rejecting bool), step_mm > 0, finite z
+    leg0 = HEX.legs[0]
+    for bad_samples in (0, 1, -3):
+        with pytest.raises(ValueError):
+            hs.ground_workspace(leg0, -90.0, coxa_samples=bad_samples)
+    with pytest.raises(TypeError):
+        hs.ground_workspace(leg0, -90.0, coxa_samples=True)  # type: ignore[arg-type]
+    for bad_step in (0.0, -1.0, math.nan, math.inf):
+        with pytest.raises(ValueError):
+            hs.ground_workspace(leg0, -90.0, step_mm=bad_step)
+    with pytest.raises(ValueError):
+        hs.ground_workspace(leg0, math.nan)
+
+    # RB-OPUS-R4-10 #8: --steps capped at MAX_STEPS (rejects huge values cleanly with exit 2 / ValueError)
+    with pytest.raises(ValueError):
+        hs.simulate_gait(HEX, "tripod", steps=hs.MAX_STEPS + 1)
+    for bad_steps in (str(hs.MAX_STEPS + 1), "9" * 29):
+        with pytest.raises(SystemExit) as exc:
+            hs.main(["--gait", "tripod", "--steps", bad_steps])
+        assert exc.value.code == 2
+
+
+

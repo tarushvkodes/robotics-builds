@@ -66,18 +66,29 @@ SERVOS_PER_HAND = len(FINGER_NAMES) * SERVOS_PER_FINGER  # 8
 _SCS0009_PREFIX_RE = re.compile(r"^SCS0009[-_\s]*")
 
 
+def _safe_repr(value: object) -> str:
+    """Format values safely without tripping Python's 4300-digit int->str limit."""
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
+        digits = int(value.bit_length() * 0.30103) + 1
+        return f"<int (~{digits} digits)>"
+    return repr(value)
+
+
 def _require_finite_float(
     name: str,
     value: object,
     *,
     error_cls: type[ValueError] = ValueError,
 ) -> float:
-    """Validate that ``value`` is a finite real float (rejecting bool, NaN, and +/-Inf)."""
+    """Validate that ``value`` is a finite real float (rejecting bool, NaN, +/-Inf, and int overflow)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise error_cls(f"{name} must be a finite real number, got {value!r}.")
-    fval = float(value)
+        raise error_cls(f"{name} must be a finite real number, got {_safe_repr(value)}.")
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise error_cls(f"{name} overflows IEEE-754 float: {_safe_repr(value)}.") from exc
     if not math.isfinite(fval):
-        raise error_cls(f"{name} must be a finite real number, got {value!r}.")
+        raise error_cls(f"{name} must be a finite real number, got {_safe_repr(value)}.")
     return fval
 
 
@@ -170,6 +181,97 @@ class DifferentialKinematicsParams:
                 f"servo_min_deg/servo_max_deg ({servo_min}, {servo_max}) must stay within the "
                 f"SCS0009 +/-{SCS0009_HALF_TRAVEL_DEG:g} deg (0..1023 tick) window."
             )
+        if not _feasible_uv_polygon(self, 1.0) or not _feasible_uv_polygon(self, -1.0):
+            raise ValueError(
+                f"Servo window ({servo_min}, {servo_max}) has no feasible pose inside finger "
+                f"limits flex=[{flex_min}, {flex_max}], abd=[{abd_min}, {abd_max}]."
+            )
+
+
+def _clip_polygon_halfplane(
+    poly: list[tuple[float, float]], a: float, b: float, c: float
+) -> list[tuple[float, float]]:
+    """Clip a 2D convex polygon against half-plane a*u + b*v <= c."""
+    if not poly:
+        return []
+    out: list[tuple[float, float]] = []
+    n = len(poly)
+    for i in range(n):
+        p1 = poly[i]
+        p2 = poly[(i + 1) % n]
+        d1 = a * p1[0] + b * p1[1] - c
+        d2 = a * p2[0] + b * p2[1] - c
+        in1 = d1 <= 1e-12
+        in2 = d2 <= 1e-12
+        if in1 and in2:
+            out.append(p2)
+        elif in1 and not in2:
+            t = d1 / (d1 - d2)
+            out.append((p1[0] + t * (p2[0] - p1[0]), p1[1] + t * (p2[1] - p1[1])))
+        elif not in1 and in2:
+            t = d1 / (d1 - d2)
+            out.append((p1[0] + t * (p2[0] - p1[0]), p1[1] + t * (p2[1] - p1[1])))
+            out.append(p2)
+    return out
+
+
+def _feasible_uv_polygon(
+    p: DifferentialKinematicsParams, lateral_sign: float
+) -> list[tuple[float, float]]:
+    """Vertices of the feasible (u = k_flex*flex, v = k_abd*signed_abd) convex polygon."""
+    u_min = p.k_flex * p.flex_min_deg
+    u_max = p.k_flex * p.flex_max_deg
+    if lateral_sign > 0.0:
+        v_min = p.k_abd * p.abd_min_deg
+        v_max = p.k_abd * p.abd_max_deg
+    else:
+        v_min = -p.k_abd * p.abd_max_deg
+        v_max = -p.k_abd * p.abd_min_deg
+    poly: list[tuple[float, float]] = [
+        (u_min, v_min),
+        (u_max, v_min),
+        (u_max, v_max),
+        (u_min, v_max),
+    ]
+    for a, b, c in (
+        (1.0, 1.0, p.servo_max_deg),
+        (-1.0, -1.0, -p.servo_min_deg),
+        (-1.0, 1.0, p.servo_max_deg),
+        (1.0, -1.0, -p.servo_min_deg),
+    ):
+        poly = _clip_polygon_halfplane(poly, a, b, c)
+    return poly
+
+
+def _project_pose_to_polygon(
+    flex_deg: float,
+    abd_deg: float,
+    p: DifferentialKinematicsParams,
+    lateral_sign: float,
+) -> tuple[float, float]:
+    """Return the closest feasible (flex_deg, abd_deg) inside both joint limits and servo window."""
+    uv_poly = _feasible_uv_polygon(p, lateral_sign)
+    joint_poly = [(u / p.k_flex, lateral_sign * v / p.k_abd) for u, v in uv_poly]
+    if len(joint_poly) == 1:
+        return joint_poly[0]
+    best_pt = joint_poly[0]
+    best_d2 = math.inf
+    n = len(joint_poly)
+    for i in range(n):
+        x1, y1 = joint_poly[i]
+        x2, y2 = joint_poly[(i + 1) % n]
+        dx, dy = x2 - x1, y2 - y1
+        len2 = dx * dx + dy * dy
+        if len2 <= 1e-24:
+            cx, cy = x1, y1
+        else:
+            t = max(0.0, min(1.0, ((flex_deg - x1) * dx + (abd_deg - y1) * dy) / len2))
+            cx, cy = x1 + t * dx, y1 + t * dy
+        d2 = (cx - flex_deg) ** 2 + (cy - abd_deg) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_pt = (cx, cy)
+    return best_pt
 
 
 @dataclass(frozen=True)
@@ -178,6 +280,10 @@ class FingerPose:
 
     flex_deg: float
     abd_deg: float = 0.0
+
+    def __post_init__(self) -> None:
+        _require_finite_float("flex_deg", self.flex_deg)
+        _require_finite_float("abd_deg", self.abd_deg)
 
 
 @dataclass(frozen=True)
@@ -372,21 +478,27 @@ def validate_bus_topology(
         hand_alloc = allocate_hand_ids(hand.side, hand.resolved_start_id())
         allocations[hand.side] = hand_alloc
         effective_bus = arm_bus_name if shared_physical_bus else hand.bus_name
+        shares_arm_bus = shared_physical_bus or (hand.bus_name == arm_bus_name)
         owners = bus_id_owners.setdefault(effective_bus, {})
 
         for finger, (id_a, id_b) in hand_alloc.items():
             for channel, servo_id in (("a", id_a), ("b", id_b)):
                 label = f"{hand.side}:{finger}:{channel}"
                 if servo_id in owners:
+                    hint = (
+                        f"Avoid overlapping hand IDs and SO-101 arm IDs {sorted(validated_arm_ids)} "
+                        f"on shared bus '{effective_bus}' (e.g. right=7..14 and left=15..22, "
+                        "or use a dedicated Waveshare driver board for AmazingHand)."
+                        if shares_arm_bus
+                        else "Use right=1..8 and left=9..16 for dual hands on one dedicated hand bus."
+                    )
                     raise BusCollisionError(
                         f"Servo ID collision on bus '{effective_bus}': ID {servo_id} "
-                        f"claimed by both '{owners[servo_id]}' and '{label}'. "
-                        "Use right=1..8 and left=9..16 for dual hands on one bus."
+                        f"claimed by both '{owners[servo_id]}' and '{label}'. {hint}"
                     )
                 owners[servo_id] = label
                 total_servos += 1
 
-        shares_arm_bus = shared_physical_bus or (hand.bus_name == arm_bus_name)
         if shares_arm_bus:
             hand_ids = {sid for pair in hand_alloc.values() for sid in pair}
             overlap = sorted(hand_ids.intersection(validated_arm_ids))
@@ -478,9 +590,48 @@ def finger_to_servos(
     servo_b = -(p.k_flex * flex_deg) + (p.k_abd * signed_abd)
 
     if clamp:
-        servo_a, c_a = _clamp(servo_a, p.servo_min_deg, p.servo_max_deg)
-        servo_b, c_b = _clamp(servo_b, p.servo_min_deg, p.servo_max_deg)
-        clamped = clamped or c_a or c_b
+        a_c, c_a = _clamp(servo_a, p.servo_min_deg, p.servo_max_deg)
+        b_c, c_b = _clamp(servo_b, p.servo_min_deg, p.servo_max_deg)
+        if c_a or c_b:
+            clamped = True
+            fk_flex = (a_c - b_c) / (2.0 * p.k_flex)
+            fk_abd = lateral_sign * (a_c + b_c) / (2.0 * p.k_abd)
+            if (
+                p.flex_min_deg - 1e-9 <= fk_flex <= p.flex_max_deg + 1e-9
+                and p.abd_min_deg - 1e-9 <= fk_abd <= p.abd_max_deg + 1e-9
+            ):
+                servo_a, servo_b = a_c, b_c
+            elif (
+                p.flex_min_deg <= 0.0 <= p.flex_max_deg
+                and p.abd_min_deg <= 0.0 <= p.abd_max_deg
+                and p.servo_min_deg <= 0.0 <= p.servo_max_deg
+            ):
+                # Asymmetric servo window would push FK outside finger joint limits;
+                # scale requested (flex, abd) toward neutral so both servos and joints stay in bounds.
+                scale_t = 1.0
+                for raw_s in (servo_a, servo_b):
+                    if raw_s > p.servo_max_deg:
+                        scale_t = min(scale_t, p.servo_max_deg / raw_s)
+                    elif raw_s < p.servo_min_deg:
+                        scale_t = min(scale_t, p.servo_min_deg / raw_s)
+                scale_t = max(0.0, min(1.0, scale_t))
+                servo_a, _ = _clamp(scale_t * servo_a, p.servo_min_deg, p.servo_max_deg)
+                servo_b, _ = _clamp(scale_t * servo_b, p.servo_min_deg, p.servo_max_deg)
+            else:
+                proj_flex, proj_abd = _project_pose_to_polygon(flex_deg, abd_deg, p, lateral_sign)
+                proj_signed_abd = lateral_sign * proj_abd
+                servo_a, _ = _clamp(
+                    (p.k_flex * proj_flex) + (p.k_abd * proj_signed_abd),
+                    p.servo_min_deg,
+                    p.servo_max_deg,
+                )
+                servo_b, _ = _clamp(
+                    -(p.k_flex * proj_flex) + (p.k_abd * proj_signed_abd),
+                    p.servo_min_deg,
+                    p.servo_max_deg,
+                )
+        else:
+            servo_a, servo_b = a_c, b_c
 
     return ServoPairAngles(servo_a_deg=servo_a, servo_b_deg=servo_b, clamped=clamped)
 
@@ -665,7 +816,7 @@ class SO101HandBridge:
         shared_physical_bus: bool = False,
         allow_mixed_protocol: bool = False,
     ) -> None:
-        validate_supply_voltage(bus.supply_voltage_v)
+        bus_v = validate_supply_voltage(bus.supply_voltage_v)
         self.report = validate_bus_topology(
             hands,
             arm_bus_name=arm_bus_name,
@@ -673,6 +824,13 @@ class SO101HandBridge:
             shared_physical_bus=shared_physical_bus,
             allow_mixed_protocol=allow_mixed_protocol,
         )
+        for hand in hands:
+            if not math.isclose(hand.supply_voltage_v, bus_v, abs_tol=1e-6):
+                raise RailVoltageError(
+                    f"Supply voltage mismatch for '{hand.side}' hand: HandConfig specifies "
+                    f"{_format_voltage_precise(hand.supply_voltage_v)} V, but attached bus "
+                    f"supplies {_format_voltage_precise(bus_v)} V."
+                )
         self.hands: dict[HandSide, HandConfig] = {h.side: h for h in hands}
         self.bus = bus
         self.kinematics = kinematics or DifferentialKinematicsParams()
@@ -1082,6 +1240,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.validate_bus:
             hands_mode: Literal["right", "left", "both"] = args.hands or "both"
+            if hands_mode == "right" and args.left_start_id is not None:
+                parser.error(
+                    "--left-start-id cannot be used when --hands right is selected "
+                    "(pass --hands left or --hands both)."
+                )
+            if hands_mode == "left" and args.right_start_id is not None:
+                parser.error(
+                    "--right-start-id cannot be used when --hands left is selected "
+                    "(pass --hands right or --hands both)."
+                )
             bus_name = "sts_arm_bus" if args.shared_with_so101 else "scs_hand_bus"
             hands = _build_hand_configs(
                 hands_mode,
@@ -1114,6 +1282,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         # Simulated execution for --preset or --lerobot-gripper: always enforce full bus validation
         hands_mode = args.hands or "right"
+        if hands_mode == "right" and args.left_start_id is not None:
+            parser.error(
+                "--left-start-id cannot be used when only the right hand is selected "
+                "(pass --hands left or --hands both)."
+            )
+        if hands_mode == "left" and args.right_start_id is not None:
+            parser.error(
+                "--right-start-id cannot be used when only the left hand is selected "
+                "(pass --hands right or --hands both)."
+            )
         bus_name = "sts_arm_bus" if args.shared_with_so101 else "scs_hand_bus"
         hands = _build_hand_configs(
             hands_mode,

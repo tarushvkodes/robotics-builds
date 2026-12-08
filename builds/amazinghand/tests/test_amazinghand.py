@@ -28,6 +28,7 @@ from ..tools.so101_hand_bridge import (
     allocate_hand_ids,
     compute_scs_checksum,
     deg_to_scs_ticks,
+    deg_to_scs_ticks_with_clamp,
     encode_scs_write_goal_position,
     finger_to_servos,
     scs_ticks_to_deg,
@@ -825,4 +826,125 @@ def test_r4_cli_flags_without_action_exit_2() -> None:
         check=False,
     )
     assert "12.00 V" in proc_12v.stderr or "12 V" in proc_12v.stderr
+
+
+def test_r5_asymmetric_servo_window_clamps_within_finger_joint_limits() -> None:
+    # RB-OPUS-R4-7: asymmetric servo window (-10, 150) must NOT push abduction past abd_max_deg
+    asym = DifferentialKinematicsParams(servo_min_deg=-10.0, servo_max_deg=150.0)
+    for side in ("right", "left"):
+        bus = SimulatedSCSBus(supply_voltage_v=5.0)
+        bridge = SO101HandBridge([HandConfig(side=side, start_id=1)], bus, kinematics=asym)
+        res = bridge.command_finger_targets(
+            {
+                "index": FingerPose(flex_deg=95.0, abd_deg=0.0),
+                "middle": FingerPose(flex_deg=95.0, abd_deg=20.0),
+                "ring": FingerPose(flex_deg=50.0, abd_deg=25.0),
+                "thumb": FingerPose(flex_deg=0.0, abd_deg=0.0),
+            },
+            hand_side=side,
+        )
+        assert res.any_clamped is True
+        readback = bridge.read_hand_state(hand_side=side)
+        for finger in ("index", "middle", "ring", "thumb"):
+            pose = res.finger_poses[finger]
+            assert asym.flex_min_deg - 1e-6 <= pose.flex_deg <= asym.flex_max_deg + 1e-6, (side, finger, pose)
+            assert asym.abd_min_deg - 1e-6 <= pose.abd_deg <= asym.abd_max_deg + 1e-6, (side, finger, pose)
+            rb = readback[finger]
+            assert abs(rb.abd_deg) <= asym.abd_max_deg + 0.5, (side, finger, rb)
+        for deg in res.servo_angles_deg.values():
+            assert asym.servo_min_deg - 1e-6 <= deg <= asym.servo_max_deg + 1e-6
+
+    # Positive-shifted window (10, 150) where neutral (0, 0) is outside servo window stays inside all limits
+    shifted = DifferentialKinematicsParams(servo_min_deg=10.0, servo_max_deg=150.0)
+    pair = finger_to_servos(95.0, 0.0, hand_side="right", params=shifted, clamp=True)
+    fk = servos_to_finger(pair.servo_a_deg, pair.servo_b_deg, hand_side="right", params=shifted)
+    assert shifted.servo_min_deg - 1e-6 <= pair.servo_a_deg <= shifted.servo_max_deg + 1e-6
+    assert shifted.servo_min_deg - 1e-6 <= pair.servo_b_deg <= shifted.servo_max_deg + 1e-6
+    assert shifted.flex_min_deg - 1e-6 <= fk.flex_deg <= shifted.flex_max_deg + 1e-6
+    assert shifted.abd_min_deg - 1e-6 <= fk.abd_deg <= shifted.abd_max_deg + 1e-6
+
+    # Completely infeasible servo window (40, 150) with abd_max=25 rejected at construction
+    with pytest.raises(ValueError, match="no feasible pose"):
+        DifferentialKinematicsParams(servo_min_deg=40.0, servo_max_deg=150.0)
+
+
+def test_r5_hand_bus_voltage_mismatch_overflow_hints_unused_ids_and_r4_8_mutants() -> None:
+    # RB-R4-NEON-8: mismatched HandConfig vs bus supply voltage must raise RailVoltageError
+    with pytest.raises(RailVoltageError, match="mismatch"):
+        SO101HandBridge(
+            [HandConfig(side="right", supply_voltage_v=5.0)],
+            SimulatedSCSBus(supply_voltage_v=7.4),
+        )
+
+    # RB-R4-NEON-8: FingerPose rejects non-finite values at construction
+    with pytest.raises(ValueError):
+        FingerPose(flex_deg=float("nan"), abd_deg=0.0)
+    with pytest.raises(ValueError):
+        FingerPose(flex_deg=0.0, abd_deg=float("inf"))
+
+    # RB-R4-NEON-8 & RB-OPUS-R4-10 #7: huge int 10**400 raises RailVoltageError / ValueError (no OverflowError)
+    with pytest.raises(RailVoltageError):
+        validate_supply_voltage(10**400)
+    with pytest.raises(ValueError):
+        deg_to_scs_ticks_with_clamp(10**400)
+
+    # RB-OPUS-R4-10 #7: shared-bus collision hint must not suggest right=1..8 on SO-101 arm bus
+    with pytest.raises(BusCollisionError) as exc_info:
+        validate_bus_topology(
+            [
+                HandConfig(side="right", start_id=7),
+                HandConfig(side="left", start_id=7),
+            ],
+            shared_physical_bus=True,
+            allow_mixed_protocol=True,
+        )
+    assert "right=1..8" not in str(exc_info.value)
+
+    # RB-R4-NEON-8 & RB-OPUS-R4-10 #7: unused --left-start-id / --right-start-id rejected with exit 2
+    for bad_argv in (
+        ["--hands", "right", "--left-start-id", "-5", "--validate-bus"],
+        ["--hands", "right", "--left-start-id", "9", "--validate-bus"],
+        ["--hands", "left", "--right-start-id", "1", "--validate-bus"],
+        ["--preset", "pinch", "--left-start-id", "9"],
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE_CLI_PATH), *bad_argv],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, (bad_argv, proc.stdout, proc.stderr)
+
+    # RB-OPUS-R4-10 #7: --allow-mixed-protocol documented in BUILD_GUIDE.md §6
+    guide_md = (BUILD_DIR / "BUILD_GUIDE.md").read_text(encoding="utf-8")
+    assert "--allow-mixed-protocol" in guide_md
+
+    # RB-OPUS-R4-8 AmazingHand M6: hand on bus_name="sts_arm_bus" with shared_physical_bus=False MUST fail
+    with pytest.raises(BusCollisionError):
+        validate_bus_topology(
+            [HandConfig(side="right", bus_name="sts_arm_bus", start_id=1)],
+            shared_physical_bus=False,
+        )
+    with pytest.raises(BusCollisionError):
+        validate_bus_topology(
+            [HandConfig(side="right", bus_name="sts_arm_bus", start_id=7)],
+            shared_physical_bus=False,
+            allow_mixed_protocol=False,
+        )
+
+    # RB-OPUS-R4-8 AmazingHand M11: pose_clamped alone (flex 200 -> 95, no servo clamp) sets any_clamped=True
+    bus = SimulatedSCSBus(supply_voltage_v=5.0)
+    bridge = SO101HandBridge([HandConfig(side="right", start_id=1)], bus)
+    res_pose = bridge.command_finger_targets(
+        {
+            "index": FingerPose(flex_deg=200.0, abd_deg=0.0),
+            "middle": FingerPose(flex_deg=0.0, abd_deg=0.0),
+            "ring": FingerPose(flex_deg=0.0, abd_deg=0.0),
+            "thumb": FingerPose(flex_deg=0.0, abd_deg=0.0),
+        },
+        hand_side="right",
+    )
+    assert res_pose.any_clamped is True
+    assert res_pose.finger_poses["index"].flex_deg == pytest.approx(95.0)
+
 

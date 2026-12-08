@@ -1476,3 +1476,329 @@ def test_r4_carbon_missing_servo_voltage_and_sample_manifest_exclusivity() -> No
         assert exc.value.code == 2, bad_argv
 
 
+@pytest.mark.parametrize(
+    ("row_id", "category", "item", "part_number", "expected_code"),
+    [
+        (
+            "R5-PSU-01",
+            "electronics",
+            "12V 5A DC power adapter for servo bus",
+            "PWR-12V-5A",
+            "WRONG_PSU_VOLTAGE",
+        ),
+        (
+            "R5-PSU-02",
+            "electronics",
+            "Servo Power Adapter 12V 5A (5.5x2.1mm)",
+            "ADP-12V5A",
+            "WRONG_PSU_VOLTAGE",
+        ),
+        (
+            "R5-PSU-03",
+            "electronics",
+            "12V 5A servo power supply adapter",
+            "PSU-12V",
+            "WRONG_PSU_VOLTAGE",
+        ),
+        (
+            "R5-KIT-04",
+            "electronics",
+            "Feetech STS3215-C047 12V bus servo + URT-1 controller kit",
+            "STS3215-C047-KIT",
+            "FORBIDDEN_12V_C047",
+        ),
+        (
+            "R5-PSU-05",
+            "spares",
+            "Mean Well LRS-50-12 switching supply 12V",
+            "LRS-50-12",
+            "WRONG_PSU_VOLTAGE",
+        ),
+        (
+            "R5-PSU-06",
+            "spares",
+            "12V DC wall wart (barrel 5.5x2.1)",
+            "WW-12V",
+            "WRONG_PSU_VOLTAGE",
+        ),
+    ],
+)
+def test_r5_bom_closes_all_six_realistic_12v_and_c047_kit_bypasses(
+    tmp_path: Path,
+    row_id: str,
+    category: str,
+    item: str,
+    part_number: str,
+    expected_code: str,
+) -> None:
+    # RB-OPUS-R4-2: none of the 6 realistic 12 V PSU / C047 kit BOM rows may verify clean
+    extra = [
+        row_id,
+        category,
+        item,
+        part_number,
+        "1",
+        "12.00",
+        "12.00",
+        "US Retail",
+        "https://www.amazon.com/s?k=12V+servo",
+        "3",
+        "not_ordered",
+        "",
+        "Adversarial test row",
+    ]
+    bom = _write_bom_csv(tmp_path / f"{row_id}.csv", _load_repo_bom_rows() + [extra])
+    res = subprocess.run(
+        [sys.executable, str(VERIFY_SERVOS_PATH), "--bom", str(bom)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 1, (row_id, res.stdout, res.stderr)
+    assert expected_code in res.stdout, (row_id, res.stdout)
+    assert "MISCATEGORIZED_ROW" in res.stdout, (row_id, res.stdout)
+
+    # Control: shipped BOM remains valid
+    assert vs.validate_bom_csv(BOM_PATH).ok
+
+
+def test_r5_bom_ac_mains_input_titles_and_gear_ratio_notations(tmp_path: Path) -> None:
+    # RB-R4-NEON-5: universal AC 100-240V mains input titles with DC 5V 5A output must PASS
+    for good_title in (
+        "AC 100-240V to DC 5V 5A Power Supply Adapter (5.5x2.1mm)",
+        "100-240V AC input to 5V 5A DC Power Brick",
+        "120V AC to 5VDC 5A Power Supply",
+    ):
+        rows = _load_repo_bom_rows()
+        rows[4][2] = good_title
+        rows[4][3] = "PSU-5V-5A-5521"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / "good_ac.csv", rows))
+        assert rep.ok, (good_title, rep.issues)
+
+    # AC mains input paired with DC 12V output (or bare 240V DC) must STILL fail WRONG_PSU_VOLTAGE
+    for bad_title in (
+        "AC 100-240V to DC 12V 5A Power Supply Adapter (5.5x2.1mm)",
+        "240V 5A DC Power Supply",
+    ):
+        rows = _load_repo_bom_rows()
+        rows[4][2] = bad_title
+        rows[4][3] = "PSU-BAD"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / "bad_ac.csv", rows))
+        assert not rep.ok, bad_title
+        assert any(i.code == "WRONG_PSU_VOLTAGE" for i in rep.issues), (bad_title, rep.issues)
+
+    # AC mains input only (missing DC output voltage) fails MISSING_PSU_VOLTAGE
+    rows_no_dc = _load_repo_bom_rows()
+    rows_no_dc[4][2] = "AC 100-240V 5A Power Supply"
+    rows_no_dc[4][3] = "PSU-NODC"
+    rep_no_dc = vs.validate_bom_csv(_write_bom_csv(tmp_path / "nodc.csv", rows_no_dc))
+    assert not rep_no_dc.ok
+    assert any(i.code == "MISSING_PSU_VOLTAGE" for i in rep_no_dc.issues), rep_no_dc.issues
+
+    # RB-OPUS-R4-3: reversed and decimal gear ratio notations on ACT-02 (C044 = 1/191)
+    for bad_ratio in ("345:1", "1:345.0", "345.0:1", "1:191.5"):
+        rows_r = _load_repo_bom_rows()
+        rows_r[1][2] = rows_r[1][2].replace("1/191", bad_ratio)
+        rep_r = vs.validate_bom_csv(_write_bom_csv(tmp_path / "bad_ratio.csv", rows_r))
+        assert not rep_r.ok, bad_ratio
+        assert any(i.code == "GEAR_RATIO_MISMATCH" for i in rep_r.issues), (bad_ratio, rep_r.issues)
+
+    for ok_ratio in ("191:1", "1:191.0", "191.0:1"):
+        rows_ok = _load_repo_bom_rows()
+        rows_ok[1][2] = rows_ok[1][2].replace("1/191", ok_ratio)
+        rep_ok = vs.validate_bom_csv(_write_bom_csv(tmp_path / "ok_ratio.csv", rows_ok))
+        assert rep_ok.ok, (ok_ratio, rep_ok.issues)
+
+
+def test_r5_joint_name_validation_and_lone_surrogate_text_mode(tmp_path: Path) -> None:
+    # RB-R4-NEON-2: swapped Leader J1/J2 or Follower J1/J6 joint_name must fail JOINT_NAME_MISMATCH
+    m_swap_leader = _valid_manifest()
+    m_swap_leader.pop("counts", None)
+    m_swap_leader["servos"][6]["joint_name"] = "shoulder_lift"
+    m_swap_leader["servos"][7]["joint_name"] = "shoulder_pan"
+    rep_l = vs.validate_manifest(m_swap_leader)
+    assert not rep_l.ok
+    assert sum(1 for i in rep_l.issues if i.code == "JOINT_NAME_MISMATCH") == 2
+
+    m_bad_name = _valid_manifest()
+    m_bad_name.pop("counts", None)
+    m_bad_name["servos"][0]["joint_name"] = None
+    rep_n = vs.validate_manifest(m_bad_name)
+    assert not rep_n.ok
+    assert any(i.code == "JOINT_NAME_MISMATCH" for i in rep_n.issues)
+
+    # Omitting joint_name altogether remains valid for minimal manifests
+    m_min = _valid_manifest()
+    m_min.pop("counts", None)
+    for s in m_min["servos"]:
+        s.pop("joint_name", None)
+    assert vs.validate_manifest(m_min).ok
+
+    # RB-OPUS-R4-10 #1: lone surrogate in manifest counts key must not crash text mode with UnicodeEncodeError
+    sur_path = tmp_path / "surrogate.json"
+    sur_path.write_text(
+        '{"revision":"SO-101","driver_boards":2,"power_supplies_5v":2,"psu_voltage_v":5.0,'
+        '"usb_camera":true,"counts":{"\\ud800":1,"C001":7,"C044":2,"C046":3}}',
+        encoding="utf-8",
+    )
+    for extra in ([], ["--json"]):
+        res = subprocess.run(
+            [sys.executable, str(VERIFY_SERVOS_PATH), "--manifest", str(sur_path), *extra],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 1, (extra, res.stdout, res.stderr)
+        assert "Traceback" not in res.stderr
+        assert "UnicodeEncodeError" not in res.stderr
+
+
+def test_r5_setup_script_zsh_and_failglob_plus_r4_8_mutants(tmp_path: Path) -> None:
+    # RB-R4-NEON-6: --check-env must complete cleanly under macOS zsh and bash -O failglob
+    py312_bin = tmp_path / "py312_bin"
+    py312_bin.mkdir()
+    py312_shim = py312_bin / "python3"
+    py312_shim.write_text(
+        '#!/usr/bin/env bash\nif [[ "$*" == *"SystemExit"* ]]; then exit 0; else echo "3.12.9"; fi\n',
+        encoding="utf-8",
+    )
+    py312_shim.chmod(py312_shim.stat().st_mode | stat.S_IXUSR)
+    env_312 = dict(os.environ)
+    env_312["PATH"] = f"{py312_bin}:{env_312.get('PATH', '')}"
+
+    res_fg = subprocess.run(
+        ["bash", "-O", "failglob", str(SETUP_SCRIPT_PATH), "--check-env"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env_312,
+    )
+    assert res_fg.returncode == 0, res_fg.stderr + res_fg.stdout
+    assert "Read-only check complete" in res_fg.stdout
+
+    if Path("/bin/zsh").exists():
+        res_zsh = subprocess.run(
+            ["/bin/zsh", str(SETUP_SCRIPT_PATH), "--check-env"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env_312,
+        )
+        assert res_zsh.returncode == 0, res_zsh.stderr + res_zsh.stdout
+        assert "no matches found" not in res_zsh.stderr
+        assert "Read-only check complete" in res_zsh.stdout
+
+    # RB-OPUS-R4-8 SO-101 M1/M2/M3: pin v0.5.0 default in BOTH --install and --commands
+    res_cmds = subprocess.run(
+        ["bash", str(SETUP_SCRIPT_PATH), "--commands"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_cmds.returncode == 0
+    assert 'export LEROBOT_REF="${LEROBOT_REF:-v0.5.0}"' in res_cmds.stdout
+
+    # M1 behavioral kill: --install with LEROBOT_REF unset must pass --branch=v0.5.0 to git clone
+    fake_bin = tmp_path / "install_shims"
+    fake_bin.mkdir()
+    git_log = tmp_path / "git_calls.log"
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        f'#!/usr/bin/env bash\necho "$*" >> "{git_log}"\n'
+        'dest="${@: -1}"\nmkdir -p "${dest}/.git"\n',
+        encoding="utf-8",
+    )
+    fake_git.chmod(fake_git.stat().st_mode | stat.S_IXUSR)
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_uv.chmod(fake_uv.stat().st_mode | stat.S_IXUSR)
+
+    install_env = {k: v for k, v in os.environ.items() if k != "LEROBOT_REF"}
+    install_env["PATH"] = f"{fake_bin}:{install_env.get('PATH', '')}"
+    install_env["LEROBOT_DIR"] = str(tmp_path / "fake_lerobot")
+    res_inst = subprocess.run(
+        ["bash", str(SETUP_SCRIPT_PATH), "--install"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=install_env,
+    )
+    assert res_inst.returncode == 0, res_inst.stderr + res_inst.stdout
+    assert "--branch=v0.5.0" in git_log.read_text(encoding="utf-8")
+
+    # RB-OPUS-R4-8 SO-101 M4: driver board miscategorized under spares must fail MISCATEGORIZED_ROW
+    rows_m4 = _load_repo_bom_rows()
+    rows_m4[3][1] = "spares"
+    rep_m4 = vs.validate_bom_csv(_write_bom_csv(tmp_path / "m4.csv", rows_m4))
+    assert not rep_m4.ok
+    assert any(i.code == "MISCATEGORIZED_ROW" for i in rep_m4.issues), rep_m4.issues
+
+    # RB-OPUS-R4-8 SO-101 M5: PSU without keywords (volt+amp fallback only, even on cord-named row) caught
+    rows_m5 = _load_repo_bom_rows() + [
+        [
+            "SO101-M5",
+            "spares",
+            "Generic 12V 5A Barrel Cord",
+            "MOD-12-5",
+            "1",
+            "8.00",
+            "8.00",
+            "US Retail",
+            "https://example.com/mod",
+            "3",
+            "not_ordered",
+            "",
+            "M5 fallback test",
+        ]
+    ]
+    rep_m5 = vs.validate_bom_csv(_write_bom_csv(tmp_path / "m5.csv", rows_m5))
+    assert not rep_m5.ok
+    m5_codes = {i.code for i in rep_m5.issues}
+    assert "MISCATEGORIZED_ROW" in m5_codes and "WRONG_PSU_VOLTAGE" in m5_codes, m5_codes
+
+    # RB-OPUS-R4-8 SO-101 M6: generic 'servo' word fallback without STS3215/C-code caught
+    rows_m6 = _load_repo_bom_rows() + [
+        [
+            "SO101-M6",
+            "spares",
+            "Generic 7.4V Bus Servo",
+            "GEN-SRV-1",
+            "1",
+            "15.00",
+            "15.00",
+            "US Retail",
+            "https://example.com/srv",
+            "3",
+            "not_ordered",
+            "",
+            "M6 fallback test",
+        ]
+    ]
+    rep_m6 = vs.validate_bom_csv(_write_bom_csv(tmp_path / "m6.csv", rows_m6))
+    assert not rep_m6.ok
+    assert any(i.code == "MISCATEGORIZED_ROW" for i in rep_m6.issues), rep_m6.issues
+
+    # RB-OPUS-R4-8 SO-101 M13: _SERVO_CONTENT_RE match without bare 'servo' word or C-code caught
+    rows_m13 = _load_repo_bom_rows() + [
+        [
+            "SO101-M13",
+            "spares",
+            "Feetech STS3215 7.4V Rotary Actuator",
+            "STS3215",
+            "1",
+            "20.00",
+            "20.00",
+            "US Retail",
+            "https://example.com/sts",
+            "3",
+            "not_ordered",
+            "",
+            "M13 content regex test",
+        ]
+    ]
+    rep_m13 = vs.validate_bom_csv(_write_bom_csv(tmp_path / "m13.csv", rows_m13))
+    assert not rep_m13.ok
+    assert any(i.code == "MISCATEGORIZED_ROW" for i in rep_m13.issues), rep_m13.issues
+
+
+

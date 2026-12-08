@@ -72,6 +72,8 @@ BODY_MASS_KG = 2.0  # mass budget estimate (guide, "Mass budget")
 DEFAULT_STRIDE_MM = 60.0
 DEFAULT_LIFT_MM = 30.0
 DEFAULT_STEPS = 120
+MAX_STEPS = 10_000
+SWING_CHECK_SUBDIVISIONS = 20
 
 LEG_ORDER: tuple[str, ...] = ("LF", "LM", "LR", "RF", "RM", "RR")
 JOINTS: tuple[str, ...] = ("coxa", "femur", "tibia")
@@ -200,6 +202,15 @@ def _positive_int_arg(raw: str) -> int:
         raise argparse.ArgumentTypeError(f"invalid integer value: {raw!r}") from exc
     if val < 1:
         raise argparse.ArgumentTypeError(f"value must be >= 1, got {raw!r}")
+    return val
+
+
+def _steps_arg(raw: str) -> int:
+    val = _positive_int_arg(raw)
+    if val > MAX_STEPS:
+        raise argparse.ArgumentTypeError(
+            f"steps must be in [1, {MAX_STEPS}], got {_safe_repr(val)}"
+        )
     return val
 
 
@@ -621,6 +632,9 @@ def ground_workspace(
 
     Each boundary point is found with the real IK (joint limits + singularity guards).
     """
+    _require_finite("z", z)
+    _require_int_min("coxa_samples", coxa_samples, 2)
+    _require_positive("step_mm", step_mm)
     lo, hi = leg.limits.bounds()["coxa"]
     outer: list[tuple[float, float]] = []
     inner: list[tuple[float, float]] = []
@@ -1040,6 +1054,7 @@ class PhaseSample:
     loads_n: Mapping[str, float]
     femur_torque_nm: Mapping[str, float]
     tibia_torque_nm: Mapping[str, float]
+    left_limit: bool = False
 
 
 def _finite_or_none(value: float) -> float | None:
@@ -1251,6 +1266,8 @@ def _evaluate_phase_sample(
     phase_val: float,
     targets: dict[str, FootTarget],
     com: tuple[float, float],
+    *,
+    left_limit: bool = False,
 ) -> tuple[PhaseSample, list[str], int, float, tuple[float, str]]:
     angles: dict[str, JointAngles] = {}
     failures: list[str] = []
@@ -1294,6 +1311,7 @@ def _evaluate_phase_sample(
         loads_n=loads,
         femur_torque_nm=femur_tau,
         tibia_torque_nm=tibia_tau,
+        left_limit=left_limit,
     )
     return sample, failures, solved, max_err, joint_margin
 
@@ -1309,7 +1327,7 @@ def simulate_gait(
     servo: ServoModel = MG996R,
 ) -> GaitReport:
     """Run one gait cycle at ``steps`` evenly spaced phases plus exact contact-event limits."""
-    _require_int_min("steps", steps, 1)
+    _require_int_range("steps", steps, 1, MAX_STEPS)
     _require_non_negative("stride_mm", stride_mm)
     _require_positive("lift_mm", lift_mm)
     _require_finite("heading_deg", heading_deg)
@@ -1370,7 +1388,7 @@ def simulate_gait(
         )
         left_phase = float(event_phi) if event_phi > 0 else 1.0
         l_sample, l_fail, _, l_err, l_jm = _evaluate_phase_sample(
-            hexapod, left_phase, left_targets, com
+            hexapod, left_phase, left_targets, com, left_limit=True
         )
         boundary_samples.append(l_sample)
         max_err = max(max_err, l_err)
@@ -1384,6 +1402,31 @@ def simulate_gait(
             for msg in l_fail:
                 if not any(f": {leg_name}:" in msg for leg_name in r_failed_legs):
                     failures.append(msg)
+
+    # Interior swing (including apex p=0.5 and high-lift tibia folds) and mid-stance checkpoints,
+    # evaluated whenever not already on the --steps grid so reachability and joint margins cannot
+    # silently change at coarse --steps.
+    event_set = set(event_phases)
+    interior_phases: set[Fraction] = set()
+    for leg in hexapod.legs:
+        lift_phi = g.swing_start[leg.name]
+        for q in range(1, SWING_CHECK_SUBDIVISIONS):
+            interior_phases.add((lift_phi + Fraction(q, SWING_CHECK_SUBDIVISIONS) * g.swing_fraction) % 1)
+        interior_phases.add((lift_phi + g.swing_fraction + g.duty_factor / 2) % 1)
+    for chk_phi in sorted(interior_phases - event_set - grid_phases):
+        chk_targets = foot_targets(
+            hexapod, g, chk_phi, stride_mm=stride_mm, lift_mm=lift_mm, heading_deg=heading_deg
+        )
+        c_sample, c_fail, c_solved, c_err, c_jm = _evaluate_phase_sample(
+            hexapod, float(chk_phi), chk_targets, com
+        )
+        boundary_samples.append(c_sample)
+        failures.extend(c_fail)
+        solved += c_solved
+        targets_total += len(hexapod.legs)
+        max_err = max(max_err, c_err)
+        if c_jm[0] < joint_margin[0]:
+            joint_margin = c_jm
 
     return GaitReport(
         gait=g.name,
@@ -2013,12 +2056,14 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
                 all_stall, rail.burst_a, "A")
 
         r_loop = 2.0 * rail.wire_one_way_m * awg_resistance_ohm_per_m(rail.wire_awg)
-        drop_burst, drop_cont = burst * r_loop, cont * r_loop
-        v_at_load = rail.voltage_v - drop_burst
+        peak_wire_a = max(burst, startup)
+        drop_burst, drop_startup, drop_cont = burst * r_loop, startup * r_loop, cont * r_loop
+        drop_peak = peak_wire_a * r_loop
+        v_at_load = rail.voltage_v - drop_peak
         servo_brown = bool(n) and v_at_load < servo.min_v
         logic_brown = rail.feeds_logic and v_at_load < LOGIC_MIN_V
         brown = servo_brown or logic_brown
-        if brown or drop_burst > WIRE_DROP_FAIL_FRACTION * rail.voltage_v:
+        if brown or drop_peak > WIRE_DROP_FAIL_FRACTION * rail.voltage_v:
             sev = "FAIL"
         elif drop_cont > WIRE_DROP_WARN_FRACTION * rail.voltage_v:
             sev = "WARN"
@@ -2035,8 +2080,9 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
         add("wire.drop", rail.name, sev,
             f"{rail.wire_awg} AWG x {rail.wire_one_way_m:g} m (loop {r_loop * 1000:.1f} mOhm): "
             f"{drop_burst:.3f} V at burst ({drop_burst / rail.voltage_v:.1%}), "
+            f"{drop_startup:.3f} V at startup ({drop_startup / rail.voltage_v:.1%}), "
             f"{drop_cont:.3f} V continuous; {v_at_load:.2f} V at the load{brown_note}",
-            drop_burst, WIRE_DROP_FAIL_FRACTION * rail.voltage_v, "V")
+            drop_peak, WIRE_DROP_FAIL_FRACTION * rail.voltage_v, "V")
 
         amp = chassis_ampacity_a(rail.wire_awg)
         sev = "FAIL" if cont > amp else "WARN" if burst > amp else "PASS"
@@ -2230,9 +2276,13 @@ def _el(parent: ET.Element, tag: str, text: str | None = None, **attrs: Any) -> 
 def _worst_per_contact_state(report: GaitReport) -> list[PhaseSample]:
     """Lowest-margin sample of every distinct set of grounded feet, in phase order."""
     worst: dict[tuple[str, ...], PhaseSample] = {}
-    for s in report.samples:
+    for s in report.all_samples:
         current = worst.get(s.contacts)
-        if current is None or s.margin_mm < current.margin_mm:
+        if (
+            current is None
+            or s.margin_mm < current.margin_mm - 1e-12
+            or (abs(s.margin_mm - current.margin_mm) <= 1e-12 and s.phase < current.phase)
+        ):
             worst[s.contacts] = s
     return sorted(worst.values(), key=lambda s: s.phase)
 
@@ -2274,7 +2324,7 @@ def render_svg(hexapod: Hexapod, report: GaitReport, required_margin_mm: float =
     pts: list[tuple[float, float]] = list(body)
     for poly in workspaces.values():
         pts.extend(poly)
-    for s in report.samples:
+    for s in report.all_samples:
         pts.extend((p.x, p.y) for p in s.feet.values())
     pad = 16.0
     u_min = min(-p[1] for p in pts) - pad
@@ -2328,10 +2378,26 @@ def render_svg(hexapod: Hexapod, report: GaitReport, required_margin_mm: float =
         f"{hexapod.stance_height:g} mm; stride {report.stride_mm:g} mm; duty factor "
         f"{report.duty_factor:.3f}; {report.steps} phase steps",
         x=side, y=48, font_size=12, fill=_MUTED)
-    verdict = (
-        "CoM strictly inside the support polygon at every step"
-        if ok else "CoM leaves the support polygon or IK fails: not statically stable"
-    )
+    if ok:
+        verdict = "CoM strictly inside the support polygon at every step"
+    else:
+        reasons: list[str] = []
+        if report.failures:
+            first_fail = report.failures[0]
+            phi_part = first_fail.split(":", 1)[0] if first_fail.startswith("phi=") else "cycle"
+            reasons.append(f"IK fails at {phi_part} ({len(report.failures)} target failure(s))")
+        if not math.isfinite(report.min_margin_mm) or report.min_margin_mm <= 0.0:
+            reasons.append("CoM leaves the support polygon: not statically stable")
+        elif required_margin_mm > 0.0 and report.min_margin_mm <= required_margin_mm:
+            reasons.append(
+                f"margin {report.min_margin_mm:.1f} mm is below the required {required_margin_mm:g} mm"
+            )
+        if report.torque_status() == "FAIL":
+            femur_frac = report.peak_torque("femur")[2]
+            tibia_frac = report.peak_torque("tibia")[2]
+            worst_pct = max(femur_frac, tibia_frac) * 100.0
+            reasons.append(f"servo torque over limit ({worst_pct:.0f}% stall)")
+        verdict = "; ".join(reasons) if reasons else "gait check failed"
     _el(root, "text",
         f"Minimum static stability margin {best.margin_mm:.1f} mm at phi = {best.phase:.3f} "
         f"(grounded {', '.join(best.contacts)}); {verdict}",
@@ -2420,7 +2486,7 @@ def render_svg(hexapod: Hexapod, report: GaitReport, required_margin_mm: float =
     chart = _el(root, "g", id="margin-chart")
     x0, x1 = side + 46.0, width - side
     y0, y1 = chart_top, chart_top + chart_h
-    finite = [m for m in report.margins if math.isfinite(m)]
+    finite = [s.margin_mm for s in report.all_samples if math.isfinite(s.margin_mm)]
     ticks = _nice_ticks(min(0.0, min(finite, default=0.0)), max(finite, default=1.0))
     lo, hi = ticks[0], ticks[-1]
 
@@ -2443,8 +2509,24 @@ def render_svg(hexapod: Hexapod, report: GaitReport, required_margin_mm: float =
     if lo < 0.0:
         _, zy = cpx(0.0, 0.0)
         _el(chart, "line", x1=x0, y1=zy, x2=x1, y2=zy, stroke=_BAD, stroke_width=1)
-    series = [(s.phase, s.margin_mm) for s in report.samples]
-    series.append((1.0, report.samples[0].margin_mm))
+    ordered_samples = sorted(
+        report.all_samples,
+        key=lambda s: (s.phase, 0 if s.left_limit else 1),
+    )
+    series: list[tuple[float, float]] = []
+    for s in ordered_samples:
+        if (
+            series
+            and math.isclose(series[-1][0], s.phase, abs_tol=1e-12)
+            and (
+                (math.isnan(series[-1][1]) and math.isnan(s.margin_mm))
+                or math.isclose(series[-1][1], s.margin_mm, abs_tol=1e-12)
+            )
+        ):
+            continue
+        series.append((s.phase, s.margin_mm))
+    if not series or series[-1][0] < 1.0 - 1e-12:
+        series.append((1.0, report.samples[0].margin_mm))
     _el(chart, "polyline",
         points=" ".join(f"{_num(cpx(p, m)[0])},{_num(cpx(p, m)[1])}" for p, m in series),
         fill="none", stroke=state, stroke_width=2, stroke_linejoin="round")
@@ -2497,8 +2579,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--gait", choices=[*GAITS, "all"],
                    help="simulate a gait cycle (default: tripod when nothing else is asked)")
-    p.add_argument("--steps", type=_positive_int_arg, default=DEFAULT_STEPS,
-                   help="phase steps per cycle (>= 1)")
+    p.add_argument("--steps", type=_steps_arg, default=DEFAULT_STEPS,
+                   help=f"phase steps per cycle (1..{MAX_STEPS})")
     p.add_argument("--stride", type=_non_negative_float_arg, default=DEFAULT_STRIDE_MM,
                    help="stride length, mm (>= 0)")
     p.add_argument("--lift", type=_positive_float_arg, default=DEFAULT_LIFT_MM,
