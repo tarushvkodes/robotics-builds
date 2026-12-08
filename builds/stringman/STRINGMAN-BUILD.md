@@ -209,11 +209,11 @@ Order dates and gates are in [ORDER_SCHEDULE.md](ORDER_SCHEDULE.md). Every date 
 | Dec 15 | Fallback gate for long-lead lines | Any AliExpress line with no tracking movement gets a US-stock substitute |
 | Dec 17–19 | Build window opens; site survey; rerun the calculator with the measured room | A room passes the survey |
 | By Dec 19 | Printer route decided: the Bambu H2D application reply, a makerspace, or a print service | Prints scheduled |
-| Dec 18–23 | Flash microSDs, boot the Pis, test cameras, install host software; print anchors, spools and gripper parts | All three Pis reachable on Wi-Fi, cameras capture |
-| About Dec 22 | Motors arrive (estimate); bench-spin each DM-H6215 | All four motors turn under software control |
+| Dec 18–23 | Flash microSDs, boot the Pis, test the two anchor cameras (Pi 3A+ boards), install host software; print anchors, spools and gripper parts | All three Pis reachable on Wi-Fi; both anchor cameras capture (gripper Wide camera waits for the 22-pin ribbon in SM-14) |
+| About Dec 22 | Motors arrive (estimate); inspect DM-H6215 units and verify fit against PETG anchor prints | All four motors received and mechanically checked (powered bench-spin waits for the 24 V 5 A supplies in SM-07 around Dec 29–30 unless a US-stock bench supply is on hand) |
 | Dec 24–26 | Holiday buffer | |
-| About Dec 29–30 | AliExpress lines arrive (estimate) | Contents match the BOM ids |
-| Dec 30 – Jan 2 | Assemble anchors and gripper; bench bring-up | Bench checklist passes |
+| About Dec 29–30 | AliExpress lines arrive (estimate: SM-07 supplies, SM-09–11 sensors/ring, SM-14 hardware + 22-pin ribbon) | Contents match the BOM ids |
+| Dec 30 – Jan 2 | Bench-spin all four DM-H6215 motors on the 24 V 5 A supplies (SM-07), test gripper Wide camera on the 22-pin ribbon (SM-14), assemble anchors and gripper; full bench bring-up | All four motors turn under software control; gripper Wide camera captures; bench checklist passes |
 | Jan 2–3 | Install (about 1 hour) and calibrate (about 30 minutes) | Commissioning go/no-go passes |
 | Jan 3–9 | Teleop practice, about 50 demonstrations, LeRobot training, MCP trial | |
 | Jan 10–11 | Buffer; leave installed or take down before Jan 11 | |
@@ -225,7 +225,7 @@ Order dates and gates are in [ORDER_SCHEDULE.md](ORDER_SCHEDULE.md). Every date 
 - Before the break, slice everything and write down total filament grams and print hours. One 1 kg spool is budgeted (SM-13). If the slicer reports more than about 900 g, buy a second spool.
 - The BOM marks the PETG spool as shared with the xlerobot and tk1 builds. If those builds draw from it, buy a dedicated spool for this one.
 - Printer access in Virginia is not confirmed. The reply to the Bambu H2D application is due around Dec 19. The backups are a local makerspace or an online print service; ask for PETG explicitly and allow extra shipping days.
-- If the live BOM lists any printed part that is not PETG (for example a resin finger gear in a Tough 1000 class resin), that part is outside the $634.05 and needs a print service.
+- If the live BOM lists any printed part that is not PETG (for example a resin finger gear in a Tough 1000 class resin), that part is outside the $631.05 repo BOM and needs a print service.
 - Print the anchors and spools first, then the gripper body.
 
 ## Bench bring-up
@@ -348,15 +348,15 @@ In this room the published 2.2 kg payload is statically safe on 84% of the floor
 How to read the plan:
 
 - **Color** shows the peak line tension in each cell under the best tension split.
-- **Red** cells exceed the 28 N brake.
-- **Hatched** cells are slack.
+- **Red** cells exceed the 28 N brake (including near-wall cells where no non-negative tension split stays at or below 28 N).
+- **Hatched** cells are slack-only (peak tension stays at or below the 28 N brake, but at least one line falls under the minimum tension).
 - **The section** cuts through the room center. It shows the band near the anchor plane where tension passes 28 N, and it marks the highest safe hub.
 
 ### Why slack cells exist
 
 All four lines pull upward on the hub, so none of them can pull against another: raising the tension in one line lowers it in another. Near a wall, with a light load, the lines to the far corners carry almost nothing.
 
-The robot can still reach those cells, but a nearly loose line positions the hub less reliably. Adding payload pulls more of the room into the safe band; in the example room the safe share at floor reach goes from 34% bare to 84% with 2.2 kg. Use `--min-tension` to test how sensitive the plan is to the slack threshold.
+The robot can still reach slack-only cells (peak tension stays at or below the 28 N brake), but a nearly loose line positions the hub less reliably; cells where every non-negative split exceeds 28 N are marked red (over brake) and are unreachable. Adding payload pulls more of the room into the safe band; in the example room the safe share at floor reach goes from 34% bare to 84% with 2.2 kg. Use `--min-tension` to test how sensitive the plan is to the slack threshold.
 
 ### Model limits
 
@@ -376,7 +376,7 @@ Check these items on neufangled.com/bom at checkout:
 - **Power-line length.** Check the length supplied in the $55 set against the calculator's minimum for the surveyed room.
 - **Foxtech price.** Confirm it is still $61 per DM-H6215.
 - **Remainder lines.** Get real prices for SM-09 to SM-14, which replace the $58.25 allocation.
-- **Non-PETG parts.** Check for any printed part in another material (such as a resin finger gear). Such parts are outside the $634.05.
+- **Non-PETG parts.** Check for any printed part in another material (such as a resin finger gear). Such parts are outside the $631.05 repo BOM.
 
 ## Risks
 

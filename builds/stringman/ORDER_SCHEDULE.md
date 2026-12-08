@@ -19,14 +19,15 @@ The chain below runs backward from the end of the break. All dates are estimates
 | Jan 11 (Mon) | Break ends; robot left installed or taken down | Everything below |
 | Jan 3–9 | Teleop, about 50 demonstrations, LeRobot training, MCP trial | A commissioned robot |
 | Jan 2–3 | Install (about 1 hour), calibrate (about 30 minutes), go/no-go, payload ladder | Assembled anchors and gripper; a room that passed the survey |
-| Dec 30 – Jan 2 | Assemble anchors and gripper; bench bring-up | Motors, supplies, hardware, servos, slip ring, sensors, prints |
-| About Dec 29–30 | AliExpress lines arrive (21-day estimate from a Dec 8–9 order) | Wave 0 |
-| About Dec 22–23 | Foxtech motors arrive (14-day estimate) | Wave 0 |
+| Dec 30 – Jan 2 | Bench-spin DM-H6215 motors on SM-07 supplies, test gripper Wide camera on SM-14 22-pin ribbon, assemble anchors and gripper; bench bring-up | Motors, supplies, hardware, servos, slip ring, sensors, prints |
+| About Dec 29–30 | AliExpress lines arrive (21-day estimate from a Dec 8–9 order: SM-07, SM-09, SM-10, SM-11, SM-14) | Wave 0 |
+| About Dec 22–23 | Foxtech motors arrive (14-day estimate; mechanical fit check — powered bench-spin waits for SM-07) | Wave 0 |
+| About Dec 18–19 | Seeed STS3215-C001 gripper servos arrive (10-day estimate: SM-06) | Wave 0 |
 | About Dec 15–16 | Neufangled PCBs and wires set arrives (7-day estimate) | Wave 0 |
 | About Dec 15–19 | Wave 1 parts arrive (3–5 day estimates from a Dec 12–14 order) | Wave 1 |
 | Dec 18–23 | PETG prints | Wave 1 PETG and a printer route decided by about Dec 19 |
 
-That leaves about a week between the estimated AliExpress arrival and the end of the break. Any slip past about Jan 3 comes straight out of the demonstration time, so the gates below act early.
+That leaves about 12–13 days (Dec 29–30 to Jan 11) between the estimated AliExpress arrival and the end of the break. Any slip past about Jan 3 comes straight out of the demonstration time, so the gates below act early.
 
 | Date | Gate | If it fails |
 |---|---|---|
@@ -44,7 +45,7 @@ These lines have the longest estimated leads or gate the bench work. Order all o
 |---|---|---|---|---|---|---|
 | SM-01 | 4x Damiao DM-H6215 hub motors | Foxtech (official BOM link) | $244.00 | 14 days | About Dec 22–23 | Use the BOM's Foxtech link: $61 each, not about $91 singly |
 | SM-02 | Neufangled custom PCBs and twisted power-line wires set | Neufangled Robotics | $55.00 | 7 days | About Dec 15–16 | Arpeggio revision; the pilot boards had a BNO085 IMU |
-| SM-06 | 2x Feetech STS3215-C001 servos (7.4 V, 1/345) | AliExpress / Seeed Studio (BOM listing) | $40.00 | 21 days | About Dec 29–30 | 7.4 V 1/345 C001 (7.5 V rail in `gripper_hat.kicad_sch`; NEVER 12 V C047) |
+| SM-06 | 2x Feetech STS3215-C001 servos (7.4 V, 1/345) | Seeed Studio | $40.00 | 10 days | About Dec 18–19 | 7.4 V 1/345 C001 (7.5 V rail in `gripper_hat.kicad_sch`; NEVER 12 V C047) |
 | SM-07 | 2x 24 V 5 A supplies | AliExpress (BOM listing) | $39.40 | 21 days | About Dec 29–30 | 24 V, never 12 V; US plug |
 | SM-09 | Slip ring, 2 circuits, 5 A | AliExpress (BOM listing) | $8.00 | 21 days | About Dec 29–30 | The BOM's exact ring |
 | SM-10 | VL53L1X rangefinder module | AliExpress (BOM listing) | $5.50 | 21 days | About Dec 29–30 | VL53L1X, not VL53L0X |

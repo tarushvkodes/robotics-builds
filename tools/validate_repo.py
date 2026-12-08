@@ -84,7 +84,8 @@ ATX_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
 SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 BLOCK_START_RE = re.compile(r"^ {0,3}(?:[-+*][ \t]|\d{1,9}[.)][ \t]|#|>|\||`{3}|~{3}|<)")
 CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
-REF_DEF_RE = re.compile(r"^ {0,3}\[[^\]]+\]:[ \t]*(<[^>]*>|\S+)")
+REF_DEF_RE = re.compile(r"^ {0,3}\[([^\]]+)\]:[ \t]*(<[^>]*>|\S+)")
+REF_USE_RE = re.compile(r"!?\[([^\]]*)\]\[([^\]]*)\](?!\()")
 MD_HTML_REF_RE = re.compile(r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
 MD_ID_RE = re.compile(r"""\b(?:id|name)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
 COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -506,9 +507,14 @@ class Validator:
         self.stats["bom_files"] = sum(
             1 for b in builds for path in b.directory.glob("bom*.csv") if path.is_file()
         )
-        self.stats["bom_rows"] = sum(len(b.rows) for b in builds)
-        self.stats["high_risk_rows"] = sum(1 for b in builds for row in b.rows if row.high_risk)
-        self.stats["carryover_rows"] = sum(len(b.carryovers) for b in builds)
+        all_rows = [
+            row
+            for b in builds
+            for row in (b.rows + [r for _, extra_rows in b.extra_boms for r in extra_rows])
+        ]
+        self.stats["bom_rows"] = len(all_rows)
+        self.stats["high_risk_rows"] = sum(1 for row in all_rows if row.high_risk)
+        self.stats["carryover_rows"] = sum(1 for row in all_rows if row.is_carryover)
 
         plan = op.build_plan(builds, today=op.DEFAULT_DEADLINE) if builds else None
         self.check_builds(builds)
@@ -573,62 +579,91 @@ class Validator:
 
     def check_refs(self, builds: Sequence[bs.Build], plan: op.Plan | None) -> None:
         loaded = {b.slug for b in builds}
+        by_slug = {b.slug: b for b in builds}
         known = loaded | set(bs.CATALOG_BY_SLUG)
+
+        def _check_row_refs(build: bs.Build, row: bs.BomRow, *, check_extra_carry: bool) -> None:
+            for token in row.shared_with:
+                if token in bs.PORTFOLIO_IDS or token in IGNORED_REFS:
+                    continue
+                resolved = bs.resolve_ref(token, known)
+                if resolved is None:
+                    self.warn(
+                        "refs",
+                        row.source,
+                        row.line,
+                        f"{row.id}: shared_with names {token!r}, which is neither a build "
+                        f"nor a portfolio project ({', '.join(sorted(bs.PORTFOLIO_IDS))})",
+                    )
+                elif resolved == build.slug:
+                    self.error(
+                        "refs",
+                        row.source,
+                        row.line,
+                        f"{row.id}: shared_with references its own build {build.slug!r}",
+                    )
+            if not row.is_carryover:
+                return
+            token = row.carry_source
+            if not token:
+                self.error(
+                    "refs",
+                    row.source,
+                    row.line,
+                    f"{row.id}: carry-over row names no source; use status "
+                    "reused_from_<build> or fill shared_with",
+                )
+                return
+            source = bs.resolve_ref(token, known)
+            if source is None:
+                self.error(
+                    "refs",
+                    row.source,
+                    row.line,
+                    f"{row.id}: carry-over source {token!r} is not a build in this repository",
+                )
+            elif source == build.slug:
+                self.error(
+                    "refs", row.source, row.line, f"{row.id}: a build cannot reuse its own part"
+                )
+            elif source not in loaded:
+                if self.allow_empty:
+                    self.stats["refs_skipped"] += 1
+                else:
+                    self.error(
+                        "refs",
+                        row.source,
+                        row.line,
+                        f"{row.id}: carry-over source build {source} is not in builds/",
+                    )
+            elif check_extra_carry:
+                method, match, _value = op.match_carryover(row, by_slug[source])
+                if method == "no match":
+                    self.warn(
+                        "refs",
+                        row.source,
+                        row.line,
+                        f"{row.id}: no line in {source}/bom.csv matches this carry-over "
+                        "(by part number, URL, category or name); standalone cost counts it as $0",
+                    )
+                elif method != "whole build" and match is not None:
+                    carry_pn = op._part_key(row.part_number)
+                    match_pn = op._part_key(match.part_number)
+                    if carry_pn and match_pn and carry_pn != match_pn:
+                        self.error(
+                            "refs",
+                            row.source,
+                            row.line,
+                            f"{row.id}: carry-over part_number {row.part_number!r} "
+                            f"does not match {source} {match.id} ({match.part_number!r})",
+                        )
+
         for build in builds:
             for row in build.rows:
-                for token in row.shared_with:
-                    if token in bs.PORTFOLIO_IDS or token in IGNORED_REFS:
-                        continue
-                    resolved = bs.resolve_ref(token, known)
-                    if resolved is None:
-                        self.warn(
-                            "refs",
-                            row.source,
-                            row.line,
-                            f"{row.id}: shared_with names {token!r}, which is neither a build "
-                            f"nor a portfolio project ({', '.join(sorted(bs.PORTFOLIO_IDS))})",
-                        )
-                    elif resolved == build.slug:
-                        self.error(
-                            "refs",
-                            row.source,
-                            row.line,
-                            f"{row.id}: shared_with references its own build {build.slug!r}",
-                        )
-                if not row.is_carryover:
-                    continue
-                token = row.carry_source
-                if not token:
-                    self.error(
-                        "refs",
-                        row.source,
-                        row.line,
-                        f"{row.id}: carry-over row names no source; use status "
-                        "reused_from_<build> or fill shared_with",
-                    )
-                    continue
-                source = bs.resolve_ref(token, known)
-                if source is None:
-                    self.error(
-                        "refs",
-                        row.source,
-                        row.line,
-                        f"{row.id}: carry-over source {token!r} is not a build in this repository",
-                    )
-                elif source == build.slug:
-                    self.error(
-                        "refs", row.source, row.line, f"{row.id}: a build cannot reuse its own part"
-                    )
-                elif source not in loaded:
-                    if self.allow_empty:
-                        self.stats["refs_skipped"] += 1
-                    else:
-                        self.error(
-                            "refs",
-                            row.source,
-                            row.line,
-                            f"{row.id}: carry-over source build {source} is not in builds/",
-                        )
+                _check_row_refs(build, row, check_extra_carry=False)
+            for _extra_path, extra_rows in build.extra_boms:
+                for row in extra_rows:
+                    _check_row_refs(build, row, check_extra_carry=True)
         if plan is None:
             return
         for carry in plan.carryovers:
@@ -656,17 +691,63 @@ class Validator:
                         f"does not match {carry.source} {carry.match.id} "
                         f"({carry.match.part_number!r})",
                     )
-        for line in plan.cart:
-            if len(set(line.units.values())) > 1:
-                listed = ", ".join(
-                    f"${bs.money(unit)} in {slug}" for slug, unit in line.units.items()
+        # Unit-price & lead-time consistency across primary BOMs (including intra-BOM multi-row SKUs)
+        primary_units: dict[str, list[tuple[str, str, str, Decimal]]] = {}
+        for build in builds:
+            for row in build.purchases:
+                primary_units.setdefault(op.cart_key(row), []).append(
+                    (row.source, row.build, row.id, row.unit_usd)
                 )
-                first_slug = next(iter(line.units))
+        for line in plan.cart:
+            if len(line.distinct_units) > 1:
+                listed = ", ".join(
+                    f"${bs.money(unit)} in {slug} ({row_id})"
+                    for slug, row_id, unit in line.unit_entries
+                )
+                first_slug = line.unit_entries[0][0]
                 self.error(
                     "price",
                     f"builds/{first_slug}/bom.csv",
                     None,
                     f"cross-BOM unit_usd conflict on {line.key}: {listed}",
+                )
+            if len(line.distinct_leads) > 1:
+                listed = ", ".join(
+                    f"{lead} d via {vendor} ({slug} {row_id})"
+                    for slug, row_id, vendor, lead in line.lead_entries
+                )
+                first_slug = line.lead_entries[0][0]
+                self.warn(
+                    "refs",
+                    f"builds/{first_slug}/bom.csv",
+                    None,
+                    f"lead-time conflict on {line.key}: {listed}",
+                )
+        # Unit-price consistency for extra BOMs (e.g. builds/amazinghand/bom_pair.csv)
+        extra_units: dict[str, list[tuple[str, int, str, str, Decimal]]] = {}
+        for build in builds:
+            for _extra_path, extra_rows in build.extra_boms:
+                for row in extra_rows:
+                    if row.is_carryover:
+                        continue
+                    key = op.cart_key(row)
+                    extra_units.setdefault(key, []).append(
+                        (row.source, row.line, row.build, row.id, row.unit_usd)
+                    )
+        for key, entries in extra_units.items():
+            combined: list[tuple[str, int | None, str, str, Decimal]] = [
+                (src, None, bslug, rid, u) for src, bslug, rid, u in primary_units.get(key, ())
+            ] + entries
+            if len({u for _, _, _, _, u in combined}) > 1:
+                listed = ", ".join(
+                    f"${bs.money(u)} in {src} ({rid})" for src, _, _, rid, u in combined
+                )
+                first_src, first_line = entries[0][0], entries[0][1]
+                self.error(
+                    "price",
+                    first_src,
+                    first_line,
+                    f"unit_usd conflict on {key} involving secondary BOM: {listed}",
                 )
 
     # links ------------------------------------------------------------------------------
@@ -752,19 +833,41 @@ class Validator:
         if text is None:
             return
         self.stats["markdown_files"] += 1
-        for number, line in enumerate(markdown_lines(text), 1):
+        lines = markdown_lines(text)
+        defined_refs: set[str] = set()
+        for line in lines:
+            definition = REF_DEF_RE.match(line)
+            if definition:
+                label = " ".join(definition.group(1).strip().split()).casefold()
+                if label:
+                    defined_refs.add(label)
+        rel = self.rel(path)
+        for number, line in enumerate(lines, 1):
             if not line.strip():
                 continue
             targets: list[str] = []
             definition = REF_DEF_RE.match(line)
             if definition:
-                targets.append(definition.group(1).strip("<>"))
+                targets.append(definition.group(2).strip("<>"))
             visible = CODE_SPAN_RE.sub(" ", line)
             targets.extend(inline_targets(visible))
             targets.extend(m.group(1) or m.group(2) or "" for m in MD_HTML_REF_RE.finditer(visible))
             for target in targets:
                 self.stats["links"] += 1
                 self.check_target(path, target, number, "link")
+            if definition is None:
+                no_inline = re.sub(r"!?\[[^\]]*\]\([^)]*\)", " ", visible)
+                for ref_match in REF_USE_RE.finditer(no_inline):
+                    raw_label = ref_match.group(2) or ref_match.group(1)
+                    norm_label = " ".join(raw_label.strip().split()).casefold()
+                    if norm_label and norm_label not in defined_refs:
+                        self.stats["links"] += 1
+                        self.error(
+                            "link",
+                            rel,
+                            number,
+                            f"undefined Markdown reference link {raw_label!r}",
+                        )
 
     # html -------------------------------------------------------------------------------
 
@@ -964,12 +1067,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="partial checkout: skip missing catalog builds and links into absent "
         "builds/<name>/ or study/ directories instead of failing",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="strict mode: require all catalog builds and exit 1 on any warning as well as errors",
+    )
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
+    if args.strict and args.allow_empty_builds:
+        parser.error("--strict cannot be combined with --allow-empty-builds")
     report = validate(args.root, allow_empty_builds=args.allow_empty_builds)
     print(
         json.dumps(report.as_dict(), indent=2, allow_nan=False) if args.json else report.render()
     )
+    if args.strict:
+        return 0 if (report.ok and not report.warnings) else 1
     return 0 if report.ok else 1
 
 

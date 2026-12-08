@@ -589,7 +589,7 @@ def test_cli_checklist_and_json_modes(tmp_path: Path) -> None:
     assert bad_payload["validation"]["ok"] is False
     assert any(i["code"] == "FORBIDDEN_12V_C047" for i in bad_payload["validation"]["issues"])
 
-    # Inline --counts CLI mode
+    # Inline --counts CLI mode (RB-OPUS-23: explicit --psu-voltage 5.0 required)
     res_counts_ok = subprocess.run(
         [
             sys.executable,
@@ -600,13 +600,15 @@ def test_cli_checklist_and_json_modes(tmp_path: Path) -> None:
             "2",
             "--power-supplies",
             "2",
+            "--psu-voltage",
+            "5.0",
             "--camera",
         ],
         check=False,
         capture_output=True,
         text=True,
     )
-    assert res_counts_ok.returncode == 0
+    assert res_counts_ok.returncode == 0, res_counts_ok.stdout + res_counts_ok.stderr
 
     res_counts_bad = subprocess.run(
         [
@@ -618,6 +620,8 @@ def test_cli_checklist_and_json_modes(tmp_path: Path) -> None:
             "2",
             "--power-supplies",
             "2",
+            "--psu-voltage",
+            "5.0",
             "--camera",
         ],
         check=False,
@@ -976,3 +980,233 @@ def test_docs_completeness_and_zero_personal_paths() -> None:
             content = file_path.read_text(encoding="utf-8")
             for token in forbidden_tokens:
                 assert token not in content, f"Forbidden local token {token!r} in {file_path}"
+
+
+def test_r3_counts_psu_gate_bom_hardening_manifest_edges_and_lerobot_ref(tmp_path: Path) -> None:
+    # RB-OPUS-23: --counts omitting --psu-voltage MUST FAIL with MISSING_PSU_VOLTAGE (never assume 5 V)
+    res_missing_v = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFY_SERVOS_PATH),
+            "--counts",
+            "C001=7,C044=2,C046=3",
+            "--driver-boards",
+            "2",
+            "--power-supplies",
+            "2",
+            "--camera",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_missing_v.returncode == 1
+    assert "MISSING_PSU_VOLTAGE" in res_missing_v.stdout
+
+    # RB-OPUS-23: counts-only flags combined with --manifest or --bom must exit 2
+    valid_path = tmp_path / "valid_r3.json"
+    valid_path.write_text(json.dumps(_valid_manifest()), encoding="utf-8")
+    for bad_combo in (
+        ["--manifest", str(valid_path), "--psu-voltage", "12"],
+        ["--bom", str(BOM_PATH), "--psu-voltage", "12"],
+        ["--bom", str(BOM_PATH), "--driver-boards", "2"],
+        ["--manifest", str(valid_path), "--camera"],
+    ):
+        res_combo = subprocess.run(
+            [sys.executable, str(VERIFY_SERVOS_PATH), *bad_combo],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res_combo.returncode == 2, bad_combo
+
+    # RB-OPUS-23: SO101-BUILD.md checkout command must explicitly pass --psu-voltage 5.0
+    build_md = BUILD_MD_PATH.read_text(encoding="utf-8")
+    assert "--counts C001=7,C044=2,C046=3 --driver-boards 2 --power-supplies 2 --psu-voltage 5.0" in build_md
+
+    # NEON-5 / CARBON-1: non-12V wrong servo voltages (24V, 6V) caught in --bom mode
+    for bad_servo_v in ("24V", "6V"):
+        rows_v = _load_repo_bom_rows()
+        rows_v[0][2] = rows_v[0][2].replace("7.4V", bad_servo_v)
+        bom_v = _write_bom_csv(tmp_path / f"bom_{bad_servo_v}.csv", rows_v)
+        rep_v = vs.validate_bom_csv(bom_v)
+        assert not rep_v.ok, bad_servo_v
+        assert any(i.code == "WRONG_SERVO_VOLTAGE" for i in rep_v.issues), (bad_servo_v, rep_v.issues)
+
+    # CARBON-1 / RB-OPUS-29: electronics "servo extension cable" must NOT count as a driver board
+    rows_cab = _load_repo_bom_rows()
+    for row in rows_cab:
+        if row[3] == "WS-25514":
+            row[4] = "1"
+            row[6] = "10.60"
+    rows_cab.append(
+        [
+            "SO101-ELEC-CABLE",
+            "electronics",
+            "3-Pin Servo Bus Extension Cable Pack 20cm",
+            "EXT-3PIN-20",
+            "1",
+            "4.00",
+            "4.00",
+            "US Retail",
+            "https://www.amazon.com/s?k=servo+extension+cable",
+            "3",
+            "not_ordered",
+            "",
+            "Check polarity",
+        ]
+    )
+    bom_cab = _write_bom_csv(tmp_path / "one_board_cable.csv", rows_cab)
+    rep_cab = vs.validate_bom_csv(bom_cab)
+    assert not rep_cab.ok
+    assert any(i.code == "MISSING_DRIVER_BOARD" for i in rep_cab.issues), rep_cab.issues
+
+    # RB-OPUS-29: 5V 1A phone charger brick fails INSUFFICIENT_PSU_CURRENT
+    rows_1a = _load_repo_bom_rows()
+    for row in rows_1a:
+        if row[1] == "power":
+            row[2] = "5V 1A USB phone charger brick"
+            row[3] = "PSU-5V-1A"
+    bom_1a = _write_bom_csv(tmp_path / "psu_1a.csv", rows_1a)
+    rep_1a = vs.validate_bom_csv(bom_1a)
+    assert not rep_1a.ok
+    assert any(i.code == "INSUFFICIENT_PSU_CURRENT" for i in rep_1a.issues), rep_1a.issues
+
+    # NEON-5 / CARBON-1: UTF-8-SIG (\ufeff BOM) CSV accepted cleanly
+    sig_csv = tmp_path / "utf8_sig.csv"
+    sig_csv.write_text("\ufeff" + BOM_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    rep_sig = vs.validate_bom_csv(sig_csv)
+    assert rep_sig.ok, rep_sig.issues
+
+    # NEON-5 / RB-OPUS-28: alias duplicate in --counts rejected with exit 2
+    res_alias = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFY_SERVOS_PATH),
+            "--counts",
+            "STS3215-C001=4,C001=3,C044=2,C046=3",
+            "--psu-voltage",
+            "5.0",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_alias.returncode == 2
+    assert "duplicate" in res_alias.stderr.lower()
+
+    # RB-OPUS-28: overflowed JSON float literal (1e400 -> inf) rejected in BOTH text and --json modes
+    for field_name, bad_fragment in (
+        ("rev_inf", '"revision": [1e400]'),
+        ("boards_inf", '"driver_boards": 1e400'),
+    ):
+        raw_json = json.dumps(_valid_manifest())
+        if field_name == "rev_inf":
+            mutated = raw_json.replace('"revision": "SO-101"', bad_fragment, 1)
+        else:
+            mutated = raw_json.replace('"driver_boards": 2', bad_fragment, 1)
+        inf_path = tmp_path / f"{field_name}.json"
+        inf_path.write_text(mutated, encoding="utf-8")
+        for extra in ([], ["--json"]):
+            res_inf = subprocess.run(
+                [sys.executable, str(VERIFY_SERVOS_PATH), "--manifest", str(inf_path), *extra],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert res_inf.returncode == 2, (field_name, extra, res_inf.stdout, res_inf.stderr)
+            assert "Traceback" not in res_inf.stderr
+
+    # RB-OPUS-28: 4300-digit integer count (parsed by json.loads) returns rc 1 cleanly without
+    # int->str ValueError traceback; >4300-digit literal rejected cleanly at load with rc 2.
+    huge_int_path = tmp_path / "huge_int.json"
+    huge_int_path.write_text(
+        json.dumps(_valid_manifest()).replace('"driver_boards": 2', f'"driver_boards": {"9" * 4300}', 1),
+        encoding="utf-8",
+    )
+    for extra in ([], ["--json"]):
+        res_huge = subprocess.run(
+            [sys.executable, str(VERIFY_SERVOS_PATH), "--manifest", str(huge_int_path), *extra],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res_huge.returncode == 1
+        assert "Traceback" not in res_huge.stderr
+        assert "MISSING_DRIVER_BOARD" in res_huge.stdout
+        if extra:
+            _strict_json_loads(res_huge.stdout)
+
+    huge_counts_path = tmp_path / "huge_counts_sum.json"
+    huge_counts_path.write_text(
+        json.dumps(_valid_manifest()).replace(
+            '"C001": 7, "C044": 2',
+            f'"C001": {"9" * 4300}, "C044": {"9" * 4300}',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    for extra in ([], ["--json"]):
+        res_huge_counts = subprocess.run(
+            [sys.executable, str(VERIFY_SERVOS_PATH), "--manifest", str(huge_counts_path), *extra],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res_huge_counts.returncode == 1
+        assert "Traceback" not in res_huge_counts.stderr
+        assert "INVALID_COUNT" in res_huge_counts.stdout
+        if extra:
+            _strict_json_loads(res_huge_counts.stdout)
+
+    over_limit_path = tmp_path / "huge_int_4400.json"
+    over_limit_path.write_text(
+        json.dumps(_valid_manifest()).replace('"driver_boards": 2', f'"driver_boards": {"9" * 4400}', 1),
+        encoding="utf-8",
+    )
+    res_over = subprocess.run(
+        [sys.executable, str(VERIFY_SERVOS_PATH), "--manifest", str(over_limit_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_over.returncode == 2
+    assert "Traceback" not in res_over.stderr
+
+    # RB-OPUS-38: stat() rejects oversized sparse manifest (>10 MiB) before reading file body
+    sparse_path = tmp_path / "sparse_big.json"
+    with sparse_path.open("wb") as handle:
+        handle.truncate(12 * 1024 * 1024)
+    res_sparse = subprocess.run(
+        [sys.executable, str(VERIFY_SERVOS_PATH), "--manifest", str(sparse_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_sparse.returncode == 2
+    assert "Traceback" not in res_sparse.stderr
+    assert "exceeds maximum" in res_sparse.stderr.lower()
+
+    # RB-OPUS-33 & RB-OPUS-38: setup_lerobot_mac.sh LEROBOT_REF pinning and exact conflict flag echo
+    res_cmds = subprocess.run(
+        ["bash", str(SETUP_SCRIPT_PATH), "--commands"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_cmds.returncode == 0
+    assert 'LEROBOT_REF:+--branch "$LEROBOT_REF"' in res_cmds.stdout
+
+    script_text = SETUP_SCRIPT_PATH.read_text(encoding="utf-8")
+    assert 'git -C "${LEROBOT_DIR}" fetch --tags' in script_text
+    assert 'git -C "${LEROBOT_DIR}" checkout "${LEROBOT_REF}"' in script_text
+
+    res_flag_echo = subprocess.run(
+        ["bash", str(SETUP_SCRIPT_PATH), "--check-env", "--commands"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_flag_echo.returncode == 2
+    assert "--check-env" in res_flag_echo.stderr
+    assert "(--check and" not in res_flag_echo.stderr

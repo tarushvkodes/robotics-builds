@@ -16,12 +16,12 @@ Build guides, priced bills of materials and pre-purchase tools for six open-sour
 | [SO-101 leader + follower arms](builds/so-101/SO101-BUILD.md) | Committed | $348.18 | $348.18 | Official BOM $229.88; WowRobo kit $259.00 | 10 days | not yet ordered | STS3215 variants: 7x C001, 2x C044, 3x C046, all 7.4 V; never the 12 V C047 | [`verify_servos.py`](builds/so-101/tools/verify_servos.py) |
 | [Stringman cable robot](builds/stringman/STRINGMAN-BUILD.md) | Committed | $631.05 | $637.04 | DIY kit (out of stock) $655.00; Assembled $965.00 | 21 days | not yet ordered | Buy the 4x DM-H6215 through the BOM's Foxtech link (~$61, not ~$91 each); anchors need wall studs | [`room_calculator.py`](builds/stringman/tools/room_calculator.py) |
 | [AmazingHand](builds/amazinghand/BUILD_GUIDE.md) | Committed | $171.82 | $192.42 | Seeed right-hand kit $99.00 | 14 days | not yet ordered | SCS0009 single-axis C001 only (not C013); 5 V class, never a 12 V rail; unique IDs per hand | [`so101_hand_bridge.py`](builds/amazinghand/tools/so101_hand_bridge.py) |
-| [XLeRobot mobile manipulator](builds/xlerobot/XLEROBOT-BUILD.md) | Next tier | $523.55 | $871.73 | Upstream headline $660.00 | 10 days | not yet ordered | 12 V LiFePO4 reaches the servos only through the 15 A fuse, the E-stop and two locked 7.4 V bucks; never straight to a servo board | [`omni_kinematics.py`](builds/xlerobot/tools/omni_kinematics.py) |
+| [XLeRobot mobile manipulator](builds/xlerobot/XLEROBOT-BUILD.md) | Next tier | $541.05 | $889.23 | Upstream headline $660.00 | 10 days | not yet ordered | 12 V LiFePO4 feeds a 30 A+ master disconnect, 15 A servo fuse + 40 A DC E-stop contactor + two locked 7.4 V bucks, and a 5 A logic fuse + dedicated 5 V bucks for Pi 5 and USB hub; never raw pack voltage to a servo board or 5 V/12 V hub | [`omni_kinematics.py`](builds/xlerobot/tools/omni_kinematics.py) |
 | [Rocky desk companion](builds/rocky-desk/ROCKY-BUILD.md) | Next tier | $86.92 | $86.92 | — | 5 days | not yet ordered | ESP32-S3 N16R8: GPIO35-37 belong to the PSRAM; the INMP441 mic is 3.3 V only | [`rocky_brain.py`](builds/rocky-desk/host/rocky_brain.py) |
 | [Hexapods](builds/hexapods/HEXAPOD-GUIDE.md) | Next tier | $534.28 | $540.27 | — | 7 days | not yet ordered | 18x MG996R can stall-draw about 45 A: one 10 A 6 V UBEC per side, never straight off the 2S pack | [`hexapod_sim.py`](builds/hexapods/tools/hexapod_sim.py) |
-| **All builds** | | **$2,295.80** | $2,676.56 | | 21 days | | | |
+| **All builds** | | **$2,313.30** | $2,694.06 | | 21 days | | | |
 
-Ordered together, the 6 builds cost **$2,295.80**. Bought one at a time they would cost $2,676.56, because Stringman, AmazingHand, XLeRobot and Hexapods reuse parts from SO-101; sharing saves $380.76.
+Ordered together, the 6 builds cost **$2,313.30**. Bought one at a time they would cost $2,694.06, because Stringman, AmazingHand, XLeRobot and Hexapods reuse parts from SO-101; sharing saves $380.76.
 
 <!-- bom-matrix:end -->
 

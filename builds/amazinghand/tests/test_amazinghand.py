@@ -152,11 +152,26 @@ def test_pair_bom_exact_286_76_and_cashout_band() -> None:
     )
     assert whole_spool_filament == Decimal("42.99")
 
-    # Whole-spool checkout sits squarely in the honest $285-$305 band with or without 3rd board
+    # RB-OPUS-30: dynamically derive prorated pair, +3rd board, and simultaneous (+3rd board + 5V PSU)
+    consumed_pair_filament = (
+        Decimal(360) / Decimal(1000) * Decimal(by_id["ah-filament-pla"]["unit_usd"])
+        + Decimal(140) / Decimal(1000) * Decimal(by_id["ah-filament-tpe"]["unit_usd"])
+    ).quantize(Decimal("0.01"))
+    assert consumed_pair_filament == Decimal("9.32")
+    prorated_pair = Decimal("286.76") - whole_spool_filament + consumed_pair_filament
+    assert prorated_pair == Decimal("253.09")
+
     cashout_base = Decimal("286.76")
     cashout_with_3rd_board = cashout_base + Decimal("10.60")
-    assert Decimal("285.00") <= cashout_base <= Decimal("305.00")
-    assert Decimal("285.00") <= cashout_with_3rd_board <= Decimal("305.00")
+    cashout_simultaneous = cashout_with_3rd_board + Decimal("10.00")
+    assert cashout_with_3rd_board == Decimal("297.36")
+    assert cashout_simultaneous == Decimal("307.36")
+
+    bom_md = (BUILD_DIR / "AMAZINGHAND-BOM.md").read_text(encoding="utf-8")
+    assert "$253.09" in bom_md
+    assert "$250.33" not in bom_md
+    assert "$297.36" in bom_md
+    assert "$307.36" in bom_md
 
 
 def test_all_four_hardware_traps_documented_in_bom_and_docs() -> None:
@@ -373,18 +388,27 @@ def test_bridge_presets_and_lerobot_gripper_mapping() -> None:
             assert abs(readback[finger].flex_deg - target.flex_deg) < 0.35
             assert abs(readback[finger].abd_deg - target.abd_deg) < 0.35
 
-    # LeRobot normalized scalar clamping & interpolation
-    open_res = bridge.command_lerobot_gripper(-0.4, hand_side="right")
-    closed_res = bridge.command_lerobot_gripper(1.5, hand_side="right")
-    mid_res = bridge.command_lerobot_gripper(0.5, hand_side="right")
+    # RB-OPUS-26: LeRobot gripper defaults to LeRobot's 0..100 RANGE_0_100 percent scale
+    # and supports explicit scale="unit" (0.0..1.0), always propagating out-of-range clamps.
+    open_pct = bridge.command_lerobot_gripper(-40.0, hand_side="right")
+    closed_pct = bridge.command_lerobot_gripper(150.0, hand_side="right")
+    mid_pct = bridge.command_lerobot_gripper(50.0, hand_side="right")
+    mid_unit = bridge.command_lerobot_gripper(0.5, hand_side="right", scale="unit")
+    huge_pct = bridge.command_lerobot_gripper(1e308, hand_side="right")
+
+    assert open_pct.any_clamped is True
+    assert closed_pct.any_clamped is True
+    assert huge_pct.any_clamped is True
+    assert mid_pct.any_clamped is False
+    assert mid_pct.servo_ticks == mid_unit.servo_ticks
 
     for finger in FINGER_NAMES:
-        assert open_res.finger_poses[finger] == PRESET_POSES["open"][finger]
-        assert closed_res.finger_poses[finger] == PRESET_POSES["power_grasp"][finger]
+        assert open_pct.finger_poses[finger] == PRESET_POSES["open"][finger]
+        assert closed_pct.finger_poses[finger] == PRESET_POSES["power_grasp"][finger]
         expected_mid_flex = 0.5 * (
             PRESET_POSES["open"][finger].flex_deg + PRESET_POSES["power_grasp"][finger].flex_deg
         )
-        assert mid_res.finger_poses[finger].flex_deg == pytest.approx(expected_mid_flex)
+        assert mid_pct.finger_poses[finger].flex_deg == pytest.approx(expected_mid_flex)
 
     # Full 8-DOF custom target command with clamping on left hand (IDs 9..16)
     custom_res = bridge.command_finger_targets(
@@ -528,3 +552,106 @@ def test_bom_part_number_variant_and_non_finite_hardening() -> None:
         )
         assert proc.returncode == 2, bad_argv
         assert "Traceback" not in proc.stderr, bad_argv
+
+
+def test_r3_hand_side_int_guards_cli_safety_and_doc_truth() -> None:
+    # NEON-2 / CARBON-2 / RB-OPUS-38: _require_int enforced on start_id, arm_sts_ids, and SCS packets
+    for bad_id in (float("nan"), 1.5, 2.5, True, False):
+        with pytest.raises(TypeError):
+            allocate_hand_ids("right", start_id=bad_id)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            HandConfig(side="right", start_id=bad_id)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError):
+        validate_bus_topology(
+            [HandConfig(side="right", start_id=11)],
+            shared_physical_bus=True,
+            arm_sts_ids=[True],  # type: ignore[list-item]
+        )
+
+    for kwargs in (
+        {"servo_id": True, "position_ticks": 512},
+        {"servo_id": 1, "position_ticks": True},
+        {"servo_id": 1, "position_ticks": 512, "time_ms": True},
+        {"servo_id": 1, "position_ticks": 512, "speed": 1.5},
+    ):
+        with pytest.raises(TypeError):
+            encode_scs_write_goal_position(**kwargs)  # type: ignore[arg-type]
+
+    # NEON-6 / CARBON-2: invalid hand_side raises ValueError instead of silently mirroring
+    for bad_side in ("Right", "LEFT", "r", "both"):
+        with pytest.raises(ValueError, match="hand side"):
+            finger_to_servos(0.0, 20.0, hand_side=bad_side)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="hand side"):
+            servos_to_finger(20.0, 20.0, hand_side=bad_side)  # type: ignore[arg-type]
+
+    # RB-OPUS-38: boundary voltage error preserves precision (never says "4.00 V is outside [4.0 V, 7.4 V]")
+    with pytest.raises(RailVoltageError, match="3.999"):
+        validate_supply_voltage(3.999)
+    with pytest.raises(RailVoltageError, match="7.401"):
+        validate_supply_voltage(7.401)
+
+    # NEON-6 / RB-OPUS-27: CLI rejects unsafe/conflicting flag combinations and enforces shared-bus gate
+    for bad_cli in (
+        ["--demo", "--voltage", "12.0"],
+        ["--demo", "--variant", "C013"],
+        ["--preset", "pinch", "--lerobot-gripper", "50"],
+        ["--preset", "pinch", "--shared-with-so101"],
+        ["--lerobot-gripper", "50", "--shared-with-so101"],
+        ["--preset", "pinch", "--gripper-scale", "unit"],
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE_CLI_PATH), *bad_cli],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, (bad_cli, proc.stdout, proc.stderr)
+        assert "Traceback" not in proc.stderr
+
+    # RB-OPUS-27: --hands left commands left-hand IDs 9..16 (and --hands both commands 1..16)
+    proc_left = subprocess.run(
+        [sys.executable, str(BRIDGE_CLI_PATH), "--preset", "pinch", "--hands", "left", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_left.returncode == 0, proc_left.stderr
+    left_data = json.loads(proc_left.stdout)
+    assert set(left_data["servo_ticks"].keys()) == {str(i) for i in range(9, 17)}
+
+    # RB-OPUS-26: CLI --lerobot-gripper 50 (default percent) == --lerobot-gripper 0.5 --gripper-scale unit
+    proc_pct = subprocess.run(
+        [sys.executable, str(BRIDGE_CLI_PATH), "--lerobot-gripper", "50", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    proc_unit = subprocess.run(
+        [
+            sys.executable,
+            str(BRIDGE_CLI_PATH),
+            "--lerobot-gripper",
+            "0.5",
+            "--gripper-scale",
+            "unit",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_pct.returncode == 0 and proc_unit.returncode == 0
+    assert json.loads(proc_pct.stdout)["servo_ticks"] == json.loads(proc_unit.stdout)["servo_ticks"]
+
+    # RB-OPUS-31: BUILD_GUIDE.md separates Factory Default ID (`1`) from Assigned Bus IDs
+    guide_md = (BUILD_DIR / "BUILD_GUIDE.md").read_text(encoding="utf-8")
+    assert "| **Factory Default ID** | `1`" in guide_md
+    assert "| **Assigned Bus IDs** |" in guide_md
+    assert "Default Factory IDs" not in guide_md
+
+    # RB-OPUS-32: AMAZINGHAND-BOM.md accurately documents Seeed kit's 12 V / 3 A adapter warning
+    bom_md = (BUILD_DIR / "AMAZINGHAND-BOM.md").read_text(encoding="utf-8")
+    assert "12 V / 3 A" in bom_md
+    assert "5 V / 3 A adapter" not in bom_md
+    assert "5 V/3 A PSU" not in bom_md

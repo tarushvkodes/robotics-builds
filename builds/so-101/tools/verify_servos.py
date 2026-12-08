@@ -77,10 +77,20 @@ _VOLT_RE = re.compile(
     r"(?<![.\d])(\d+(?:\.\d+)?)\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])",
     re.IGNORECASE,
 )
+_AMP_RE = re.compile(
+    r"(?<![.\d])(\d+(?:\.\d+)?)\s*-?\s*A(?:MP(?:S|ERES?)?)?(?![A-Z])",
+    re.IGNORECASE,
+)
 _C_CODE_RE = re.compile(r"(?:(?<![A-Z0-9])|STS?3215[-_ ]?)(C\d{3})(?![A-Z0-9])")
 
 _MAX_MANIFEST_BYTES = 10_000_000
 _MAX_JSON_DEPTH = 64
+_MAX_SANE_COUNT = 1_000
+REQUIRED_SERVO_VOLTAGE_V = 7.4
+REQUIRED_PSU_MIN_AMPS = 5.0
+_DRIVER_BOARD_PARTS = frozenset({"WS-25514", "WS25514"})
+_DRIVER_BOARD_KEYWORDS = ("driver", "adapter", "controller", "uart")
+_DRIVER_BOARD_EXCLUDE = ("cable", "wire", "harness", "extension", "hub", "splitter", "cord")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -134,10 +144,36 @@ def _finite_float_arg(raw: str) -> float:
     return val
 
 
+def _check_finite_json_tree(value: Any, path: str = "$") -> None:
+    """Reject any overflowed non-finite float (e.g. 1e400 -> inf) anywhere in parsed JSON."""
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite number {value!r} at {path} is not allowed in manifests.")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _check_finite_json_tree(v, f"{path}.{k}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _check_finite_json_tree(item, f"{path}[{idx}]")
+
+
+def _safe_int_repr(value: Any) -> str:
+    """Format values safely without triggering Python's 4300-digit int-to-str limit."""
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 64:
+        return f"<int({value.bit_length()} bits)>"
+    return repr(value)
+
+
 def _sanitize_summary_value(value: Any) -> Any:
-    """Ensure manifest summary fields never leak NaN/Inf into strict RFC-8259 JSON."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return repr(value)
+    """Ensure manifest summary fields never leak NaN/Inf or huge ints into strict RFC-8259 JSON."""
+    if isinstance(value, float):
+        return repr(value) if not math.isfinite(value) else value
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 64:
+        return _safe_int_repr(value)
+    if isinstance(value, dict):
+        return {str(k): _sanitize_summary_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_summary_value(v) for v in value]
     return value
 
 
@@ -568,15 +604,19 @@ def _check_system_peripherals(
         )
 
     driver_boards = manifest.get("driver_boards", 0)
-    if not isinstance(driver_boards, int) or isinstance(driver_boards, bool) or driver_boards < 2:
+    if (
+        not isinstance(driver_boards, int)
+        or isinstance(driver_boards, bool)
+        or not (2 <= driver_boards <= _MAX_SANE_COUNT)
+    ):
         _add_issue(
             issues,
             "ERROR",
             "MISSING_DRIVER_BOARD",
             "driver_boards",
             (
-                f"Expected at least 2 Waveshare serial bus servo driver boards (1 per arm); "
-                f"found {driver_boards!r}."
+                f"Expected 2..{_MAX_SANE_COUNT} Waveshare serial bus servo driver boards (1 per arm); "
+                f"found {_safe_int_repr(driver_boards)}."
             ),
         )
 
@@ -584,14 +624,17 @@ def _check_system_peripherals(
     if (
         not isinstance(power_supplies, int)
         or isinstance(power_supplies, bool)
-        or power_supplies < 2
+        or not (2 <= power_supplies <= _MAX_SANE_COUNT)
     ):
         _add_issue(
             issues,
             "ERROR",
             "MISSING_POWER_SUPPLY",
             "power_supplies_5v",
-            (f"Expected at least 2x 5 V DC power supplies (1 per arm); found {power_supplies!r}."),
+            (
+                f"Expected 2..{_MAX_SANE_COUNT}x 5 V DC power supplies (1 per arm); "
+                f"found {_safe_int_repr(power_supplies)}."
+            ),
         )
 
     if not skip_psu_voltage_check:
@@ -807,13 +850,21 @@ def _validate_counts(
     normalized: Counter[str] = Counter()
     for raw_key, raw_qty in counts.items():
         loc = f"counts[{raw_key!r}]"
-        if not isinstance(raw_qty, int) or isinstance(raw_qty, bool) or raw_qty < 0:
+        if (
+            not isinstance(raw_qty, int)
+            or isinstance(raw_qty, bool)
+            or raw_qty < 0
+            or raw_qty > _MAX_SANE_COUNT
+        ):
             _add_issue(
                 issues,
                 "ERROR",
                 "INVALID_COUNT",
                 loc,
-                f"Count for {raw_key!r} must be a non-negative integer; got {raw_qty!r}.",
+                (
+                    f"Count for {raw_key!r} must be an integer in 0..{_MAX_SANE_COUNT}; "
+                    f"got {_safe_int_repr(raw_qty)}."
+                ),
             )
             continue
         if raw_qty == 0:
@@ -925,6 +976,17 @@ def validate_manifest(
     return ValidationReport(ok=ok, issues=issues, summary=summary)
 
 
+def _is_driver_board_row(item: str, part_number: str) -> bool:
+    """Match Waveshare WS-25514 or explicit UART servo driver boards without counting cables/hubs."""
+    pn_upper = part_number.strip().upper()
+    if pn_upper in _DRIVER_BOARD_PARTS or any(code in pn_upper for code in _DRIVER_BOARD_PARTS):
+        return True
+    low = f"{part_number} {item}".lower()
+    if any(excl in low for excl in _DRIVER_BOARD_EXCLUDE):
+        return False
+    return ("servo" in low or "bus" in low) and any(kw in low for kw in _DRIVER_BOARD_KEYWORDS)
+
+
 def validate_bom_csv(bom_path: Path) -> ValidationReport:
     """Validate an SO-101 bom.csv file for schema, servo variants, quantities, and peripherals."""
     counts: Counter[str] = Counter()
@@ -935,7 +997,7 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
     seen_bad_psu = False
     usb_camera = False
 
-    with bom_path.open("r", encoding="utf-8", newline="") as handle:
+    with bom_path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         if reader.fieldnames is None:
             raise ValueError("Empty BOM CSV: missing header row.")
@@ -993,13 +1055,40 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                 combined = f"{part_number} {item}".strip()
                 variant = normalize_variant(combined)
                 counts[variant] += qty
-            elif category == "electronics" and "servo" in item.lower():
+                if variant != "C047":
+                    clean_act = _strip_negated_voltages(combined)
+                    act_volts = [float(v) for v in _VOLT_RE.findall(clean_act)]
+                    if not act_volts:
+                        _add_issue(
+                            bom_issues,
+                            "ERROR",
+                            "MISSING_SERVO_VOLTAGE",
+                            row_loc,
+                            f"Actuator row {row_id!r} omits explicit voltage rating; must state 7.4 V.",
+                        )
+                    elif any(
+                        not math.isclose(v, REQUIRED_SERVO_VOLTAGE_V, abs_tol=0.15)
+                        for v in act_volts
+                    ):
+                        _add_issue(
+                            bom_issues,
+                            "ERROR",
+                            "WRONG_SERVO_VOLTAGE",
+                            row_loc,
+                            (
+                                f"Actuator row {row_id!r} specifies non-7.4 V rating {act_volts} V; "
+                                "SO-101 requires 7.4 V nominal STS3215 servos."
+                            ),
+                        )
+            elif category == "electronics" and _is_driver_board_row(item, part_number):
                 driver_boards += qty
             elif category == "power":
                 clean_power = _strip_negated_voltages(f"{part_number} {item}")
                 volts_found = [float(v) for v in _VOLT_RE.findall(clean_power)]
+                amps_found = [float(a) for a in _AMP_RE.findall(clean_power)]
+                row_bad = False
                 if not volts_found:
-                    seen_bad_psu = True
+                    row_bad = True
                     _add_issue(
                         bom_issues,
                         "ERROR",
@@ -1008,7 +1097,7 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                         f"Power supply row {row_id!r} omits explicit voltage rating; must state 5 V.",
                     )
                 elif any(not math.isclose(v, 5.0, abs_tol=0.25) for v in volts_found):
-                    seen_bad_psu = True
+                    row_bad = True
                     _add_issue(
                         bom_issues,
                         "ERROR",
@@ -1019,6 +1108,29 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                             "SO-101 requires 5 V DC (never 12 V or 24 V)."
                         ),
                     )
+                if not amps_found:
+                    row_bad = True
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "MISSING_PSU_CURRENT",
+                        row_loc,
+                        f"Power supply row {row_id!r} omits explicit current rating; must be >= {REQUIRED_PSU_MIN_AMPS:g} A.",
+                    )
+                elif max(amps_found) < REQUIRED_PSU_MIN_AMPS:
+                    row_bad = True
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "INSUFFICIENT_PSU_CURRENT",
+                        row_loc,
+                        (
+                            f"Power supply row {row_id!r} is rated {max(amps_found):g} A; "
+                            f"SO-101 arms require >= {REQUIRED_PSU_MIN_AMPS:g} A per 5 V supply."
+                        ),
+                    )
+                if row_bad:
+                    seen_bad_psu = True
                 else:
                     power_supplies_5v += qty
                     seen_valid_5v_psu = True
@@ -1134,9 +1246,9 @@ def format_checklist() -> str:
 
 
 def _parse_counts_arg(raw: str) -> dict[str, int]:
-    """Parse CLI counts string such as 'C001=7,C044=2,C046=3' and reject duplicate keys."""
+    """Parse CLI counts string such as 'C001=7,C044=2,C046=3' and reject duplicate or alias keys."""
     parsed: dict[str, int] = {}
-    seen_upper: set[str] = set()
+    seen_canonical: dict[str, str] = {}
     for token in raw.split(","):
         token = token.strip()
         if not token:
@@ -1145,12 +1257,18 @@ def _parse_counts_arg(raw: str) -> dict[str, int]:
             raise ValueError(f"Expected VARIANT=QTY token, got {token!r}")
         key, val = token.split("=", 1)
         clean_key = key.strip()
-        norm_upper = clean_key.upper()
         if not clean_key:
             raise ValueError(f"Empty variant key in token {token!r}")
-        if norm_upper in seen_upper:
-            raise ValueError(f"Duplicate variant key {clean_key!r} in --counts.")
-        seen_upper.add(norm_upper)
+        norm = normalize_variant(clean_key)
+        canonical = (
+            norm if (norm in VARIANT_SPECS or norm in FORBIDDEN_VARIANTS) else clean_key.upper()
+        )
+        if canonical in seen_canonical:
+            raise ValueError(
+                f"Duplicate variant key {clean_key!r} (same variant '{canonical}' as "
+                f"{seen_canonical[canonical]!r}) in --counts."
+            )
+        seen_canonical[canonical] = clean_key
         parsed[clean_key] = int(val.strip())
     return parsed
 
@@ -1175,13 +1293,13 @@ def _format_report_text(report: ValidationReport) -> str:
         lines.append("  All 12 servo variants, voltages, bus IDs, and peripherals verified clean.")
     elif mode == "bom":
         lines.append(
-            "  All BOM servo variant counts, PSU voltages, and peripheral rows verified clean "
-            "(per-joint bus IDs checked via --manifest)."
+            "  All BOM servo variant counts, servo/PSU voltages, PSU current, and peripheral rows "
+            "verified clean (per-joint bus IDs checked via --manifest)."
         )
     else:
         lines.append(
-            "  All variant counts, PSU voltage, and peripheral counts verified clean "
-            "(per-joint bus IDs checked via --manifest)."
+            "  All declared variant counts, explicit PSU voltage, and peripheral counts verified "
+            "clean (per-joint bus IDs checked via --manifest)."
         )
     return "\n".join(lines)
 
@@ -1209,20 +1327,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--driver-boards",
         type=int,
-        default=2,
+        default=None,
         help="Driver board count when using --counts (default: 2).",
     )
     parser.add_argument(
         "--power-supplies",
         type=int,
-        default=2,
+        default=None,
         help="5 V power supply count when using --counts (default: 2).",
     )
     parser.add_argument(
         "--psu-voltage",
         type=_finite_float_arg,
-        default=5.0,
-        help="Power supply voltage when using --counts (default: 5.0).",
+        default=None,
+        help="Explicit power supply voltage in Volts when using --counts (required: 5.0; never assumed).",
     )
     parser.add_argument(
         "--camera",
@@ -1251,6 +1369,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    counts_only_used = any(
+        (
+            args.driver_boards is not None,
+            args.power_supplies is not None,
+            args.psu_voltage is not None,
+            args.camera,
+        )
+    )
+    if counts_only_used and args.counts is None:
+        parser.error(
+            "--driver-boards, --power-supplies, --psu-voltage, and --camera are only valid with --counts."
+        )
+
     if args.sample_manifest:
         print(json.dumps(build_sample_manifest(), indent=2, allow_nan=False))
         return 0
@@ -1258,9 +1389,21 @@ def main(argv: list[str] | None = None) -> int:
     report: ValidationReport | None = None
     if args.manifest is not None:
         try:
-            raw_text = args.manifest.read_text(encoding="utf-8")
+            st = args.manifest.stat()
+            if st.st_size > _MAX_MANIFEST_BYTES:
+                raise ValueError(
+                    f"Manifest size ({st.st_size} bytes) exceeds maximum allowed ({_MAX_MANIFEST_BYTES} bytes)."
+                )
+            with args.manifest.open("rb") as fh:
+                raw_bytes = fh.read(_MAX_MANIFEST_BYTES + 1)
+            if len(raw_bytes) > _MAX_MANIFEST_BYTES:
+                raise ValueError(
+                    f"Manifest size exceeds maximum allowed ({_MAX_MANIFEST_BYTES} bytes)."
+                )
+            raw_text = raw_bytes.decode("utf-8")
             _check_json_depth_and_size(raw_text)
             data = json.loads(raw_text, parse_constant=_reject_json_constant)
+            _check_finite_json_tree(data)
         except (OSError, ValueError, UnicodeDecodeError, RecursionError, OverflowError) as exc:
             print(f"Error reading manifest {args.manifest}: {exc}", file=sys.stderr)
             return 2
@@ -1288,8 +1431,8 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "revision": "SO-101",
                 "counts": parsed_counts,
-                "driver_boards": args.driver_boards,
-                "power_supplies_5v": args.power_supplies,
+                "driver_boards": 2 if args.driver_boards is None else args.driver_boards,
+                "power_supplies_5v": 2 if args.power_supplies is None else args.power_supplies,
                 "psu_voltage_v": args.psu_voltage,
                 "usb_camera": args.camera,
             },
@@ -1309,7 +1452,11 @@ def main(argv: list[str] | None = None) -> int:
             payload["checklist"] = format_checklist()
         if report is not None:
             payload["validation"] = report.to_dict()
-        print(json.dumps(payload, indent=2, allow_nan=False))
+        try:
+            print(json.dumps(payload, indent=2, allow_nan=False))
+        except ValueError as exc:
+            print(f"Error serializing JSON report: {exc}", file=sys.stderr)
+            return 2
         return 0 if (report is None or report.ok) else 1
 
     if args.checklist:

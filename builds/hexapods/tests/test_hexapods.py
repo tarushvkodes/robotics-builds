@@ -667,7 +667,7 @@ def test_stride_limit_is_the_coxa_joint_limit() -> None:
 
 def _com_limit_mm(direction: tuple[float, float]) -> float:
     """Largest CoM offset along ``direction`` that keeps the reference tripod margin positive."""
-    hulls = [s.hull for s in _sim("tripod").samples]
+    hulls = [s.hull for s in _sim("tripod").all_samples]
     lo, hi = 0.0, 400.0
     for _ in range(50):
         mid = (lo + hi) / 2.0
@@ -681,14 +681,16 @@ def _com_limit_mm(direction: tuple[float, float]) -> float:
 
 def test_com_offset_limits() -> None:
     side, rear = _com_limit_mm((0.0, 1.0)), _com_limit_mm((-1.0, 0.0))
+    fwd = _com_limit_mm((1.0, 0.0))
     assert side == pytest.approx(_com_limit_mm((0.0, -1.0)), abs=1e-6)  # mirror symmetry
-    for (ux, uy), limit in (((0.0, 1.0), side), ((-1.0, 0.0), rear)):
+    assert fwd == pytest.approx(rear, abs=1e-6)  # exact contact-event forward/rear symmetry
+    for (ux, uy), limit in (((0.0, 1.0), side), ((-1.0, 0.0), rear), ((1.0, 0.0), fwd)):
         inside = _sim("tripod", com=(ux * (limit - 1.0), uy * (limit - 1.0)))
         outside = _sim("tripod", com=(ux * (limit + 1.0), uy * (limit + 1.0)))
         assert inside.min_margin_mm > 0.0 > outside.min_margin_mm
     text = _guide_flat()
     assert f"about {side:.0f} mm off center sideways" in text
-    assert f"about {rear:.0f} mm rearward" in text
+    assert f"about {rear:.0f} mm forward or rearward" in text
     reference = _sim("tripod").peak_torque("femur")[2]
     left = _sim("tripod", com=(0.0, 20.0)).peak_torque("femur")[2]
     near_limit = _sim("tripod", com=(0.0, 135.0)).peak_torque("femur")[2]
@@ -700,7 +702,7 @@ def test_com_offset_limits() -> None:
 # --------------------------------------------------------------------------------------------
 
 NAIVE_FAILS = {
-    "rail.standing", "rail.continuous", "rail.burst", "rail.startup", "wire.drop",
+    "logic.voltage", "rail.standing", "rail.continuous", "rail.burst", "rail.startup", "wire.drop",
     "wire.ampacity", "battery.c_rating", "gpio.pin", "gpio.total",
 }
 NAIVE_WARNS = {"rail.all_stall", "logic.isolation", "main.ampacity", "main.fuse"}
@@ -708,7 +710,7 @@ NAIVE_WARNS = {"rail.all_stall", "logic.isolation", "main.ampacity", "main.fuse"
 
 def test_recommended_design_passes_with_only_the_all_stall_warnings() -> None:
     report = hs.preflight(hs.recommended_design())
-    assert _counts(report) == (0, 2, 27)
+    assert _counts(report) == (0, 2, 31)
     assert _flagged(report, "WARN") == {
         ("rail.all_stall", "servo_left"),
         ("rail.all_stall", "servo_right"),
@@ -724,7 +726,7 @@ def test_naive_design_is_caught() -> None:
     report = hs.preflight(hs.naive_design())
     assert {check for check, _ in _flagged(report, "FAIL")} == NAIVE_FAILS
     assert {check for check, _ in _flagged(report, "WARN")} == NAIVE_WARNS
-    assert _counts(report) == (9, 4, 5)
+    assert _counts(report) == (10, 4, 6)
     pin = report.by_check("gpio.pin")[0]
     assert pin.value == pytest.approx(0.300)
     assert "ABSOLUTE MAX" in pin.message
@@ -938,8 +940,8 @@ def test_cli_runs_standalone_and_writes_a_valid_svg(tmp_path: Path) -> None:
     ("argv", "code", "needles"),
     [
         (["--preflight", "--design", "naive"], 1,
-         ["FAIL  gpio.pin", "Result: 9 FAIL, 4 WARN, 5 PASS"]),
-        (["--preflight"], 0, ["Result: 0 FAIL, 2 WARN, 27 PASS"]),
+         ["FAIL  gpio.pin", "Result: 10 FAIL, 4 WARN, 6 PASS"]),
+        (["--preflight"], 0, ["Result: 0 FAIL, 2 WARN, 31 PASS"]),
         (["--ik", "LF", "500", "160", "-90"], 1,
          ["REJECTED (UnreachableError)", "beyond max reach"]),
         (["--ik", "lf", "200", "160", "-90"], 0,
@@ -976,7 +978,7 @@ def test_cli_json_report(capsys: pytest.CaptureFixture[str]) -> None:
     assert hs.main(["--gait", "all", "--preflight", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert set(payload["gaits"]) == set(hs.GAITS)
-    assert payload["preflight"]["counts"] == {"FAIL": 0, "WARN": 2, "PASS": 27}
+    assert payload["preflight"]["counts"] == {"FAIL": 0, "WARN": 2, "PASS": 31}
     tripod = payload["gaits"]["tripod"]
     assert tripod["min_margin_contacts"] == ["LM", "RF", "RR"]
     assert tripod["torque_status"] == "WARN"
@@ -989,7 +991,7 @@ def test_cli_dumped_design_reloads(tmp_path: Path, capsys: pytest.CaptureFixture
     path = tmp_path / "naive.json"
     path.write_text(capsys.readouterr().out, encoding="utf-8")
     assert hs.main(["--preflight", "--design-file", str(path)]) == 1
-    assert "Result: 9 FAIL, 4 WARN, 5 PASS" in capsys.readouterr().out
+    assert "Result: 10 FAIL, 4 WARN, 6 PASS" in capsys.readouterr().out
 
 
 # --------------------------------------------------------------------------------------------
@@ -1333,3 +1335,117 @@ def test_simulator_imports_only_the_standard_library() -> None:
             modules.add(node.module.split(".")[0])
     assert modules
     assert modules <= set(sys.stdlib_module_names) | {"__future__"}
+
+
+def test_r3_duplicate_rails_boundaries_logic_safety_cli_and_mutations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # NEON-1 / RB-OPUS-11: duplicate rail names and reserved 'battery' name rejected in API & CLI
+    base = hs.recommended_design()
+    dup_rails = (
+        hs.Rail("servo_bus", "UBEC 1", 6.0, 10.0, 20.0, ("LF", "LM", "LR", "RF", "RM"), 14, 0.30),
+        hs.Rail("Servo_Bus", "UBEC 2", 6.0, 10.0, 20.0, ("RR",), 14, 0.30),
+        base.rails[2],
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        dataclasses.replace(base, rails=dup_rails)
+    with pytest.raises(ValueError, match="battery"):
+        dataclasses.replace(
+            base,
+            rails=(dataclasses.replace(base.rails[0], name="battery"), base.rails[1], base.rails[2]),
+        )
+    dup_json = hs.design_to_dict(base)
+    dup_json["rails"][1]["name"] = dup_json["rails"][0]["name"]
+    dup_path = tmp_path / "dup.json"
+    dup_path.write_text(json.dumps(dup_json), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        hs.main(["--preflight", "--design-file", str(dup_path)])
+    assert exc.value.code == 2
+
+    # RB-OPUS-12: exact contact-event limits make min_margin invariant to --steps and symmetric
+    margins_by_steps = [
+        hs.simulate_gait(hs.default_hexapod(com_offset=(20.0, 0.0)), "tripod", steps=s).min_margin_mm
+        for s in (1, 2, 12, 120)
+    ]
+    assert all(m == pytest.approx(margins_by_steps[0], abs=1e-9) for m in margins_by_steps)
+    rear_margin = hs.simulate_gait(hs.default_hexapod(com_offset=(-20.0, 0.0)), "tripod", steps=120).min_margin_mm
+    assert margins_by_steps[0] == pytest.approx(rear_margin, abs=1e-9)
+    assert not hs.simulate_gait(hs.default_hexapod(com_offset=(85.0, 0.0)), "tripod", steps=2).stability_ok()
+    assert not hs.simulate_gait(hs.default_hexapod(com_offset=(78.9, 0.0)), "tripod", steps=120).stability_ok()
+
+    # RB-OPUS-13 / RB-OPUS-16 / CARBON-6: negative --min-margin exits 2; stability_ok strict '>' & rejects bool
+    with pytest.raises(SystemExit) as exc:
+        hs.main(["--gait", "tripod", "--min-margin", "-10"])
+    assert exc.value.code == 2
+    tip_rep = hs.simulate_gait(hs.default_hexapod(com_offset=(0.0, 140.0)), "tripod", steps=24)
+    assert tip_rep.min_margin_mm < 0.0
+    assert not tip_rep.stability_ok(-10.0)
+    ref_rep = _sim("tripod")
+    assert not ref_rep.stability_ok(ref_rep.min_margin_mm)  # strict '>' kills '>=' mutant (RB-OPUS-16)
+    with pytest.raises(TypeError):
+        ref_rep.stability_ok(True)  # type: ignore[arg-type]
+
+    # RB-OPUS-14 / RB-OPUS-16 / RB-OPUS-22: logic rail voltage, missing logic rail, 1S headroom FAIL, 6S max_input_v FAIL, 4V under-voltage
+    rep_12v_logic = hs.preflight(_replace_rail(base, "logic_5v", voltage_v=12.0, max_input_v=None))
+    assert _severities(rep_12v_logic, "logic.voltage")["logic_5v"] == "FAIL"
+    rep_no_logic = hs.preflight(dataclasses.replace(base, rails=(base.rails[0], base.rails[1])))
+    assert rep_no_logic.by_check("logic.rail")[0].severity == "FAIL"
+    rep_1s = hs.preflight(dataclasses.replace(base, battery=hs.Battery(cells=1)))
+    assert rep_1s.by_check("battery.headroom")[0].severity == "FAIL"
+    rep_low_cutoff = hs.preflight(
+        dataclasses.replace(base, battery=hs.Battery(cells=2, loaded_cutoff_cell_v=3.0))
+    )
+    assert rep_low_cutoff.by_check("battery.headroom")[0].severity == "WARN"
+    rep_6s = hs.preflight(dataclasses.replace(base, battery=hs.Battery(cells=6)))
+    assert all(f.severity == "FAIL" for f in rep_6s.by_check("rail.input_voltage"))
+    rep_4v = hs.preflight(_replace_rail(base, "servo_left", voltage_v=4.0))
+    v_finding = next(f for f in rep_4v.by_check("rail.voltage") if f.subject == "servo_left")
+    assert v_finding.severity == "FAIL"
+    assert "below minimum servo voltage" in v_finding.message
+    assert "8.4 V" not in v_finding.message
+    # Torque FAIL at >=90% stall (RB-OPUS-22)
+    assert _sim("tripod", com=(0.0, 135.0)).torque_status() == "FAIL"
+
+    # NEON-8 / RB-OPUS-14 / CARBON-6 / RB-OPUS-22: monotonicity & public helper guards
+    with pytest.raises(ValueError):
+        hs.Rail("r", "src", 6.0, continuous_a=10.0, burst_a=5.0)
+    with pytest.raises(ValueError):
+        hs.Battery(nominal_cell_v=9.0, full_cell_v=3.0, loaded_cutoff_cell_v=9.0)
+    with pytest.raises(ValueError):
+        hs.ServoModel(run_avg_a=0.5, run_peak_a=0.1, stall_a=0.1)
+    with pytest.raises(ValueError):
+        hs.Mcu(pin_recommended_a=0.05, pin_abs_max_a=0.02, package_max_a=0.2)
+    with pytest.raises(ValueError):
+        hs.GpioLoad("D2", "led", current_a=0.005, series_ohm=-10.0)
+    with pytest.raises(TypeError):
+        hs.default_hexapod(com_offset=("1", "2"))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        hs.JointAngles.from_degrees(math.nan, 0.0, -90.0)
+    with pytest.raises(ValueError):
+        hs.forward_kinematics(HEX.legs[0], hs.JointAngles(math.nan, 0.0, -1.0))
+    with pytest.raises(ValueError):
+        hs.foot_targets(HEX, hs.GAITS["tripod"], 0.0, stride_mm=math.nan)
+    with pytest.raises(TypeError):
+        hs.stability_margin([(True, 0), (100, 0), (50, 100)], (50, 20))  # type: ignore[list-item]
+    with pytest.raises(TypeError):
+        hs.leg_phase(hs.GAITS["tripod"], "LF", True)
+    with pytest.raises(ValueError, match="empty"):
+        hs.preflight(base, gaits=[])
+
+    # RB-OPUS-15 / RB-OPUS-16: CLI exits 2 on directory --svg with --gait all, 1e999 in mcu.name, NaN in string field, deep JSON
+    assert hs.main(["--gait", "all", "--svg", str(tmp_path)]) == 2
+    for idx, raw_text in enumerate(
+        (
+            json.dumps(hs.design_to_dict(base)).replace(
+                '"ATmega328P (Arduino Uno R3 / Nano)"', "1e999", 1
+            ),
+            json.dumps(hs.design_to_dict(base)).replace('"recommended"', "NaN", 1),
+            "[" * 20000 + "]" * 20000,
+        )
+    ):
+        p = tmp_path / f"malformed_{idx}.json"
+        p.write_text(raw_text, encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            hs.main(["--preflight", "--design-file", str(p), "--json"])
+        assert exc.value.code == 2, idx
+    capsys.readouterr()

@@ -31,6 +31,12 @@ SLEEP_TILT_DEG = -20.0
 
 FRAME_SCHEMA = "rocky.head.v1"
 
+_MAX_COST_RATE_USD = 1_000_000.0
+_MAX_INTERACTIONS_PER_DAY = 1_000_000.0
+_MAX_DAYS_PER_MONTH = 366
+_MAX_AVG_AUDIO_SEC = 86_400.0
+_MAX_TOKEN_OR_CHAR_COUNT = 10_000_000
+
 
 class EyeState(str, Enum):
     """Mirror of `rocky::EyeState` in `firmware/rocky_eyes.h`."""
@@ -92,6 +98,24 @@ class HeadFrame:
         return json.dumps(self.to_dict(), indent=indent, sort_keys=False, allow_nan=False)
 
 
+def _require_finite_number(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite real number (got {value!r})")
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} is out of float range") from exc
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be a finite real number (got {value!r})")
+    return fval
+
+
+def _require_int_value(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer (got {value!r})")
+    return value
+
+
 @dataclass(frozen=True)
 class CostProfile:
     """Parametric pricing model for a voice-enabled desk companion."""
@@ -103,6 +127,22 @@ class CostProfile:
     llm_output_usd_per_1m: float
     tts_usd_per_1m_chars: float
     notes: str
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("cloud", "local"):
+            raise ValueError(f"CostProfile.mode must be 'cloud' or 'local' (got {self.mode!r})")
+        for field_name, val in (
+            ("stt_usd_per_min", self.stt_usd_per_min),
+            ("llm_input_usd_per_1m", self.llm_input_usd_per_1m),
+            ("llm_output_usd_per_1m", self.llm_output_usd_per_1m),
+            ("tts_usd_per_1m_chars", self.tts_usd_per_1m_chars),
+        ):
+            rate = _require_finite_number(field_name, val)
+            if rate < 0.0 or rate > _MAX_COST_RATE_USD:
+                raise ValueError(
+                    f"CostProfile.{field_name} must be in [0, {_MAX_COST_RATE_USD:.0f}] "
+                    f"(got {val!r})"
+                )
 
 
 CLOUD_DEFAULT_PROFILE = CostProfile(
@@ -146,21 +186,6 @@ class MonthlyCostEstimate:
         return asdict(self)
 
 
-def _require_finite_number(name: str, value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} must be a finite real number (got {value!r})")
-    fval = float(value)
-    if not math.isfinite(fval):
-        raise ValueError(f"{name} must be a finite real number (got {value!r})")
-    return fval
-
-
-def _require_int_value(name: str, value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an integer (got {value!r})")
-    return value
-
-
 def _non_negative_finite_float_arg(raw: str) -> float:
     try:
         val = float(raw)
@@ -170,6 +195,10 @@ def _non_negative_finite_float_arg(raw: str) -> float:
         raise argparse.ArgumentTypeError(f"value must be finite (got {raw!r})")
     if val < 0.0:
         raise argparse.ArgumentTypeError(f"value must be non-negative (got {raw!r})")
+    if val > _MAX_INTERACTIONS_PER_DAY:
+        raise argparse.ArgumentTypeError(
+            f"value must be <= {_MAX_INTERACTIONS_PER_DAY:.0f} (got {raw!r})"
+        )
     return val
 
 
@@ -199,9 +228,12 @@ def clamp_tilt(tilt_deg: float) -> float:
 
 def _normalize_text(text: str) -> str:
     lowered = text.strip().lower()
-    # Keep contractions intact for negation checks, preserve unary minus before digits,
+    # Normalize curly/grave apostrophes to ASCII ', turn sentence periods into spaces
+    # while keeping decimal points between digits, preserve unary minus before digits,
     # and replace remaining punctuation with spaces.
-    lowered = lowered.replace("\u2019", "'")
+    for apos in ("\u2018", "\u2019", "\u02bc", "`"):
+        lowered = lowered.replace(apos, "'")
+    lowered = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", lowered)
     lowered = re.sub(r"([a-z])'([a-z])", r"\1'\2", lowered)
     cleaned = re.sub(r"(?<!\w)-(\d)", r" -\1", lowered)
     cleaned = re.sub(r"[^a-z0-9.'\-\s]+", " ", cleaned)
@@ -211,7 +243,9 @@ def _normalize_text(text: str) -> str:
 
 
 _NEGATION_RE = re.compile(
-    r"\b(?:don't|do\s+not|never|stop|cannot|can't|no\s+longer)\b",
+    r"\b(?:don'?t|doesn'?t|didn'?t|shouldn'?t|won'?t|wouldn'?t|couldn'?t|can'?t|"
+    r"do\s+not|does\s+not|did\s+not|should\s+not|will\s+not|would\s+not|could\s+not|"
+    r"never|stop|cannot|no\s+longer)\b",
     re.IGNORECASE,
 )
 _NON_SPATIAL_PHRASAL_RE = re.compile(
@@ -367,6 +401,10 @@ class RockyBrain:
     """Stateful voice-command router and expressive head simulator for Rocky."""
 
     def __init__(self, *, allow_wake_on_command: bool = False) -> None:
+        if not isinstance(allow_wake_on_command, bool):
+            raise TypeError(
+                f"allow_wake_on_command must be a bool (got {allow_wake_on_command!r})"
+            )
         self.allow_wake_on_command = allow_wake_on_command
         self.state: EyeState = EyeState.IDLE
         self.pan_deg: float = 0.0
@@ -619,18 +657,33 @@ def estimate_monthly_cost(
     vis_tok = _require_int_value("vision_tokens_per_frame", vision_tokens_per_frame)
     reply_chars = _require_int_value("avg_reply_chars", avg_reply_chars)
 
-    if interactions < 0.0:
-        raise ValueError("interactions_per_day must be non-negative")
-    if days <= 0:
-        raise ValueError("days_per_month must be positive")
-    if audio_sec < 0.0:
-        raise ValueError("avg_user_audio_sec must be non-negative")
-    if in_tok < 0 or out_tok < 0 or reply_chars < 0:
-        raise ValueError("token and character counts must be non-negative")
+    if not isinstance(profile, CostProfile):
+        raise TypeError(f"profile must be a CostProfile (got {profile!r})")
+    if interactions < 0.0 or interactions > _MAX_INTERACTIONS_PER_DAY:
+        raise ValueError(
+            f"interactions_per_day must be in [0, {_MAX_INTERACTIONS_PER_DAY:.0f}]"
+        )
+    if days <= 0 or days > _MAX_DAYS_PER_MONTH:
+        raise ValueError(f"days_per_month must be in [1, {_MAX_DAYS_PER_MONTH}]")
+    if audio_sec < 0.0 or audio_sec > _MAX_AVG_AUDIO_SEC:
+        raise ValueError(f"avg_user_audio_sec must be in [0, {_MAX_AVG_AUDIO_SEC:.0f}]")
+    if (
+        in_tok < 0
+        or out_tok < 0
+        or reply_chars < 0
+        or in_tok > _MAX_TOKEN_OR_CHAR_COUNT
+        or out_tok > _MAX_TOKEN_OR_CHAR_COUNT
+        or reply_chars > _MAX_TOKEN_OR_CHAR_COUNT
+    ):
+        raise ValueError(
+            f"token and character counts must be in [0, {_MAX_TOKEN_OR_CHAR_COUNT}]"
+        )
     if not (0.0 <= vis_frac <= 1.0):
         raise ValueError("vision_fraction must be between 0.0 and 1.0")
-    if vis_tok < 0:
-        raise ValueError("vision_tokens_per_frame must be non-negative")
+    if vis_tok < 0 or vis_tok > _MAX_TOKEN_OR_CHAR_COUNT:
+        raise ValueError(
+            f"vision_tokens_per_frame must be in [0, {_MAX_TOKEN_OR_CHAR_COUNT}]"
+        )
 
     monthly_interactions = interactions * float(days)
     stt_minutes = monthly_interactions * (audio_sec / 60.0)
@@ -652,6 +705,16 @@ def estimate_monthly_cost(
     )
 
     total_usd = stt_usd + llm_usd + vision_usd + tts_usd
+    for label, amount in (
+        ("monthly_interactions", monthly_interactions),
+        ("stt_usd", stt_usd),
+        ("llm_usd", llm_usd),
+        ("vision_usd", vision_usd),
+        ("tts_usd", tts_usd),
+        ("total_usd", total_usd),
+    ):
+        if not math.isfinite(amount):
+            raise ValueError(f"Cost calculation overflowed: {label} is non-finite")
     return MonthlyCostEstimate(
         profile_name=profile.name,
         mode=profile.mode,
@@ -774,13 +837,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cost:
         try:
             comparison = compare_cloud_vs_local(args.interactions_per_day)
+            if args.json_only:
+                payload = {k: v.to_dict() for k, v in comparison.items()}
+                rendered = json.dumps(payload, indent=2, allow_nan=False)
+            else:
+                rendered = _format_cost_report(comparison)
         except ValueError as exc:
             parser.error(str(exc))
-        if args.json_only:
-            payload = {k: v.to_dict() for k, v in comparison.items()}
-            print(json.dumps(payload, indent=2, allow_nan=False))
-        else:
-            print(_format_cost_report(comparison))
+        print(rendered)
         return 0
 
     if args.demo:

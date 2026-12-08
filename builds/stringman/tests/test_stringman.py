@@ -1,6 +1,6 @@
 """Stringman (Neufangled Arpeggio) build suite tests.
 
-Covers the shared 13-column BOM (exact $634.05 total, the Foxtech motor trap, no
+Covers the shared 13-column BOM (exact $631.05 total, the Foxtech motor trap, no
 BNO085 IMU), the manual and order schedule, and the stdlib CDPR room calculator:
 exact statics with a force residual under 1e-9 N, min-max optimality, the 28 N
 brake near the ceiling, the ceiling-fan rule, cut lengths, and well-formed SVG.
@@ -328,7 +328,7 @@ def test_order_schedule_waves_cover_the_bom(
         subtotal = sum(Decimal(bom_by_id[rid]["line_usd"]) for rid in ids)
         assert f"${subtotal:,.2f}" in sections[wave], (wave, subtotal)
     for rid in WAVES["0"]:
-        assert re.search(r"AliExpress|Foxtech|Neufangled", bom_by_id[rid]["vendor"]), rid
+        assert re.search(r"AliExpress|Foxtech|Neufangled|Seeed", bom_by_id[rid]["vendor"]), rid
     assigned = {rid for ids in WAVES.values() for rid in ids}
     carried = {rid for rid, row in bom_by_id.items() if row["status"] == "reused_from_so101"}
     assert assigned | carried == set(bom_by_id)
@@ -745,3 +745,94 @@ def test_hardened_validators_center_min_tension_and_cli_edges(
     assert rc.main([*base, "--grid", "4", "--levels", "3", "--svg", str(tmp_path)]) == 2
     assert rc.main([*base, "--grid", "4", "--levels", "3", "--payload", "50", "--json"]) == 1
     capsys.readouterr()
+
+
+def test_r3_brake_trip_slack_fix_first_z_bounds_and_timeline(
+    tmp_path: Path, manual: str, bom_by_id: dict[str, dict[str, str]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    # RB-OPUS-10: cell whose lowest non-negative split exceeds 28 N is over_limit, NEVER slack
+    spec_22 = rc.RoomSpec(**EXAMPLE_ROOM, payload_kg=2.2)
+    sol = rc.solve_hub(spec_22, 0.97854, 0.07625, 1.25417)
+    assert sol.status == rc.STATUS_OVER_LIMIT
+    assert sol.peak_tension_n > spec_22.tension_limit_n
+    for room in TEST_ROOMS:
+        for payload in (0.5, 1.0, 2.2):
+            spec_p = rc.RoomSpec(**room, payload_kg=payload)
+            ws = rc.evaluate_workspace(spec_p, nx=12, ny=12, nz=8)
+            for sample in ws.samples:
+                if sample.status == rc.STATUS_SLACK:
+                    assert sample.peak_tension_n <= spec_p.tension_limit_n + 1e-9
+
+    # NEON-4 / CARBON-4 / RB-OPUS-21: solve_hub rejects negative/bool/NaN payload_kg & degenerate corner stays >=0
+    spec = rc.RoomSpec(**EXAMPLE_ROOM)
+    for bad_payload in (-0.1, True, False, math.nan, math.inf):
+        with pytest.raises(ValueError):
+            rc.solve_hub(spec, 2.0, 1.8, 1.0, payload_kg=bad_payload)
+    corner_sol = rc.solve_hub(spec, 0.0, 0.0, 1.0)
+    assert min(corner_sol.tensions_n) >= -1e-11
+    assert corner_sol.residual_n < 1e-9
+
+    # CARBON-4: grid counts & tension_fill validation
+    for bad_n in (0, 1, True, False, 2.5):
+        with pytest.raises(ValueError):
+            rc.evaluate_workspace(spec, nx=bad_n)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            rc.evaluate_section(spec, nx=bad_n)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            rc.floor_capacity(spec, nx=bad_n)  # type: ignore[arg-type]
+    for args in ((math.nan, 28.0), (10.0, 0.0), (10.0, -1.0), (True, 28.0)):
+        with pytest.raises(ValueError):
+            rc.tension_fill(*args)  # type: ignore[arg-type]
+
+    # NEON-4 / RB-OPUS-18: step 4 first_z is always feasible for bare gripper (or warns)
+    cx, cy = spec.length_m / 2.0, spec.width_m / 2.0
+    for min_t in (3.5, 5.0, 6.0):
+        for payload in (0.0, 2.2):
+            sp = rc.RoomSpec(**EXAMPLE_ROOM, min_tension_n=min_t, payload_kg=payload)
+            rep = rc.report_text(rc.analyze(sp, nx=6, ny=6, nz=4, section_nz=4))
+            m = re.search(r"4\. First powered motion .* z = ([0-9.]+) m", rep)
+            assert m is not None, (min_t, payload, rep)
+            first_z = float(m.group(1))
+            bare_sol = rc.solve_hub(sp, cx, cy, first_z, payload_kg=0.0)
+            assert bare_sol.feasible, (min_t, payload, first_z, bare_sol)
+    # Heavy bare gripper has no safe bare-gripper center hub height
+    heavy_infeasible = rc.RoomSpec(**EXAMPLE_ROOM, gripper_mass_kg=10.0)
+    rep_warn = rc.report_text(rc.analyze(heavy_infeasible, nx=4, ny=4, nz=3, section_nz=3))
+    assert "4. WARNING: no safe bare-gripper hub height" in rep_warn
+
+    # RB-OPUS-19 / RB-OPUS-21: plausibility bounds, --svg "", JSON residual precision, --gripper-mass 10
+    for bad_cli in (
+        ["--length", "1e200", "--width", "3.66", "--height", "2.44"],
+        ["--length", "4.27", "--width", "3.66", "--height", "2.44", "--spool-reserve", "1.7e308"],
+        ["--length", "1e-9", "--width", "3.66", "--height", "2.44"],
+        ["--length", "427", "--width", "366", "--height", "244"],
+        ["--length", "4.27", "--width", "3.66", "--height", "2.44", "--svg", ""],
+    ):
+        assert rc.main(bad_cli) == 2, bad_cli
+    capsys.readouterr()
+    assert rc.main(["--length", "4.27", "--width", "3.66", "--height", "2.44", "--grid", "6", "--levels", "4", "--json"]) == 0
+    jdata = json.loads(capsys.readouterr().out)
+    assert 0.0 <= jdata["workspace"]["max_residual_n"] < 1e-9
+    # Verify non-zero residual is not truncated to 0.0 by 6-decimal rounding
+    exact_ws = rc.analyze(spec, nx=6, ny=6, nz=4, section_nz=4)
+    if exact_ws.workspace.max_residual_n > 0.0:
+        assert jdata["workspace"]["max_residual_n"] > 0.0
+
+    # Heavy bare gripper does not report negative static payload
+    heavy = rc.RoomSpec(**EXAMPLE_ROOM, gripper_mass_kg=10.0)
+    heavy_rep = rc.report_text(rc.analyze(heavy, nx=4, ny=4, nz=3, section_nz=3))
+    assert "static payload -" not in heavy_rep
+    assert "0.00 kg (bare gripper exceeds brake" in heavy_rep
+
+    # --strict exits 1 on out-of-range room warnings
+    assert rc.main(["--length", "2.0", "--width", "1.5", "--height", "2.0", "--grid", "4", "--levels", "3", "--strict"]) == 1
+    capsys.readouterr()
+
+    # RB-OPUS-17: timeline powered motor bench-spin and gripper 22-pin ribbon wait for Dec 29-30 SM-07/SM-14
+    assert bom_by_id["SM-06"]["lead_time_days"] == "10"
+    assert "Seeed Studio" in bom_by_id["SM-06"]["vendor"]
+    dec22_line = next(line for line in manual.splitlines() if line.startswith("| About Dec 22 |"))
+    assert "waits for the 24 V 5 A supplies in SM-07" in dec22_line
+    dec30_line = next(line for line in manual.splitlines() if line.startswith("| Dec 30 – Jan 2 |"))
+    assert "Bench-spin all four DM-H6215 motors" in dec30_line
+    assert "SM-14" in dec30_line

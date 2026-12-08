@@ -325,6 +325,13 @@ def test_python_non_finite_sleep_gating_cost_cli_and_nlp_hardening() -> None:
 
     for negated_or_idiom in (
         "don't look left",
+        "dont look left",
+        "don\u2018t look left",
+        "don`t look left",
+        "shouldn't look left",
+        "shouldnt look right",
+        "won't go to sleep",
+        "doesn't look up",
         "do not go to sleep",
         "never wake up",
         "stop looking right",
@@ -334,6 +341,49 @@ def test_python_non_finite_sleep_gating_cost_cli_and_nlp_hardening() -> None:
     ):
         parsed = rocky_brain.parse_voice_intent(negated_or_idiom)
         assert parsed.intent == rocky_brain.Intent.UNKNOWN, negated_or_idiom
+
+    # RB-OPUS-2: STT-punctuated bare directional commands parse cleanly while preserving decimals
+    for stt_phrase, exp_intent, exp_angle in (
+        ("Left.", rocky_brain.Intent.LOOK_LEFT, None),
+        ("Right.", rocky_brain.Intent.LOOK_RIGHT, None),
+        ("Up.", rocky_brain.Intent.LOOK_UP, None),
+        ("Down.", rocky_brain.Intent.LOOK_DOWN, None),
+        ("Left 30.", rocky_brain.Intent.LOOK_LEFT, 30.0),
+        ("Left 22.5.", rocky_brain.Intent.LOOK_LEFT, 22.5),
+        ("left...", rocky_brain.Intent.LOOK_LEFT, None),
+    ):
+        parsed = rocky_brain.parse_voice_intent(stt_phrase)
+        assert parsed.intent == exp_intent, stt_phrase
+        assert parsed.requested_angle_deg == exp_angle, stt_phrase
+
+    # NEON-7 / CARBON-5: CostProfile validates rates & mode; RockyBrain validates bool flag
+    for bad_rate in (math.nan, math.inf, -1.0, 1e9, True):
+        with pytest.raises((TypeError, ValueError)):
+            rocky_brain.CostProfile(
+                name="bad",
+                mode="cloud",
+                stt_usd_per_min=bad_rate,  # type: ignore[arg-type]
+                llm_input_usd_per_1m=0.1,
+                llm_output_usd_per_1m=0.1,
+                tts_usd_per_1m_chars=1.0,
+                notes="bad",
+            )
+    with pytest.raises(ValueError, match="mode"):
+        rocky_brain.CostProfile("bad", "hybrid", 0.0, 0.0, 0.0, 0.0, "bad")
+    for bad_flag in ("false", "no", 1):
+        with pytest.raises(TypeError, match="allow_wake_on_command"):
+            rocky_brain.RockyBrain(allow_wake_on_command=bad_flag)  # type: ignore[arg-type]
+
+    # RB-OPUS-1: finite overflow inputs & huge ints exit 2 / raise ValueError cleanly
+    with pytest.raises(ValueError):
+        rocky_brain.estimate_monthly_cost(interactions_per_day=1e308)
+    with pytest.raises(ValueError):
+        rocky_brain.estimate_monthly_cost(avg_input_tokens=10**400)
+    for huge_cli in ("5e307", "1e308"):
+        for extra in ([], ["--json"]):
+            with pytest.raises(SystemExit) as exc:
+                rocky_brain.main(["--cost", "--interactions-per-day", huge_cli, *extra])
+            assert exc.value.code == 2, (huge_cli, extra)
 
 
 def test_no_personal_local_paths_committed() -> None:
@@ -409,6 +459,52 @@ int main() {
     float pos_after = huge_dt_axis.update(0.02f);
     require(std::isfinite(pos_after) && pos_after >= -60.0f && pos_after <= 60.0f,
             "subsequent update after huge dt must remain finite and bounded");
+
+    // 1c. CARBON-5: wide finite bounds clamp safely to [-360, +360] with zero float32 UB/freeze.
+    SmoothServoAxis wide_axis(-2e38f, 2e38f, 10.0f, 180.0f, -2e38f);
+    require(approx(wide_axis.min_deg(), -360.0f, 1e-3f), "wide min_deg clamped to -360");
+    require(approx(wide_axis.max_deg(), 360.0f, 1e-3f), "wide max_deg clamped to +360");
+    wide_axis.set_target(2e38f);
+    float wide_p1 = wide_axis.update(5.0f);
+    require(std::isfinite(wide_p1) && wide_p1 > -359.0f, "wide axis must advance, not freeze");
+    float wide_p2 = wide_axis.update(1e38f);
+    require(std::isfinite(wide_p2) && approx(wide_p2, 360.0f, 1e-3f),
+            "wide axis update(1e38f) settles cleanly without UBSan float-cast-overflow");
+
+    // 1d. RB-OPUS-6: non-finite HeadMotionController tilt gains fall back to tilt defaults (9.0 / 140.0).
+    HeadMotionController nan_head(kNan, kNan, kNan, kNan);
+    require(approx(nan_head.pan_natural_freq_rad_s(), kDefaultPanNaturalFreqRadS, 1e-3f),
+            "NaN pan omega fallback");
+    require(approx(nan_head.tilt_natural_freq_rad_s(), kDefaultTiltNaturalFreqRadS, 1e-3f),
+            "NaN tilt omega must fall back to tilt default 9.0");
+    require(approx(nan_head.pan_max_slew_deg_per_sec(), kDefaultPanMaxSlewDegPerSec, 1e-3f),
+            "NaN pan slew fallback");
+    require(approx(nan_head.tilt_max_slew_deg_per_sec(), kDefaultTiltMaxSlewDegPerSec, 1e-3f),
+            "NaN tilt slew must fall back to tilt default 140.0");
+
+    // 1e. RB-OPUS-5: exhaustive step-from-rest overshoot sweep across fine, coarse (0.25/0.5 s), and huge dt.
+    const float sweep_dts[] = {0.001f, 0.01f, 0.02f, 0.05f, 0.1f, 0.2f, 0.25f, 0.5f, 1.0f, 2.9f, 1e38f};
+    for (float step_dt : sweep_dts) {
+        for (int start_i = -60; start_i <= 60; start_i += 15) {
+            for (int target_i = -60; target_i <= 60; target_i += 7) {
+                const float start_f = static_cast<float>(start_i);
+                const float target_f = static_cast<float>(target_i);
+                SmoothServoAxis ax(kPanMinDeg, kPanMaxDeg, kDefaultPanNaturalFreqRadS,
+                                   kDefaultPanMaxSlewDegPerSec, start_f);
+                ax.set_target(target_f);
+                const int n_steps = (step_dt >= 100.0f) ? 3 : 40;
+                for (int k = 0; k < n_steps; ++k) {
+                    const float p = ax.update(step_dt);
+                    require(std::isfinite(p), "sweep position finite");
+                    if (target_f >= start_f) {
+                        require(p <= target_f + 1e-4f, "pan step from rest overshot upward");
+                    } else {
+                        require(p >= target_f - 1e-4f, "pan step from rest overshot downward");
+                    }
+                }
+            }
+        }
+    }
 
     RockyHeadController ctrl(0x12345678U);
 

@@ -161,8 +161,9 @@ CATALOG: tuple[BuildInfo, ...] = (
         guide="builds/xlerobot/XLEROBOT-BUILD.md",
         tool="builds/xlerobot/tools/omni_kinematics.py",
         run="python3 builds/xlerobot/tools/omni_kinematics.py --demo",
-        key_trap="12 V LiFePO4 reaches the servos only through the 15 A fuse, the E-stop and "
-        "two locked 7.4 V bucks; never straight to a servo board",
+        key_trap="12 V LiFePO4 feeds a 30 A+ master disconnect, 15 A servo fuse + 40 A DC E-stop "
+        "contactor + two locked 7.4 V bucks, and a 5 A logic fuse + dedicated 5 V bucks for Pi 5 "
+        "and USB hub; never raw pack voltage to a servo board or 5 V/12 V hub",
         role="Phase two of the SO-101 pair: both arms on an IKEA RASKOG cart with omni wheels",
         compare=(("Upstream headline", "660.00"),),
     ),
@@ -259,6 +260,7 @@ class Build:
     directory: Path
     info: BuildInfo | None = None
     rows: list[BomRow] = field(default_factory=list)
+    extra_boms: list[tuple[Path, list[BomRow]]] = field(default_factory=list)
     has_bom: bool = False
 
     @property
@@ -600,7 +602,9 @@ def load_builds(root: Path) -> tuple[list[Build], list[Issue]]:
                 Issue("error", "build", relpath(directory, root), None, "build has no bom.csv")
             )
         for extra in sorted(directory.glob("bom?*.csv")):
-            issues.extend(parse_bom(extra, root, build.slug)[1])
+            extra_rows, extra_problems = parse_bom(extra, root, build.slug)
+            issues.extend(extra_problems)
+            build.extra_boms.append((extra, extra_rows))
         builds.append(build)
     builds.sort(key=lambda b: (b.sequence, b.slug))
     return builds, issues

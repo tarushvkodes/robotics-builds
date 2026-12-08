@@ -15,8 +15,8 @@
 | **Target Mass** | ~400 g (no motors inside the fingers) |
 | **Arm Interface** | Community SO-ARM wrist interface onto SO-101 follower wrist (replaces stock Reachy 2 wrist) |
 | **1-Hand Self-Sourced (Whole-Spool Checkout)** | **$171.82** exact ([`bom.csv`](bom.csv); **$133.49** mass-prorated parts basis) |
-| **Pair Self-Sourced (Whole-Spool Checkout)** | **$286.76** exact ([`bom_pair.csv`](bom_pair.csv); **$250.33** mass-prorated parts basis) |
-| **Pair with Simultaneous 3rd Driver Board** | **$297.36** (adds optional 3rd `WS-25514` board `$10.60`, sitting inside `$285–$305`) |
+| **Pair Self-Sourced (Whole-Spool Checkout)** | **$286.76** exact ([`bom_pair.csv`](bom_pair.csv); **$253.09** mass-prorated parts basis) |
+| **Pair with 3rd Driver Board (Sequential PSU)** | **$297.36** (adds optional 3rd `WS-25514` board `$10.60`, sitting inside `$285–$305`; adding a dedicated 5 V/5 A PSU `+$10.00` for simultaneous dual-arm + dual-hand operation brings it to **$307.36**) |
 | **Alternative Benchmark** | **$99.00** Seeed Studio complete right-hand kit (decision still open) |
 
 ---
@@ -77,16 +77,17 @@ Control electronics and power carry over sequentially from the SO-101 build (`st
 
 ---
 
-## 4. Pair Self-Sourced BOM (`$286.76` Whole-Spool Checkout / `$250.33` Prorated Parts Basis)
+## 4. Pair Self-Sourced BOM (`$286.76` Whole-Spool Checkout / `$253.09` Prorated Parts Basis)
 
 Building both left and right hands amortizes both the multi-pack hardware items (threaded rod pack `$3.34`, `D2×10` pin pack `$1.75`, `D2×16` pin pack `$1.85`, M2/M2.5/M3 screw/washer assortment `$6.95` — saving `$13.89`) AND both 1 kg filament spools (`$42.99` covers both hands cleanly, saving `$42.99` versus two separate spool purchases). Full line-by-line CSV is in [`bom_pair.csv`](bom_pair.csv).
 
 | Cost Layer | Amount (USD) | Notes |
 | --- | ---: | --- |
 | **Pair Whole-Spool Checkout (`bom_pair.csv`)** | **$286.76** | 16× SCS0009 (`$144.00`), 4× M2 L19 10-packs (`$52.76`), 16× igus (`$19.20`), shared rods/pins/fasteners (`$13.89`), 2× cables/wrist hw (`$13.92`), 1 kg PLA+ (`$15.00`), 1 kg TPE 83A (`$27.99`) |
-| *For reference: mass-prorated parts basis (~360 g PLA+ + ~140 g TPE)* | *$250.33* | *Replaces `$42.99` full spools with `$9.32` consumed plastic mass (not a vendor checkout total)* |
+| *For reference: mass-prorated parts basis (~360 g PLA+ + ~140 g TPE)* | *$253.09* | *Replaces `$42.99` full spools with `$9.32` consumed plastic mass (`$286.76 − $42.99 + $9.32`, not a vendor checkout total)* |
 | Add optional 3rd Waveshare driver board (`WS-25514`) | `+$10.60` | Eliminates USB cable swapping between LeRobot (STS) and AmazingHand (SCS) |
-| **Pair Honest Cash-Out (with 3rd driver board)** | **$297.36** | Sits squarely in the **$285–$305** budget band |
+| **Pair Cash-Out (with 3rd driver board, sequential 5 V PSU)** | **$297.36** | Sits squarely in the **$285–$305** budget band |
+| **Pair Full Simultaneous Add-On (3rd board `+$10.60` + dedicated 5 V/5 A PSU `+$10.00`)** | **$307.36** | Independent 5 V rail for simultaneous dual-arm + dual-hand operation (outside `$285–$305` by `$2.36`) |
 
 ---
 
@@ -96,9 +97,9 @@ Building both left and right hands amortizes both the multi-pack hardware items 
 
 | Dimension | Self-Sourced (1 Hand, Whole-Spool) | Self-Sourced (Pair, Whole-Spool) | Seeed Studio Complete Right-Hand Kit |
 | --- | --- | --- | --- |
-| **Cost (USD)** | **$171.82** checkout (`$133.49` parts) | **$286.76** checkout (`$297.36` w/ 3rd board) | **$99.00** (+ shipping/tax) |
+| **Cost (USD)** | **$171.82** checkout (`$133.49` parts) | **$286.76** checkout (`$297.36` w/ 3rd board; `$307.36` full simultaneous) | **$99.00** (+ shipping/tax) |
 | **8× SCS0009-C001 Servos** | Included (`$72.00`, Seeed) | 16× Included (`$144.00`, Seeed) | Included |
-| **Driver Board & 5 V PSU** | `$0` SO-101 carry-over (`+$10.60` opt.) | `$0` SO-101 carry-over (`+$10.60` opt.) | **Included** (driver PCBA + 5 V/3 A PSU) |
+| **Driver Board & PSU** | `$0` SO-101 carry-over (`+$10.60` opt. 3rd board; `+$10.00` ded. 5 V PSU) | `$0` SO-101 carry-over (`+$10.60` opt. 3rd board; `+$10.00` ded. 5 V PSU) | **Included** (XIAO-compatible driver PCBA + **12 V / 3 A** 5.5×2.5 mm adapter — onboard-regulated for Seeed PCBA ONLY; **NEVER** plug into Waveshare `WS-25514` or SO-101/AmazingHand 5 V servo bus!) |
 | **Structure Material** | Self-printed PLA+ (custom colors) | Self-printed PLA+ (custom colors) | Pre-printed ABS structure included |
 | **Flexible Soft Finger Shells** | **Self-printed Filaflex 82A / eSUN TPE 83A** | **Self-printed Filaflex 82A / eSUN TPE 83A** | Standard kit shells (verify hardness/material per batch) |
 | **SO-ARM Wrist Interface** | Print community SO-ARM STL directly | Print L+R community SO-ARM STLs | Must still print SO-ARM wrist mount separately |
@@ -107,7 +108,7 @@ Building both left and right hands amortizes both the multi-pack hardware items 
 
 ### Honest Takeaway
 
-- **For 1 right hand purely on cost:** Seeed's **$99 complete kit undercuts self-sourcing ($171.82 whole-spool / $133.49 parts basis) by $72.82 checkout ($34.49 parts basis)** AND includes its own servo driver board + 5 V / 3 A adapter — effectively eliminating the M2 L19 pack-pricing tax, the full-spool outlay, and the need for a 3rd Waveshare board.
+- **For 1 right hand purely on cost:** Seeed's **$99 complete kit undercuts self-sourcing ($171.82 whole-spool / $133.49 parts basis) by $72.82 checkout ($34.49 parts basis)** AND includes its own XIAO-compatible servo driver PCBA + **12 V / 3 A** (5.5×2.5 mm) power adapter — effectively eliminating the M2 L19 pack-pricing tax, the full-spool outlay, and the need for a 3rd Waveshare board. **Safety warning:** label the kit's 12 V / 3 A brick immediately and NEVER plug it into the SO-101 Waveshare `WS-25514` board or directly onto a 5 V SCS0009 / 7.4 V STS3215 bus (the kit's Seeed PCBA regulates 12 V down onboard; Waveshare `WS-25514` passes input barrel voltage straight to the servo rail).
 - **When self-sourcing still wins:** If you want self-printed flexible **Filaflex 82A / eSUN TPE 83A** shells, custom colorways matching your SO-101 arm prints, direct integration of the community **SO-ARM wrist mount**, or spare M2/pin/bushing stock shared with a left/right pair.
 - **Hybrid option worth noting:** Buying the `$99` Seeed right-hand kit and printing only the community SO-ARM wrist mount + custom TPE 83A soft shells locally gives the lowest single-hand cash outlay while keeping the compliant shells and wrist fit.
 

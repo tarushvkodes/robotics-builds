@@ -85,7 +85,7 @@ def test_bom_schema_and_exact_penny_arithmetic() -> None:
 
     headers, rows = _load_bom_rows()
     assert headers == EXPECTED_BOM_HEADERS
-    assert len(rows) == 17
+    assert len(rows) == 18
 
     seen_ids: set[str] = set()
     incremental_total = Decimal("0.00")
@@ -133,11 +133,11 @@ def test_bom_schema_and_exact_penny_arithmetic() -> None:
             incremental_total += line
 
     assert len(reused_rows) == 1
-    assert incremental_total == Decimal("523.55")
+    assert incremental_total == Decimal("541.05")
     laptop_incremental = incremental_total - Decimal(by_id["XLE-06"]["line_usd"])
-    assert laptop_incremental == Decimal("408.55")
-    assert PHASE1_SO101_ALLIN_USD + incremental_total == Decimal("871.73")
-    assert PHASE1_SO101_ALLIN_USD + laptop_incremental == Decimal("756.73")
+    assert laptop_incremental == Decimal("426.05")
+    assert PHASE1_SO101_ALLIN_USD + incremental_total == Decimal("889.23")
+    assert PHASE1_SO101_ALLIN_USD + laptop_incremental == Decimal("774.23")
 
 
 def test_bom_contains_required_xlerobot_components_and_trap_warnings() -> None:
@@ -165,20 +165,34 @@ def test_bom_contains_required_xlerobot_components_and_trap_warnings() -> None:
     assert len(omni_rows) == 1
     assert int(omni_rows[0]["qty"]) == 3
 
-    # Dual 7.4V/10A servo bucks + dedicated 5V/5A Pi PD buck + powered 7-port hub
+    # Dual 7.4V/10A servo bucks + dedicated 5V/5A Pi PD buck + dedicated 5V/5A USB hub buck + 7-port hub
     assert int(by_id["XLE-10A"]["qty"]) == 2
     assert "7.4V" in by_id["XLE-10A"]["item"] and "10A" in by_id["XLE-10A"]["item"]
-    assert "15V" in by_id["XLE-10A"]["trap_warning"]
+    assert ">=15V" in by_id["XLE-10A"]["item"] and "15V" in by_id["XLE-10A"]["trap_warning"]
     assert "multimeter" in by_id["XLE-10A"]["trap_warning"].lower()
     assert int(by_id["XLE-10B"]["qty"]) == 1
-    assert "5V/5A" in by_id["XLE-10B"]["item"]
+    assert "5V/5A" in by_id["XLE-10B"]["item"] and ">=15V" in by_id["XLE-10B"]["item"]
+    # RB-OPUS-24: USB hub is powered through dedicated >=15V-input Buck #3 (XLE-10C), never raw 14.6V
+    assert int(by_id["XLE-10C"]["qty"]) == 1
+    assert "5V/5A" in by_id["XLE-10C"]["item"] and ">=15V" in by_id["XLE-10C"]["item"]
+    assert "15V" in by_id["XLE-10C"]["trap_warning"]
     assert "7-Port" in by_id["XLE-12"]["item"]
+    assert "Buck #3" in by_id["XLE-12"]["item"] and "XLE-10C" in by_id["XLE-12"]["item"]
+    assert "14.6V" in by_id["XLE-12"]["trap_warning"]
+
+    # RB-OPUS-25 / RB-OPUS-34 / RB-OPUS-39: E-stop contactor DC rating >=15A, flyback diode,
+    # 30A+ master battery disconnect, and explicit 14 AWG / 18 AWG wire gauges
+    xle11_all = f"{by_id['XLE-11']['item']} {by_id['XLE-11']['trap_warning']}"
+    assert "40A DC" in xle11_all
+    assert "1N4007" in xle11_all and "flyback" in xle11_all.lower()
+    assert "master battery disconnect" in xle11_all.lower()
+    assert "14 AWG" in xle11_all and "18 AWG" in xle11_all
+    assert "servo branch" in by_id["XLE-11"]["trap_warning"].lower()
 
     # Critical hardware traps
     assert "7.4V" in by_id["XLE-00"]["trap_warning"]
     assert "12V" in by_id["XLE-04"]["trap_warning"]
     assert "12V" in by_id["XLE-09"]["trap_warning"]
-    assert "servo branch" in by_id["XLE-11"]["trap_warning"].lower()
 
 
 def test_guide_fixes_torque_usb_power_and_totals() -> None:
@@ -190,11 +204,19 @@ def test_guide_fixes_torque_usb_power_and_totals() -> None:
         "7-Port",
         "Buck #1A",
         "Buck #1B",
+        "Buck #3",
+        "XLE-10C",
+        "40A",
+        "1N4007",
+        "master battery disconnect",
+        "14 AWG",
+        "18 AWG",
         "usb_max_current_enable=1",
-        "$523.55",
-        "$871.73",
-        "$408.55",
-        "416.7 min",
+        "$541.05",
+        "$889.23",
+        "$426.05",
+        "$774.23",
+        "402.5 min",
         "40 RPM",
     ):
         assert token in guide, f"Missing {token!r} in XLEROBOT-BUILD.md"
@@ -204,6 +226,21 @@ def test_guide_fixes_torque_usb_power_and_totals() -> None:
     assert "C046 (1/147, ~12.8 kg·cm)" not in guide
     assert "RFC-4180" not in guide
     assert "Powered 4-Port USB" not in guide
+    assert "Direct 12V Barrel Feed" not in guide
+
+    # RB-OPUS-39: assert EVERY numeric cell in the XLEROBOT-BUILD.md power/runtime table
+    # dynamically against estimate_power_budget() so doc drift can never pass silently.
+    for prof_name in ("idle_standby", "chore_teleop", "heavy_navigation"):
+        pi = estimate_power_budget(prof_name, include_onboard_sbc=True)
+        lp = estimate_power_budget(prof_name, include_onboard_sbc=False)
+        expected_row = (
+            f"| `{prof_name}` | `{pi.total_load_w:.1f} W` | "
+            f"`{pi.battery_avg_power_w:.1f} W` / `{pi.battery_avg_current_a:.2f} A` | "
+            f"`{pi.battery_peak_current_a:.2f} A` | "
+            f"`{pi.estimated_runtime_hours:.2f} h` (`{pi.estimated_runtime_minutes:.1f} min`) | "
+            f"`{lp.estimated_runtime_hours:.2f} h` (`{lp.estimated_runtime_minutes:.1f} min`) |"
+        )
+        assert expected_row in guide, f"Power table mismatch for {prof_name}:\nExpected: {expected_row}"
 
 
 def test_no_personal_local_paths_in_committed_build_files() -> None:
@@ -260,9 +297,13 @@ def test_ik_fk_round_trip_arbitrary_velocities_and_azimuths(
     wheel_speeds = inverse_kinematics(twist, geom)
     recovered = forward_kinematics(wheel_speeds, geom)
 
-    assert abs(recovered.vx_m_s - twist.vx_m_s) < 1e-9
-    assert abs(recovered.vy_m_s - twist.vy_m_s) < 1e-9
-    assert abs(recovered.omega_rad_s - twist.omega_rad_s) < 1e-9
+    assert abs(recovered.vx_m_s - twist.vx_m_s) < 1e-13
+    assert abs(recovered.vy_m_s - twist.vy_m_s) < 1e-13
+    assert abs(recovered.omega_rad_s - twist.omega_rad_s) < 1e-13
+    if azimuths_deg == (0.0, 120.0, 240.0):
+        assert abs(recovered.vx_m_s - twist.vx_m_s) < 1e-15
+        assert abs(recovered.vy_m_s - twist.vy_m_s) < 1e-15
+        assert abs(recovered.omega_rad_s - twist.omega_rad_s) < 1e-15
 
 
 @pytest.mark.parametrize(
@@ -720,3 +761,55 @@ def test_cli_plausibility_warning_on_millimeter_typo_wheel_radius() -> None:
     assert proc.returncode == 0
     _ = _strict_json_loads(proc.stdout)
     assert "plausibility" in proc.stderr.lower() or "outside" in proc.stderr.lower()
+
+
+def test_r3_roundtrip_gate_battery_overflow_demo_conflicts_and_bool_guards() -> None:
+    # RB-OPUS-37: near-gate azimuth triplet stays < 1e-13 (not misleading < 1e-15)
+    near_gate = OmniBaseGeometry.from_degrees(wheel_azimuths_deg=(0.0, 10.0, 249.0))
+    for twist in (
+        ChassisTwist(0.25, -0.18, 0.90),
+        ChassisTwist(-0.40, 0.35, -1.75),
+        ChassisTwist(0.12, 0.44, 2.05),
+    ):
+        rec = forward_kinematics(inverse_kinematics(twist, near_gate), near_gate)
+        assert abs(rec.vx_m_s - twist.vx_m_s) < 1e-13
+        assert abs(rec.vy_m_s - twist.vy_m_s) < 1e-13
+        assert abs(rec.omega_rad_s - twist.omega_rad_s) < 1e-13
+
+    # NEON-8 / CARBON-6 / RB-OPUS-39: non-bool include_onboard_sbc raises TypeError
+    for bad_flag in ("false", "no", 1, 0):
+        with pytest.raises(TypeError, match="include_onboard_sbc"):
+            estimate_power_budget("chore_teleop", include_onboard_sbc=bad_flag)  # type: ignore[arg-type]
+
+    # RB-OPUS-39: huge scale raises scale error naming radius (not blaming azimuths), no nan output
+    with pytest.raises(ValueError, match="wheel_radius_m"):
+        OmniBaseGeometry(wheel_radius_m=1e4)
+    with pytest.raises(ValueError, match="base_radius_m"):
+        OmniBaseGeometry(base_radius_m=1e308)
+
+    # RB-OPUS-35 / RB-OPUS-36 / RB-OPUS-39: CLI overflow, scale, and --demo conflicts exit 2 cleanly
+    for bad_cli in (
+        ["--battery-ah", "1e308", "--json"],
+        ["--battery-ah", "1e308"],
+        ["--wheel-radius-m", "1e4", "--json"],
+        ["--base-radius-m", "1e308", "--json"],
+        ["--demo", "--no-sbc"],
+        ["--demo", "--profile", "heavy_navigation"],
+        ["--demo", "--vx", "0.1"],
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(TOOL_PATH), *bad_cli],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 2, (bad_cli, proc.stdout, proc.stderr)
+        assert "Traceback" not in proc.stderr
+
+    # RB-OPUS-39: Laptop-on-Shelf mode accounts for Buck #3 conversion efficiency (90%)
+    idle_lp = estimate_power_budget("idle_standby", include_onboard_sbc=False)
+    assert math.isclose(idle_lp.estimated_runtime_hours, 6.709, abs_tol=0.005)
+    assert idle_lp.warnings == ()
+    tiny_hub_buck = BatterySpec(hub_buck_max_a=1.0)
+    hub_warn = estimate_power_budget("chore_teleop", tiny_hub_buck, include_onboard_sbc=False)
+    assert any("hub" in w.lower() for w in hub_warn.warnings)

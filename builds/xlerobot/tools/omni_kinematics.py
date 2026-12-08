@@ -41,6 +41,12 @@ _MIN_DIMENSIONLESS_DET: float = 0.25  # ~10% of ideal 120-deg |D| = 3*sqrt(3)/2 
 _MAX_DIMENSIONLESS_COND: float = 100.0
 _PLAUSIBLE_WHEEL_RADIUS_M: tuple[float, float] = (0.02, 0.20)
 _PLAUSIBLE_BASE_RADIUS_M: tuple[float, float] = (0.05, 1.00)
+_MAX_SUPPORTED_RADIUS_M: float = 1000.0
+_MAX_SUPPORTED_WHEEL_RAD_S: float = 1e6
+_MAX_BATTERY_VOLTAGE_V: float = 100.0
+_MAX_BATTERY_CAPACITY_AH: float = 1000.0
+_MAX_CURRENT_RATING_A: float = 1000.0
+_MAX_BUCK_COUNT: int = 32
 _STS3215_STALL_CURRENT_7V4_A: float = 2.7  # Datasheet approximation at 7.4V
 
 
@@ -187,11 +193,26 @@ class OmniBaseGeometry:
             raise ValueError(
                 f"wheel_radius_m={self.wheel_radius_m!r} m is below minimum physical radius 1e-6 m."
             )
+        if wheel_r > _MAX_SUPPORTED_RADIUS_M:
+            raise ValueError(
+                f"wheel_radius_m={self.wheel_radius_m!r} m exceeds maximum supported physical "
+                f"scale {_MAX_SUPPORTED_RADIUS_M:.1f} m (check meters vs millimeters)."
+            )
         if base_r < 1e-6:
             raise ValueError(
                 f"base_radius_m={self.base_radius_m!r} m is below minimum physical radius 1e-6 m."
             )
-        _require_finite_positive("max_wheel_rad_s", self.max_wheel_rad_s)
+        if base_r > _MAX_SUPPORTED_RADIUS_M:
+            raise ValueError(
+                f"base_radius_m={self.base_radius_m!r} m exceeds maximum supported physical "
+                f"scale {_MAX_SUPPORTED_RADIUS_M:.1f} m (check meters vs millimeters)."
+            )
+        max_w = _require_finite_positive("max_wheel_rad_s", self.max_wheel_rad_s)
+        if max_w > _MAX_SUPPORTED_WHEEL_RAD_S:
+            raise ValueError(
+                f"max_wheel_rad_s={self.max_wheel_rad_s!r} rad/s exceeds maximum supported "
+                f"limit {_MAX_SUPPORTED_WHEEL_RAD_S:.1f} rad/s."
+            )
         if len(self.wheel_azimuths_rad) != 3:
             raise ValueError("wheel_azimuths_rad must contain exactly 3 angles.")
         for idx, angle in enumerate(self.wheel_azimuths_rad):
@@ -214,8 +235,8 @@ class OmniBaseGeometry:
                 f"cond_1={cond1:.2f} exceeds limit {_MAX_DIMENSIONLESS_COND:.1f}."
             )
 
-        # Also verify the physical Jacobian itself inverts cleanly in float64.
-        _invert_3x3(self.jacobian())
+        # Verify scaled inverse Jacobian is strictly finite without absolute-scale det bias.
+        self.inverse_jacobian()
 
     @classmethod
     def from_degrees(
@@ -283,6 +304,26 @@ class OmniBaseGeometry:
             )
             for theta in self._wrapped_azimuths_rad()
         )
+
+    def inverse_jacobian(
+        self,
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+        """Return exact J^{-1} = diag(R, R, R/L) * J_tilde^{-1} (scale-free inversion)."""
+        j_dim_inv = _invert_3x3(self.dimensionless_jacobian())
+        r = self.wheel_radius_m
+        r_over_l = r / self.base_radius_m
+        inv = (
+            (j_dim_inv[0][0] * r, j_dim_inv[0][1] * r, j_dim_inv[0][2] * r),
+            (j_dim_inv[1][0] * r, j_dim_inv[1][1] * r, j_dim_inv[1][2] * r),
+            (
+                j_dim_inv[2][0] * r_over_l,
+                j_dim_inv[2][1] * r_over_l,
+                j_dim_inv[2][2] * r_over_l,
+            ),
+        )
+        if not all(math.isfinite(entry) for row in inv for entry in row):
+            raise ValueError("Scale overflow: inverse Jacobian produced non-finite entries.")
+        return inv
 
     def plausibility_warnings(self) -> tuple[str, ...]:
         """Return non-fatal warnings when dimensions look like unit typos (e.g. mm vs m)."""
@@ -367,7 +408,7 @@ def forward_kinematics(
     w1 = _require_finite("wheel_rad_s[1]", wheel_rad_s[1])
     w2 = _require_finite("wheel_rad_s[2]", wheel_rad_s[2])
     geom = geometry or OmniBaseGeometry()
-    j_inv = _invert_3x3(geom.jacobian())
+    j_inv = geom.inverse_jacobian()
     return ChassisTwist(
         vx_m_s=j_inv[0][0] * w0 + j_inv[0][1] * w1 + j_inv[0][2] * w2,
         vy_m_s=j_inv[1][0] * w0 + j_inv[1][1] * w1 + j_inv[1][2] * w2,
@@ -541,16 +582,18 @@ class BatterySpec:
     """Onboard battery, converter efficiency, and protection ratings.
 
     Default BOM configuration uses two independent 12V->7.4V/10A servo buck rails
-    (Buck #1A for dual SO-101 arms + Buck #1B for omni base & pan/tilt head) plus
-    a dedicated 12V->5V/5A USB-C PD buck for the Raspberry Pi 5.
+    (Buck #1A for dual SO-101 arms + Buck #1B for omni base & pan/tilt head),
+    a dedicated 12V->5V/5A USB-C PD buck (Buck #2) for the Raspberry Pi 5, and
+    a dedicated 12V->5V/5A DC-DC buck (Buck #3, XLE-10C) for the Powered 7-Port
+    USB 3.0 Hub so no consumer logic peripheral ever touches raw 14.6V pack charge.
     """
 
     nominal_voltage_v: float = 12.8  # 4S LiFePO4 (12V 12Ah pack)
     capacity_ah: float = 12.0
     usable_dod: float = 0.90  # Conservative usable depth-of-discharge
     bms_max_current_a: float = 20.0
-    fuse_rating_a: float = 15.0  # Servo branch blade fuse (Buck #1A + Buck #1B)
-    logic_fuse_rating_a: float = 5.0  # Unswitched logic branch blade fuse (Buck #2 + 12V USB hub)
+    fuse_rating_a: float = 15.0  # Servo branch blade fuse (Buck #1A + Buck #1B via 40A contactor)
+    logic_fuse_rating_a: float = 5.0  # Unswitched logic branch blade fuse (Buck #2 + Buck #3)
     servo_rail_v: float = 7.4
     servo_buck_max_a: float = 10.0
     servo_buck_count: int = 2
@@ -558,27 +601,59 @@ class BatterySpec:
     logic_rail_v: float = 5.0
     logic_buck_max_a: float = 5.0
     logic_buck_efficiency: float = 0.90
+    hub_buck_max_a: float = 5.0
+    hub_buck_efficiency: float = 0.90
 
     def __post_init__(self) -> None:
-        _require_finite_positive("nominal_voltage_v", self.nominal_voltage_v)
-        _require_finite_positive("capacity_ah", self.capacity_ah)
-        _require_finite_positive("bms_max_current_a", self.bms_max_current_a)
-        _require_finite_positive("fuse_rating_a", self.fuse_rating_a)
-        _require_finite_positive("logic_fuse_rating_a", self.logic_fuse_rating_a)
-        _require_finite_positive("servo_rail_v", self.servo_rail_v)
-        _require_finite_positive("servo_buck_max_a", self.servo_buck_max_a)
-        _require_int_min("servo_buck_count", self.servo_buck_count, 1)
-        _require_finite_positive("logic_rail_v", self.logic_rail_v)
-        _require_finite_positive("logic_buck_max_a", self.logic_buck_max_a)
+        v_nom = _require_finite_positive("nominal_voltage_v", self.nominal_voltage_v)
+        if v_nom > _MAX_BATTERY_VOLTAGE_V:
+            raise ValueError(
+                f"nominal_voltage_v={self.nominal_voltage_v!r} V exceeds supported limit "
+                f"{_MAX_BATTERY_VOLTAGE_V:.1f} V."
+            )
+        cap_ah = _require_finite_positive("capacity_ah", self.capacity_ah)
+        if cap_ah > _MAX_BATTERY_CAPACITY_AH:
+            raise ValueError(
+                f"capacity_ah={self.capacity_ah!r} Ah exceeds supported limit "
+                f"{_MAX_BATTERY_CAPACITY_AH:.1f} Ah."
+            )
+        for label, cur in (
+            ("bms_max_current_a", self.bms_max_current_a),
+            ("fuse_rating_a", self.fuse_rating_a),
+            ("logic_fuse_rating_a", self.logic_fuse_rating_a),
+            ("servo_buck_max_a", self.servo_buck_max_a),
+            ("logic_buck_max_a", self.logic_buck_max_a),
+            ("hub_buck_max_a", self.hub_buck_max_a),
+        ):
+            val = _require_finite_positive(label, cur)
+            if val > _MAX_CURRENT_RATING_A:
+                raise ValueError(
+                    f"{label}={cur!r} A exceeds supported limit {_MAX_CURRENT_RATING_A:.1f} A."
+                )
+        for label, rail_v in (("servo_rail_v", self.servo_rail_v), ("logic_rail_v", self.logic_rail_v)):
+            val = _require_finite_positive(label, rail_v)
+            if val > _MAX_BATTERY_VOLTAGE_V:
+                raise ValueError(
+                    f"{label}={rail_v!r} V exceeds supported limit {_MAX_BATTERY_VOLTAGE_V:.1f} V."
+                )
+        buck_n = _require_int_min("servo_buck_count", self.servo_buck_count, 1)
+        if buck_n > _MAX_BUCK_COUNT:
+            raise ValueError(
+                f"servo_buck_count={self.servo_buck_count!r} exceeds limit {_MAX_BUCK_COUNT}."
+            )
 
         for label, frac in (
             ("usable_dod", self.usable_dod),
             ("servo_buck_efficiency", self.servo_buck_efficiency),
             ("logic_buck_efficiency", self.logic_buck_efficiency),
+            ("hub_buck_efficiency", self.hub_buck_efficiency),
         ):
             val = _require_finite(label, frac)
             if not (0.0 < val <= 1.0):
                 raise ValueError(f"{label} must be finite and in (0, 1] (got {frac!r}).")
+
+        if not math.isfinite(self.nominal_wh) or not math.isfinite(self.usable_wh):
+            raise ValueError("Battery energy calculation overflowed to non-finite Wh.")
 
     @property
     def nominal_wh(self) -> float:
@@ -648,6 +723,10 @@ def estimate_power_budget(
     _require_finite_non_negative("sbc_load_w", prof.sbc_load_w)
     _require_int_min("camera_count", prof.camera_count, 0)
 
+    if include_onboard_sbc is not None and not isinstance(include_onboard_sbc, bool):
+        raise TypeError(
+            f"include_onboard_sbc must be a bool or None (got {include_onboard_sbc!r})."
+        )
     bat = battery or BatterySpec()
     use_sbc = prof.include_onboard_sbc if include_onboard_sbc is None else include_onboard_sbc
 
@@ -662,22 +741,28 @@ def estimate_power_budget(
 
     sbc_w = prof.sbc_load_w if use_sbc else 0.0
     cameras_w = prof.camera_count * 1.6  # ~320 mA @ 5V per 1080p UVC module
-    driver_boards_and_hub_w = 1.5  # 3x Waveshare UART boards + 12V powered USB 3.0 hub quiescent
+    driver_boards_and_hub_w = 1.5  # 3x Waveshare UART boards + 5V powered USB 3.0 hub quiescent
 
     # Split-branch wiring (XLEROBOT-BUILD.md):
-    # - Servo branch (15 A fuse): Buck #1A (arms) + Buck #1B (base + head) at 7.4 V.
-    # - Logic branch (5 A fuse, unswitched):
-    #   * With onboard Pi 5 (use_sbc=True): 5V/5A Buck #2 feeds Pi 5 + UVC cameras,
-    #     while the powered USB 3.0 hub + Waveshare UART boards draw directly from 12 V.
-    #   * Laptop-on-shelf (use_sbc=False): Pi 5 and 5V Buck #2 are absent (0 A on 5V buck);
-    #     UVC cameras + UART boards run from the 12V powered USB 3.0 hub.
+    # - Master 30A+ DC battery disconnect ahead of BOTH fuses.
+    # - Servo branch (15 A fuse, >=14 AWG): 40A DC contactor (driven by NC waist E-stop
+    #   with 1N4007 flyback diode) -> Buck #1A (arms) + Buck #1B (base + head) at 7.4 V.
+    # - Logic branch (5 A fuse, >=18 AWG, unswitched ahead of contactor):
+    #   * With onboard Pi 5 (use_sbc=True): 5V/5A Buck #2 feeds Pi 5 + UVC cameras on Pi
+    #     root ports; 5V/5A Buck #3 (XLE-10C, >=15V input) feeds Powered 7-Port USB 3.0 Hub
+    #     + 3x Waveshare UART boards at regulated 5.0 V.
+    #   * Laptop-on-shelf (use_sbc=False): Pi 5 and 5V Buck #2 are absent (0 A on Buck #2);
+    #     UVC cameras + UART boards run from the Powered 7-Port USB 3.0 Hub fed by Buck #3
+    #     at hub_buck_efficiency (never raw 14.6V pack voltage).
     servo_rail_w = arms_w + base_w + head_w
     logic_5v_avg_w = (sbc_w + cameras_w) if use_sbc else 0.0
-    hub_12v_avg_w = driver_boards_and_hub_w if use_sbc else (cameras_w + driver_boards_and_hub_w)
-    total_load_w = servo_rail_w + logic_5v_avg_w + hub_12v_avg_w
+    hub_5v_avg_w = driver_boards_and_hub_w if use_sbc else (cameras_w + driver_boards_and_hub_w)
+    total_load_w = servo_rail_w + logic_5v_avg_w + hub_5v_avg_w
 
     battery_servo_w = servo_rail_w / bat.servo_buck_efficiency
-    battery_logic_w = logic_5v_avg_w / bat.logic_buck_efficiency + hub_12v_avg_w
+    battery_logic_w = (
+        logic_5v_avg_w / bat.logic_buck_efficiency + hub_5v_avg_w / bat.hub_buck_efficiency
+    )
     battery_avg_power_w = battery_servo_w + battery_logic_w
     battery_avg_current_a = battery_avg_power_w / bat.nominal_voltage_v
 
@@ -687,10 +772,12 @@ def estimate_power_budget(
     servo_rail_peak_a = arms_peak_a + base_head_peak_a  # 11.75 A combined typical transient peak
     servo_peak_w = servo_rail_peak_a * v_servo
     logic_5v_peak_w = (12.0 + prof.camera_count * 2.0) if use_sbc else 0.0
-    hub_12v_peak_w = 2.0 if use_sbc else (prof.camera_count * 2.0 + 2.0)
+    hub_5v_peak_w = 2.0 if use_sbc else (prof.camera_count * 2.0 + 2.0)
 
     servo_branch_peak_w = servo_peak_w / bat.servo_buck_efficiency
-    logic_branch_peak_w = logic_5v_peak_w / bat.logic_buck_efficiency + hub_12v_peak_w
+    logic_branch_peak_w = (
+        logic_5v_peak_w / bat.logic_buck_efficiency + hub_5v_peak_w / bat.hub_buck_efficiency
+    )
     servo_branch_peak_a = servo_branch_peak_w / bat.nominal_voltage_v
     logic_branch_peak_a = logic_branch_peak_w / bat.nominal_voltage_v
     battery_peak_current_a = servo_branch_peak_a + logic_branch_peak_a
@@ -703,9 +790,25 @@ def estimate_power_budget(
     servo_rail_avg_a = servo_rail_w / v_servo
     logic_rail_avg_a = logic_5v_avg_w / bat.logic_rail_v
     logic_rail_peak_a = logic_5v_peak_w / bat.logic_rail_v
+    hub_rail_peak_a = hub_5v_peak_w / bat.logic_rail_v
 
     runtime_hours = bat.usable_wh / battery_avg_power_w
     runtime_minutes = runtime_hours * 60.0
+
+    for metric_name, metric_val in (
+        ("total_load_w", total_load_w),
+        ("battery_avg_power_w", battery_avg_power_w),
+        ("battery_avg_current_a", battery_avg_current_a),
+        ("servo_branch_peak_current_a", servo_branch_peak_a),
+        ("logic_branch_peak_current_a", logic_branch_peak_a),
+        ("battery_peak_current_a", battery_peak_current_a),
+        ("stall_battery_current_a", stall_battery_a),
+        ("usable_energy_wh", bat.usable_wh),
+        ("estimated_runtime_hours", runtime_hours),
+        ("estimated_runtime_minutes", runtime_minutes),
+    ):
+        if not math.isfinite(metric_val):
+            raise ValueError(f"Power budget overflowed: {metric_name} is non-finite.")
 
     warnings: list[str] = []
     total_servo_buck_a = bat.servo_buck_count * bat.servo_buck_max_a
@@ -740,7 +843,12 @@ def estimate_power_budget(
     if logic_rail_peak_a > bat.logic_buck_max_a:
         warnings.append(
             f"Peak 5V logic rail current ({logic_rail_peak_a:.2f} A) exceeds "
-            f"{bat.logic_buck_max_a:.1f} A buck rating; power USB hub from its own 12V feed."
+            f"{bat.logic_buck_max_a:.1f} A buck rating; power USB hub from dedicated Buck #3."
+        )
+    if hub_rail_peak_a > bat.hub_buck_max_a:
+        warnings.append(
+            f"Peak 5V USB hub rail current ({hub_rail_peak_a:.2f} A) exceeds "
+            f"{bat.hub_buck_max_a:.1f} A Buck #3 rating."
         )
     if servo_branch_peak_a > bat.fuse_rating_a:
         warnings.append(
@@ -956,42 +1064,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--demo", action="store_true", help="Run full verification demo suite.")
     parser.add_argument("--json", action="store_true", help="Emit JSON instead of text summary.")
     parser.add_argument(
-        "--vx", type=_finite_float_arg, default=0.20, help="Forward velocity in m/s."
+        "--vx", type=_finite_float_arg, default=None, help="Forward velocity in m/s (default: 0.20)."
     )
     parser.add_argument(
-        "--vy", type=_finite_float_arg, default=0.00, help="Left strafe velocity in m/s."
+        "--vy", type=_finite_float_arg, default=None, help="Left strafe velocity in m/s (default: 0.00)."
     )
     parser.add_argument(
-        "--omega", type=_finite_float_arg, default=0.00, help="CCW yaw rate in rad/s."
+        "--omega", type=_finite_float_arg, default=None, help="CCW yaw rate in rad/s (default: 0.00)."
     )
     parser.add_argument(
         "--wheel-radius-m",
         type=_finite_float_arg,
-        default=DEFAULT_WHEEL_RADIUS_M,
+        default=None,
         help="Omni wheel radius in meters (default: 0.050 m for 100 mm wheels).",
     )
     parser.add_argument(
         "--base-radius-m",
         type=_finite_float_arg,
-        default=DEFAULT_BASE_RADIUS_M,
+        default=None,
         help="Wheel mounting radius from chassis center in meters (default: 0.185 m).",
     )
     parser.add_argument(
         "--max-wheel-rpm",
         type=_finite_float_arg,
-        default=DEFAULT_MAX_WHEEL_RPM,
+        default=None,
         help="Maximum continuous loaded wheel speed in RPM (default: 40.0 RPM at 7.4V).",
     )
     parser.add_argument(
         "--profile",
         choices=sorted(POWER_PROFILES),
-        default="chore_teleop",
-        help="Power duty profile for runtime calculation.",
+        default=None,
+        help="Power duty profile for runtime calculation (default: chore_teleop).",
     )
     parser.add_argument(
         "--battery-ah",
         type=_finite_float_arg,
-        default=12.0,
+        default=None,
         help="12.8V LiFePO4 battery pack capacity in Ah (default: 12.0 Ah).",
     )
     parser.add_argument(
@@ -1007,13 +1115,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.demo:
+        ignored: list[str] = []
+        for flag, val in (
+            ("--vx", args.vx),
+            ("--vy", args.vy),
+            ("--omega", args.omega),
+            ("--wheel-radius-m", args.wheel_radius_m),
+            ("--base-radius-m", args.base_radius_m),
+            ("--max-wheel-rpm", args.max_wheel_rpm),
+            ("--profile", args.profile),
+            ("--battery-ah", args.battery_ah),
+        ):
+            if val is not None:
+                ignored.append(flag)
+        if args.no_sbc:
+            ignored.append("--no-sbc")
+        if ignored:
+            parser.error(
+                "--demo runs the canonical XLeRobot defaults and cannot be combined with "
+                + ", ".join(ignored)
+                + "."
+            )
+
+    wheel_radius_m = DEFAULT_WHEEL_RADIUS_M if args.wheel_radius_m is None else args.wheel_radius_m
+    base_radius_m = DEFAULT_BASE_RADIUS_M if args.base_radius_m is None else args.base_radius_m
+    max_wheel_rpm = DEFAULT_MAX_WHEEL_RPM if args.max_wheel_rpm is None else args.max_wheel_rpm
+    battery_ah = 12.0 if args.battery_ah is None else args.battery_ah
+    vx = 0.20 if args.vx is None else args.vx
+    vy = 0.00 if args.vy is None else args.vy
+    omega = 0.00 if args.omega is None else args.omega
+    profile = "chore_teleop" if args.profile is None else args.profile
+
     try:
         geometry = OmniBaseGeometry.from_degrees(
-            wheel_radius_m=args.wheel_radius_m,
-            base_radius_m=args.base_radius_m,
-            max_wheel_rpm=args.max_wheel_rpm,
+            wheel_radius_m=wheel_radius_m,
+            base_radius_m=base_radius_m,
+            max_wheel_rpm=max_wheel_rpm,
         )
-        battery = BatterySpec(capacity_ah=args.battery_ah)
+        battery = BatterySpec(capacity_ah=battery_ah)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -1021,33 +1161,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Plausibility warning: {warn}", file=sys.stderr)
 
     if args.demo:
-        payload = run_demo_payload(geometry, battery)
-        if args.json:
-            print(json.dumps(payload, indent=2, allow_nan=False))
-        else:
-            print(_format_demo_text(payload))
+        try:
+            payload = run_demo_payload(geometry, battery)
+            rendered = json.dumps(payload, indent=2, allow_nan=False) if args.json else _format_demo_text(payload)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(rendered)
         return 0
 
     try:
-        twist = ChassisTwist(args.vx, args.vy, args.omega)
+        twist = ChassisTwist(vx, vy, omega)
         sat = saturate_wheel_speeds(twist, geometry)
         power = estimate_power_budget(
-            args.profile,
+            profile,
             battery,
             include_onboard_sbc=not args.no_sbc,
         )
+        output = {
+            "command_twist": asdict(twist),
+            "saturation": asdict(sat),
+            "wheel_rpm": [round(rad_s_to_rpm(w), 3) for w in sat.wheel_rad_s],
+            "power_budget": asdict(power),
+        }
+        if args.json:
+            rendered_json = json.dumps(output, indent=2, allow_nan=False)
     except ValueError as exc:
         parser.error(str(exc))
 
-    output = {
-        "command_twist": asdict(twist),
-        "saturation": asdict(sat),
-        "wheel_rpm": [round(rad_s_to_rpm(w), 3) for w in sat.wheel_rad_s],
-        "power_budget": asdict(power),
-    }
-
     if args.json:
-        print(json.dumps(output, indent=2, allow_nan=False))
+        print(rendered_json)
     else:
         print(
             f"Command: vx={twist.vx_m_s:+.3f} m/s, vy={twist.vy_m_s:+.3f} m/s, "

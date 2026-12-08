@@ -37,7 +37,7 @@ The planner's three order waves, with parts due in hand by December 17:
 | 2 | 1 to 13 days | Seeed, Amazon, US retail, Waveshare, igus, Neufangled | December 5 for the 12-day lines, December 7 for the 10-day lines, December 10 to 14 for the rest |
 | 3 | 0 days | Local pickup, plus parts another build already buys | Any time |
 
-As of December 8, every line with a lead of 10 days or more has missed December 17 but still lands inside the window if ordered now: Stringman's six AliExpress lines around December 29; the four Foxtech DM-H6215 motors and AmazingHand's two packs of dowel pins around December 22; AmazingHand's igus bushings and Feetech cable set around December 20; and the Seeed STS3215 and SCS0009 servos, with XLeRobot's omni wheels and second wrist camera, around December 18. Every other line has a lead of 7 days or less and still makes December 17 if ordered by its date. No line arrives after January 11 if ordered today.
+As of December 8, every line with a lead of 10 days or more has missed December 17 but still lands inside the window if ordered now: Stringman's five AliExpress lines around December 29; the four Foxtech DM-H6215 motors and AmazingHand's two packs of dowel pins around December 22; AmazingHand's igus bushings and Feetech cable set around December 20; and the Seeed STS3215 (SO-101, Stringman, XLeRobot) and SCS0009 servos, with XLeRobot's omni wheels and second wrist camera, around December 18. Every other line has a lead of 7 days or less and still makes December 17 if ordered by its date. No line arrives after January 11 if ordered today.
 
 ## Total Kinematics gates
 

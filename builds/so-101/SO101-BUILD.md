@@ -18,7 +18,7 @@ The **SO-101** is a pair of open-source 6-DOF desktop robotic arms from [TheRobo
 ### Portfolio Leverage (Why SO-101 Is Build #1)
 Everything else in the robotics roadmap builds directly on this rig:
 1. **AmazingHand (Build #3):** Uses Feetech `SCS0009` serial-bus servos in the same family; a Waveshare driver board and 5 V power supply carry over sequentially at **$0** incremental cost for standalone hand bring-up (running both SO-101 arms + AmazingHand simultaneously requires a 3rd `WS-25514` board `+$10.60`, since `rustypot` SCS and LeRobot STS cannot share an active half-duplex UART bus).
-2. **XLeRobot (Phase 2):** Mounts this exact SO-101 pair on a mobile cart (`$523.55` realistic US-retail incremental with Pi 5 kit, or `$408.55` laptop-on-shelf vs upstream `~$430`/`~$660` Alibaba baseline).
+2. **XLeRobot (Phase 2):** Mounts this exact SO-101 pair on a mobile cart (`$541.05` realistic US-retail incremental with Pi 5 kit, or `$426.05` laptop-on-shelf vs upstream `~$430`/`~$660` Alibaba baseline).
 3. **TK1 (Humanoid):** Uses SO-101 grippers as TK1's hands.
 
 ---
@@ -246,4 +246,4 @@ Once trained, evaluate the checkpoint on the physical follower arm with the same
 - [ ] Cart contains **2× Waveshare Bus Servo Adapter (A)** (`WS-25514`).
 - [ ] Cart contains **2× 5 V / 5 A DC power supplies** (5.5×2.1 mm center-positive barrel) — **NOT 12 V**.
 - [ ] Cart contains **2× data-capable USB-C cables**, **4× table C-clamps**, **precision Phillips set**, **1–2 kg PLA+**, and **1080p UVC webcam**.
-- [ ] `python3 builds/so-101/tools/verify_servos.py --counts C001=7,C044=2,C046=3 --driver-boards 2 --power-supplies 2 --camera` returns **PASS**.
+- [ ] `python3 builds/so-101/tools/verify_servos.py --counts C001=7,C044=2,C046=3 --driver-boards 2 --power-supplies 2 --psu-voltage 5.0 --camera` returns **PASS**.

@@ -371,7 +371,7 @@ def test_validator_reports_bom_errors_by_file_and_line(tmp_path: Path) -> None:
 
 def test_extra_bom_files_are_validated_but_not_totalled(tmp_path: Path) -> None:
     write_bom(tmp_path, "alpha", make_row())
-    spares = make_row(id="S01", qty="3", unit_usd="1.10", line_usd="3.31")
+    spares = make_row(id="S01", part_number="SPARE-1", qty="3", unit_usd="1.10", line_usd="3.31")
     write(tmp_path, "builds/alpha/bom_spares.csv", bom_text(spares))
     report = relaxed(tmp_path)
     [issue] = report.errors
@@ -379,6 +379,7 @@ def test_extra_bom_files_are_validated_but_not_totalled(tmp_path: Path) -> None:
     [build] = report.builds
     assert build.total == Decimal("9.00")
     assert report.stats["bom_files"] == 2
+    assert report.stats["bom_rows"] == 2
 
 
 # builds and references ----------------------------------------------------------------
@@ -1299,3 +1300,257 @@ def test_hardened_schema_refs_prices_planner_and_dashboard(
     assert "Needs JavaScript" not in dash
     assert f'<dd id="fact-together">${Decimal(live["totals"]["cash_out_usd"]):,.2f}</dd>' in dash
     assert f'<dd id="fact-alone">${Decimal(live["totals"]["standalone_usd"]):,.2f}</dd>' in dash
+
+
+def test_r3_intra_bom_price_conflict_extra_bom_refs_and_lead_conflicts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # NEON-3 / RB-OPUS-3: intra-BOM multi-row unit_usd conflict detected by validator and planner
+    write_bom(
+        tmp_path,
+        "alpha",
+        make_row(
+            id="A01",
+            category="Actuators",
+            item="Feetech STS3215-C001 servo",
+            part_number="STS3215-C001",
+            qty="2",
+            unit_usd="20.00",
+            line_usd="40.00",
+            vendor="Seeed Studio",
+            lead_time_days="10",
+            trap_warning="7.4 V C001 only",
+        ),
+        make_row(
+            id="A02",
+            category="Actuators",
+            item="Feetech STS3215-C001 servo",
+            part_number="STS3215-C001",
+            qty="1",
+            unit_usd="26.00",
+            line_usd="26.00",
+            vendor="Seeed Studio",
+            lead_time_days="10",
+            trap_warning="7.4 V C001 only",
+        ),
+    )
+    rep = relaxed(tmp_path)
+    assert not rep.ok
+    assert "cross-BOM unit_usd conflict on STS3215-C001" in messages(rep, "price")
+    assert "A01" in messages(rep, "price") and "A02" in messages(rep, "price")
+    plan = op.build_plan(load(tmp_path), today=TODAY)
+    assert any("Price conflict on STS3215-C001" in n for n in plan.notes)
+
+    # CARBON-3: secondary BOM (bom_pair.csv) checked for price conflicts, refs, and carry-over PN
+    pair_root = tmp_path / "pair"
+    write_bom(
+        pair_root,
+        "alpha",
+        make_row(
+            id="A01",
+            item="Driver board",
+            part_number="WS-25514",
+            qty="1",
+            unit_usd="10.60",
+            line_usd="10.60",
+            url="https://example.com/ws25514",
+        ),
+    )
+    write_bom(
+        pair_root,
+        "beta",
+        make_row(
+            id="B01",
+            item="Micro servo",
+            part_number="SCS0009-C001",
+            qty="8",
+            unit_usd="9.00",
+            line_usd="72.00",
+            trap_warning="5 V C001 only",
+        ),
+    )
+    write(
+        pair_root,
+        "builds/beta/bom_pair.csv",
+        bom_text(
+            make_row(
+                id="BP01",
+                item="Micro servo",
+                part_number="SCS0009-C001",
+                qty="16",
+                unit_usd="99.00",
+                line_usd="1584.00",
+                trap_warning="5 V C001 only",
+            ),
+            make_row(
+                **(
+                    CARRY
+                    | {
+                        "id": "BP02",
+                        "status": "reused_from_ghost",
+                        "item": "Ghost board",
+                        "part_number": "GHOST-1",
+                        "shared_with": "beta",
+                    }
+                )
+            ),
+            make_row(
+                **(
+                    CARRY
+                    | {
+                        "id": "BP03",
+                        "item": "Wrong PN board",
+                        "part_number": "WRONG-PN-999",
+                        "url": "https://example.com/ws25514",
+                    }
+                )
+            ),
+        ),
+    )
+    pair_rep = relaxed(pair_root)
+    assert not pair_rep.ok
+    assert pair_rep.stats["bom_files"] == 3
+    assert pair_rep.stats["bom_rows"] == 5
+    assert "unit_usd conflict on SCS0009-C001 involving secondary BOM" in messages(pair_rep, "price")
+    refs_msg = messages(pair_rep, "refs")
+    assert "BP02: carry-over source 'ghost'" in refs_msg
+    assert "BP02: shared_with references its own build 'beta'" in refs_msg
+    assert "BP03: carry-over part_number 'WRONG-PN-999' does not match alpha A01" in refs_msg
+
+    # RB-OPUS-4: lead-time conflict warns in validator, notes in planner, attributes lead per vendor
+    lead_root = tmp_path / "lead"
+    write_bom(
+        lead_root,
+        "alpha",
+        make_row(
+            id="A01",
+            category="Actuators",
+            item="Feetech STS3215-C001",
+            part_number="STS3215-C001",
+            qty="2",
+            unit_usd="20.00",
+            line_usd="40.00",
+            vendor="Seeed Studio",
+            lead_time_days="10",
+            trap_warning="7.4 V C001",
+        ),
+    )
+    write_bom(
+        lead_root,
+        "beta",
+        make_row(
+            id="B01",
+            category="Actuators",
+            item="Feetech STS3215-C001",
+            part_number="STS3215-C001",
+            qty="2",
+            unit_usd="20.00",
+            line_usd="40.00",
+            vendor="AliExpress",
+            lead_time_days="21",
+            trap_warning="7.4 V C001",
+        ),
+    )
+    lead_plan = op.build_plan(load(lead_root), today=TODAY)
+    assert any("Lead-time conflict on STS3215-C001" in n for n in lead_plan.notes)
+    vendors = {v: lead for v, _cnt, _tot, lead in lead_plan.vendor_groups()}
+    assert vendors["Seeed Studio"] == 10
+    assert vendors["AliExpress"] == 21
+    lead_rep = relaxed(lead_root)
+    assert any(
+        i.level == "warning" and "lead-time conflict on STS3215-C001" in i.message
+        for i in lead_rep.issues
+    )
+
+    # CARBON-7: undefined Markdown reference-style links caught, valid refs pass
+    md_root = tmp_path / "md"
+    write_bom(md_root, "alpha", make_row())
+    write(
+        md_root,
+        "README.md",
+        "# Demo\n\nValid [ok][known] and [known][].\nBad [broken][missing-ref] and [ghost][].\n"
+        "Code `[not][a-ref]` ignored.\n\n[known]: builds/alpha/bom.csv\n",
+    )
+    md_rep = relaxed(md_root)
+    link_msgs = messages(md_rep, "link")
+    assert "undefined Markdown reference link 'missing-ref'" in link_msgs
+    assert "undefined Markdown reference link 'ghost'" in link_msgs
+    assert "'known'" not in link_msgs
+    assert "'a-ref'" not in link_msgs
+
+    # CARBON-7 + RB-OPUS-7 + RB-OPUS-8 + RB-OPUS-9: --remaining, prorated rows, bad --root, spool pooling
+    misc_root = tmp_path / "misc"
+    write_bom(
+        misc_root,
+        "alpha",
+        make_row(
+            id="A01",
+            category="Filament",
+            item="PLA+ 1 kg (~800 g used)",
+            part_number="PLA-PLUS-1KG",
+            qty="1",
+            unit_usd="15.00",
+            line_usd="15.00",
+            status="received",
+        ),
+    )
+    write_bom(
+        misc_root,
+        "beta",
+        make_row(
+            id="B01",
+            category="Filament",
+            item="PLA+ 1 kg (~150 g used)",
+            part_number="PLA-PLUS-1KG",
+            qty="0.2",
+            unit_usd="15.00",
+            line_usd="3.00",
+            status="not_ordered",
+        ),
+    )
+    full_plan = op.build_plan(load(misc_root), today=TODAY)
+    assert full_plan.cash_out == Decimal("18.00")
+    [prorated_note] = [n for n in full_plan.notes if n.startswith("Prorated lines")]
+    assert "beta B01" in prorated_note
+    assert "alpha A01" not in prorated_note
+
+    rem_plan = op.build_plan(load(misc_root), today=TODAY, remaining_only=True)
+    assert rem_plan.cash_out == Decimal("3.00")
+    assert op.main(["--root", str(misc_root), "--today", "2026-12-08", "--remaining", "--json"]) == 0
+    rem_json = json.loads(capsys.readouterr().out)
+    assert rem_json["totals"]["cash_out_usd"] == "3.00"
+
+    # RB-OPUS-8: missing --root exits 2
+    assert op.main(["--root", str(tmp_path / "does_not_exist")]) == 2
+    assert "must be a directory containing builds/" in capsys.readouterr().err
+
+    # RB-OPUS-9: spool pooling note on merged whole-spool 1 kg filament
+    pool_root = tmp_path / "pool"
+    write_bom(
+        pool_root,
+        "alpha",
+        make_row(
+            id="A01",
+            category="Filament",
+            item="PLA+ Filament 1 kg (~850 g used)",
+            part_number="PLA-PLUS-1KG",
+            qty="1",
+            unit_usd="15.00",
+            line_usd="15.00",
+        ),
+    )
+    write_bom(
+        pool_root,
+        "beta",
+        make_row(
+            id="B01",
+            category="Filament",
+            item="PLA+ Filament 1 kg (~120 g used)",
+            part_number="PLA-PLUS-1KG",
+            qty="1",
+            unit_usd="15.00",
+            line_usd="15.00",
+        ),
+    )
+    pool_plan = op.build_plan(load(pool_root), today=TODAY)
+    assert any("Spool pooling note on PLAPLUS1KG" in n for n in pool_plan.notes)

@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
@@ -57,6 +59,8 @@ FAMILY_NAMES = {
 VOLT_RE = re.compile(r"(?<![\d.-])(\d{1,2}(?:\.\d)?)\s?V\b", re.IGNORECASE)
 VOLTAGE_SPLIT_FAMILIES = frozenset({"STS3215", "SCS0009"})
 ACTUATOR_RE = re.compile(r"actuat|servo|motor", re.IGNORECASE)
+GRAMS_RE = re.compile(r"~?\s*(\d+(?:\.\d+)?)(?:\s*[-–]\s*(\d+(?:\.\d+)?))?\s*g\b", re.IGNORECASE)
+PURCHASED_STATUSES = frozenset({"ordered", "shipped", "received"})
 # Product URLs that identify a listing rather than a single product.
 GENERIC_URL_RE = re.compile(r"/s\?|[?&]q=|[?&]k=|search|/w/wholesale|github\.com", re.IGNORECASE)
 STOPWORDS = frozenset(
@@ -227,6 +231,12 @@ class CartLine:
     vendors: list[str] = field(default_factory=list)
     sources: list[tuple[str, str]] = field(default_factory=list)
     units: dict[str, Decimal] = field(default_factory=dict)
+    unit_entries: list[tuple[str, str, Decimal]] = field(default_factory=list)
+    lead_entries: list[tuple[str, str, str, int]] = field(default_factory=list)
+    vendor_entries: list[tuple[str, int, Decimal]] = field(default_factory=list)
+    statuses: list[tuple[str, str, str]] = field(default_factory=list)
+    prorated_sources: list[tuple[str, str]] = field(default_factory=list)
+    planned_grams: list[tuple[str, str, float | None]] = field(default_factory=list)
     prorated: bool = False
     high_risk: tuple[str, ...] = ()
 
@@ -246,6 +256,28 @@ class CartLine:
     def vendor(self) -> str:
         return primary_vendor(self.vendors[0]) if self.vendors else "Unspecified vendor"
 
+    @property
+    def distinct_units(self) -> list[Decimal]:
+        return sorted({unit for _, _, unit in self.unit_entries})
+
+    @property
+    def distinct_leads(self) -> list[int]:
+        return sorted({lead for _, _, _, lead in self.lead_entries})
+
+    @property
+    def status_summary(self) -> str:
+        counts = Counter(status for _, _, status in self.statuses)
+        if not counts:
+            return "not ordered"
+        if set(counts) == {"not_ordered"}:
+            return "not ordered"
+        if len(counts) == 1:
+            only = next(iter(counts))
+            return bs.STATUS_LABELS.get(only, only)
+        return ", ".join(
+            f"{counts[st]} {label}" for st, label in bs.STATUS_LABELS.items() if counts[st]
+        )
+
     def add(self, row: bs.BomRow) -> None:
         self.qty += row.qty
         self.total += row.line_usd
@@ -254,12 +286,29 @@ class CartLine:
             self.vendors.append(row.vendor)
         self.sources.append((row.build, row.id))
         self.units.setdefault(row.build, row.unit_usd)
-        self.prorated = self.prorated or _is_prorated(row)
+        self.unit_entries.append((row.build, row.id, row.unit_usd))
+        pv = primary_vendor(row.vendor)
+        self.lead_entries.append((row.build, row.id, pv, row.lead))
+        self.vendor_entries.append((pv, row.lead, row.line_usd))
+        self.statuses.append((row.build, row.id, row.status))
+        if _is_prorated(row):
+            self.prorated = True
+            self.prorated_sources.append((row.build, row.id))
+        self.planned_grams.append((row.build, row.id, _planned_max_grams(row)))
         self.high_risk = tuple(dict.fromkeys(self.high_risk + row.high_risk))
 
 
 def _is_prorated(row: bs.BomRow) -> bool:
     return row.qty != row.qty.to_integral_value() or "PRORATED" in row.part_number.upper()
+
+
+def _planned_max_grams(row: bs.BomRow) -> float | None:
+    """Extract the planned mass upper bound (grams) from filament item/warning notes."""
+    match = GRAMS_RE.search(row.item) or GRAMS_RE.search(row.trap_warning)
+    if match is None:
+        return None
+    high = match.group(2) or match.group(1)
+    return float(high)
 
 
 def _start_line(key: str, row: bs.BomRow) -> CartLine:
@@ -335,18 +384,24 @@ class Plan:
         return max(self.cart, key=lambda line: (line.lead, line.total), default=None)
 
     def vendor_groups(self) -> list[tuple[str, int, Decimal, int]]:
-        groups: dict[str, list[CartLine]] = {}
+        totals: dict[str, Decimal] = {}
+        leads: dict[str, int] = {}
+        counts: dict[str, int] = {}
         for line in self.cart:
-            groups.setdefault(line.vendor, []).append(line)
-        rows = [
-            (
-                vendor,
-                len(lines),
-                sum((line.total for line in lines), bs.ZERO),
-                max(line.lead for line in lines),
-            )
-            for vendor, lines in groups.items()
-        ]
+            if line.vendor_entries:
+                seen_for_line: set[str] = set()
+                for vendor, lead, subtotal in line.vendor_entries:
+                    totals[vendor] = totals.get(vendor, bs.ZERO) + subtotal
+                    leads[vendor] = max(leads.get(vendor, 0), lead)
+                    if vendor not in seen_for_line:
+                        counts[vendor] = counts.get(vendor, 0) + 1
+                        seen_for_line.add(vendor)
+            else:
+                vendor = line.vendor
+                totals[vendor] = totals.get(vendor, bs.ZERO) + line.total
+                leads[vendor] = max(leads.get(vendor, 0), line.lead)
+                counts[vendor] = counts.get(vendor, 0) + 1
+        rows = [(vendor, counts[vendor], totals[vendor], leads[vendor]) for vendor in totals]
         rows.sort(key=lambda r: (-r[3], -r[2], r[0]))
         return rows
 
@@ -358,6 +413,7 @@ def build_plan(
     today: date,
     deadline: date = DEFAULT_DEADLINE,
     window_end: date = DEFAULT_WINDOW_END,
+    remaining_only: bool = False,
 ) -> Plan:
     """Plan the orders for ``selected`` builds (default: all), pricing carry-overs
     against any build in ``builds``."""
@@ -391,6 +447,8 @@ def build_plan(
     cart: dict[tuple[str, str], CartLine] = {}
     for build in chosen:
         for row in build.purchases:
+            if remaining_only and row.status in PURCHASED_STATUSES:
+                continue
             key = cart_key(row)
             line = cart.get(("buy", key))
             if line is None:
@@ -400,14 +458,20 @@ def build_plan(
     for c in carry:
         if c.covered or not c.value or c.source is None:
             continue
+        if remaining_only and c.match is not None and c.match.status in PURCHASED_STATUSES:
+            continue
         if c.match is None:
             source = by_slug[c.source]
+            if remaining_only and all(r.status in PURCHASED_STATUSES for r in source.purchases):
+                continue
             key, item, lead = f"build:{source.slug}", f"{source.name}, whole build", source.max_lead
             vendor, url, part, category = f"see builds/{source.slug}/bom.csv", "", "", "build"
+            status = "not_ordered"
         else:
             hit = c.match
             key, item, lead = cart_key(hit), hit.item, hit.lead
             vendor, url, part, category = hit.vendor, hit.url, hit.part_number, hit.category
+            status = hit.status
         line = cart.get(("carry", key))
         if line is None:
             cart[("carry", key)] = CartLine(
@@ -422,6 +486,7 @@ def build_plan(
                 total=c.value,
                 vendors=[vendor],
                 sources=[(c.build, c.row.id)],
+                statuses=[(c.build, c.row.id, status)],
                 high_risk=c.match.high_risk if c.match else (),
             )
         else:
@@ -429,6 +494,7 @@ def build_plan(
             line.qty = max(line.qty, c.row.qty)
             line.total = max(line.total, c.value)
             line.sources.append((c.build, c.row.id))
+            line.statuses.append((c.build, c.row.id, status))
 
     lines = sorted(
         cart.values(),
@@ -448,11 +514,22 @@ def build_plan(
 def _notes(plan: Plan) -> list[str]:
     notes: list[str] = []
     for line in plan.cart:
-        prices = sorted(set(line.units.values()))
-        if len(prices) > 1:
-            listed = ", ".join(f"{bs.money(unit)} in {slug}" for slug, unit in line.units.items())
+        if len(line.distinct_units) > 1:
+            listed = ", ".join(
+                f"{bs.money(unit)} in {slug} ({row_id})"
+                for slug, row_id, unit in line.unit_entries
+            )
             notes.append(
                 f"Price conflict on {line.key}: {listed}. Confirm the real price before checkout."
+            )
+        if len(line.distinct_leads) > 1:
+            listed = ", ".join(
+                f"{lead} d via {vendor} ({slug} {row_id})"
+                for slug, row_id, vendor, lead in line.lead_entries
+            )
+            notes.append(
+                f"Lead-time conflict on {line.key}: {listed}. "
+                f"Planner uses the longest lead ({line.lead} d)."
             )
     by_url: dict[str, list[CartLine]] = {}
     for line in plan.cart:
@@ -469,7 +546,9 @@ def _notes(plan: Plan) -> list[str]:
                 f"check whether one order covers {covers}."
             )
     prorated = [
-        f"{slug} {row_id}" for line in plan.cart if line.prorated for slug, row_id in line.sources
+        f"{slug} {row_id}"
+        for line in plan.cart
+        for slug, row_id in line.prorated_sources
     ]
     if prorated:
         notes.append(
@@ -477,6 +556,29 @@ def _notes(plan: Plan) -> list[str]:
             + ", ".join(prorated)
             + "."
         )
+    for line in plan.cart:
+        if (
+            line.kind == "buy"
+            and "1KG" in line.key
+            and len(line.builds) >= 2
+            and line.qty == line.qty.to_integral_value()
+            and line.qty >= 2
+            and line.planned_grams
+            and all(grams is not None for _, _, grams in line.planned_grams)
+        ):
+            total_g = sum(grams for _, _, grams in line.planned_grams if grams is not None)
+            needed_spools = max(1, math.ceil(total_g / 1000.0))
+            listed_spools = int(line.qty)
+            if needed_spools < listed_spools and len(line.distinct_units) == 1:
+                saved_spools = listed_spools - needed_spools
+                saved_usd = bs.to_money(line.distinct_units[0] * saved_spools)
+                notes.append(
+                    f"Spool pooling note on {line.key}: {listed_spools}x 1 kg spools listed "
+                    f"across {bs.join_names(line.builds)} ({bs.usd(line.total)}) for "
+                    f"~{round(total_g):,} g planned max; pooling into {needed_spools} "
+                    f"spool(s) would save {saved_spools} spool(s) ({bs.usd(saved_usd)}) while "
+                    "keeping whole-spool checkout."
+                )
     for c in plan.carryovers:
         if c.source is None:
             notes.append(
@@ -556,6 +658,7 @@ def render_plan(plan: Plan) -> str:
                 _clip(line.item, 40),
                 _clip(line.vendor, 18),
                 ",".join(line.builds) + (" (carry)" if line.kind == "carry" else ""),
+                _clip(line.status_summary, 18),
                 bs.money(line.total),
             )
             for line in lines
@@ -573,10 +676,11 @@ def render_plan(plan: Plan) -> str:
                         "Item",
                         "Vendor",
                         "Builds",
+                        "Status",
                         "USD",
                     ),
                     rows,
-                    {3, 4, 9},
+                    {3, 4, 10},
                 )
             )
         if reused:
@@ -636,6 +740,7 @@ def _line_dict(plan: Plan, line: CartLine, *, dated: bool) -> dict[str, object]:
         "usd": str(bs.to_money(line.total)),
         "vendor": line.vendor,
         "builds": line.builds,
+        "status": line.status_summary,
         "sources": [{"build": slug, "id": row_id} for slug, row_id in line.sources],
         "order_by": plan.order_by(line.lead).isoformat(),
     }
@@ -827,6 +932,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--json", action="store_true", help="print the plan as JSON")
     parser.add_argument(
+        "--remaining",
+        action="store_true",
+        help="exclude rows already marked ordered, shipped, or received from checkout waves",
+    )
+    parser.add_argument(
         "--allow-partial",
         action="store_true",
         help="exit 0 even when BOM parse errors cause rows to be omitted from the plan",
@@ -842,6 +952,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     root = args.root.resolve()
+    if not root.is_dir() or not (root / "builds").is_dir():
+        print(
+            f"error: --root {str(args.root)!r} must be a directory containing builds/",
+            file=sys.stderr,
+        )
+        return 2
     builds, issues = bs.load_builds(root)
     selected = None
     if args.builds:
@@ -859,6 +975,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         today=args.today or date.today(),
         deadline=args.deadline,
         window_end=args.window_end,
+        remaining_only=args.remaining,
     )
     errors = [issue for issue in issues if issue.level == "error"]
     if args.json:

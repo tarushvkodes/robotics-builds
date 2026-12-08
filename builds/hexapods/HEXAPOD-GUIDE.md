@@ -121,8 +121,8 @@ round-trip error is below 1e-12 mm, and no joint comes closer than 10.4° to its
 - **Margin** is the exact distance from the CoM projection to the nearest edge of the convex
   hull of the grounded feet, computed at every step. Positive means statically stable.
 - **Peak femur load** is the largest static femur holding torque over the cycle, as a share
-  of the 11 kgf·cm (1.08 N·m) stall torque. The simulator warns at 50%, a common rule of thumb
-  for sustained hobby-servo load. The peak tibia load stays at or below 25% in every gait.
+  of the 11 kgf·cm (1.08 N·m) stall torque. The simulator warns at 50% (a common rule of thumb
+  for sustained hobby-servo load) and fails at 90%. The peak tibia load stays at or below 25% in every gait.
 - **Relative speed** compares body speed at equal cycle time and stride: 0.5 / duty factor.
 
 ![Tripod gait: leg workspaces, worst-case support polygon, margin over the cycle, footfall pattern](docs/hexapod-tripod.svg)
@@ -157,12 +157,12 @@ Tripod unless noted; each row changes one thing from the reference.
 | Stride 100 mm | 50.5 | 58% | WARN | 8.2° |
 | Stride 140 mm | 33.1 | 66% | WARN | 5.7° |
 | Stride 160 mm | Fails: 32 of 720 foot targets need up to 46.6° of coxa travel against the 45° limit | | | |
-| CoM 20 mm forward / back | 51.3 / 50.5 | 53% | WARN | 10.4° |
+| CoM 20 mm forward / back | 50.5 / 50.5 | 53% | WARN | 10.4° |
 | CoM 20 mm left | 58.0 | 59% | WARN | 10.4° |
 
 The static margin stays positive until the CoM is about 137 mm off center sideways or about
-78 mm rearward. The near-side legs overload long before that: 20 mm to the left already raises
-the peak femur load from 53% to 59.5%, and at 135 mm it is 98% of stall. Keep the battery within
+78 mm forward or rearward. The near-side legs overload long before that: 20 mm to the left already raises
+the peak femur load from 53% to 59.5%, and at 135 mm it is 98% of stall (FAIL at >=90%). Keep the battery within
 about ±20 mm of the plate center.
 
 ### Torque finding: options
@@ -226,14 +226,14 @@ How the columns are built, per MG996R at 6 V:
 |---|---|---|---|---|
 | Servo supply | One 6 V UBEC, 3 A / 5 A burst, for all 18 servos and the Uno | FAIL: standing 4.60 A, walking 12.70 A, burst 30.70 A, start-up 45.10 A | One ≥10 A / ≥20 A UBEC per side | PASS: walking 6.30 A, burst 17.70 A, start-up 9.00 A |
 | Servo harness | 22 AWG, 0.5 m | FAIL: 1.626 V drop (27.1%), 4.37 V at the servos; 7 A rating | 14 AWG, 0.3 m | PASS: 0.088 V drop (1.5%), 5.91 V at the servos |
-| Logic supply | Shares the servo rail | WARN: servo surges reset the Uno | Own 5 V UBEC, shared ground | No finding |
+| Logic supply | Shares the 6 V servo rail | FAIL: 6.0 V exceeds 4.5–5.5 V logic window; WARN: servo surges reset the Uno | Own 5 V UBEC, shared ground | PASS: 5.0 V within 4.5–5.5 V |
 | Battery | 2S 2200 mAh 25C | FAIL: 40.6 A peak against 27.5 A derated | 2S 5000 mAh 50C | PASS: 27.7 A against 125 A derated |
 | Main feed | 18 AWG | WARN: 16 A rating against 40.6 A peak | 12 AWG | PASS: 41 A rating |
 | Main fuse | None | WARN | 30 A | PASS: between 14.3 A and 41 A |
 | Pin loads | High-power LED on D13 through 10 Ω | FAIL: 300 mA against 20 mA (40 mA absolute max); package 300 mA against 200 mA | 1 kΩ LED on D13, buzzer through an NPN transistor on D8 | PASS: 3.0 + 4.3 = 7.3 mA |
 | Start-up | All 18 servos attach at once | FAIL: 45.10 A | Three at a time | PASS: 9.00 A |
 | Runtime | ~9 min walking | | ~21 min walking | |
-| **Result** | **9 FAIL, 4 WARN, 5 PASS** | Exit code 1 | **0 FAIL, 2 WARN, 27 PASS** | Exit code 0 |
+| **Result** | **10 FAIL, 4 WARN, 6 PASS** | Exit code 1 | **0 FAIL, 2 WARN, 31 PASS** | Exit code 0 |
 
 **About the two WARNs.** Both are `rail.all_stall`: if all nine servos on one side stall at
 once, that side draws 22.5 A against its UBEC's 20 A burst rating. The main fuse does not
@@ -478,7 +478,7 @@ From the repository root (Python 3.11+, no third-party packages):
 ```bash
 python3 builds/hexapods/tools/hexapod_sim.py --gait tripod                # one gait report
 python3 builds/hexapods/tools/hexapod_sim.py --gait all --preflight       # three gaits + pre-flight
-python3 builds/hexapods/tools/hexapod_sim.py --preflight --design naive   # 9 FAIL, exit code 1
+python3 builds/hexapods/tools/hexapod_sim.py --preflight --design naive   # 10 FAIL, exit code 1
 python3 builds/hexapods/tools/hexapod_sim.py --gait all --svg builds/hexapods/docs/hexapod.svg
 python3 builds/hexapods/tools/hexapod_sim.py --ik LF 200 160 -90          # one foot target
 python3 builds/hexapods/tools/hexapod_sim.py --gait tripod --com 0 20 --mass 2.3

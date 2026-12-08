@@ -19,6 +19,7 @@ inline constexpr float kPanMinDeg = -60.0f;
 inline constexpr float kPanMaxDeg = 60.0f;
 inline constexpr float kTiltMinDeg = -25.0f;
 inline constexpr float kTiltMaxDeg = 35.0f;
+inline constexpr float kMaxServoLimitDeg = 360.0f;
 
 inline constexpr float kDefaultPanNaturalFreqRadS = 10.0f;
 inline constexpr float kDefaultTiltNaturalFreqRadS = 9.0f;
@@ -132,12 +133,24 @@ public:
         float max_deg,
         float natural_freq_rad_s,
         float max_slew_deg_per_sec,
-        float initial_deg = 0.0f
+        float initial_deg = 0.0f,
+        float fallback_natural_freq_rad_s = kDefaultPanNaturalFreqRadS,
+        float fallback_max_slew_deg_per_sec = kDefaultPanMaxSlewDegPerSec
     ) noexcept
         : min_deg_(sanitize_min_deg(min_deg, max_deg)),
           max_deg_(sanitize_max_deg(min_deg, max_deg)),
-          omega_(sanitize_positive(natural_freq_rad_s, 0.1f, 1000.0f, kDefaultPanNaturalFreqRadS)),
-          max_slew_(sanitize_positive(max_slew_deg_per_sec, 1.0f, 10000.0f, kDefaultPanMaxSlewDegPerSec)),
+          omega_(sanitize_positive(
+              natural_freq_rad_s,
+              0.1f,
+              1000.0f,
+              sanitize_positive(fallback_natural_freq_rad_s, 0.1f, 1000.0f, kDefaultPanNaturalFreqRadS)
+          )),
+          max_slew_(sanitize_positive(
+              max_slew_deg_per_sec,
+              1.0f,
+              10000.0f,
+              sanitize_positive(fallback_max_slew_deg_per_sec, 1.0f, 10000.0f, kDefaultPanMaxSlewDegPerSec)
+          )),
           pos_(clamp_float(initial_deg, min_deg_, max_deg_, 0.0f)),
           vel_(0.0f),
           target_(pos_) {}
@@ -157,66 +170,90 @@ public:
             return pos_;
         }
 
-        const float prev_pos = pos_;
+        const double prev_pos_d = static_cast<double>(pos_);
+        const double target_d = static_cast<double>(target_);
+        const double min_d = static_cast<double>(min_deg_);
+        const double max_d = static_cast<double>(max_deg_);
         const double w = static_cast<double>(omega_);
+        const double max_slew_d = static_cast<double>(max_slew_);
         const double dt = static_cast<double>(dt_sec);
         const double w_dt = w * dt;
 
-        float ideal_pos = target_;
-        float next_vel = 0.0f;
+        double ideal_pos_d = target_d;
+        double next_vel_d = 0.0;
         if (w_dt < 30.0) {
             // Exact critically-damped solution:
             // e(t) = (e0 + (v0 + w*e0)*t) * exp(-w*t)
             // v(t) = (v0 - (v0 + w*e0)*w*t) * exp(-w*t)
-            const double error = static_cast<double>(prev_pos) - static_cast<double>(target_);
+            const double error = prev_pos_d - target_d;
             const double v0 = static_cast<double>(vel_);
             const double exp_term = std::exp(-w_dt);
             const double c2 = v0 + (w * error);
             const double ideal_error = (error + (c2 * dt)) * exp_term;
-            ideal_pos = static_cast<float>(static_cast<double>(target_) + ideal_error);
-            next_vel = static_cast<float>((v0 - (c2 * w_dt)) * exp_term);
+            ideal_pos_d = target_d + ideal_error;
+            next_vel_d = (v0 - (c2 * w_dt)) * exp_term;
         }
 
-        // Enforce hard slew-rate limit per step to protect micro-servo gears
-        // and limit current spikes on the 5V desk rail.
-        const float span = max_deg_ - min_deg_;
-        const double max_step_d = static_cast<double>(max_slew_) * dt;
-        const float max_step = (max_step_d > static_cast<double>(span))
-                                   ? span
-                                   : static_cast<float>(max_step_d);
-        const float raw_delta = ideal_pos - prev_pos;
-        float clamped_delta = std::isfinite(raw_delta) ? raw_delta : 0.0f;
-        if (clamped_delta > max_step) {
-            clamped_delta = max_step;
-            next_vel = max_slew_;
-        } else if (clamped_delta < -max_step) {
-            clamped_delta = -max_step;
-            next_vel = -max_slew_;
+        // Enforce hard slew-rate limit per step in double precision (avoiding float32
+        // overflow/UB on wide bounds) to protect micro-servo gears and the 5V desk rail.
+        const double span_d = max_d - min_d;
+        const double raw_max_step_d = max_slew_d * dt;
+        const double max_step_d = (raw_max_step_d > span_d) ? span_d : raw_max_step_d;
+        const double raw_delta_d = ideal_pos_d - prev_pos_d;
+        double clamped_delta_d = std::isfinite(raw_delta_d) ? raw_delta_d : 0.0;
+        bool slew_clamped = false;
+        if (clamped_delta_d > max_step_d) {
+            clamped_delta_d = max_step_d;
+            slew_clamped = true;
+        } else if (clamped_delta_d < -max_step_d) {
+            clamped_delta_d = -max_step_d;
+            slew_clamped = true;
         }
 
-        float next_pos = clamp_float(prev_pos + clamped_delta, min_deg_, max_deg_, prev_pos);
+        double next_pos_d = std::max(min_d, std::min(prev_pos_d + clamped_delta_d, max_d));
+        if (slew_clamped) {
+            // Cap exit velocity to the critically-damped zero-overshoot braking
+            // envelope |v| <= omega * |target - pos| when approaching target, so
+            // step commands from rest never overshoot for any positive dt.
+            if (clamped_delta_d > 0.0) {
+                const double rem = target_d - next_pos_d;
+                if (prev_pos_d <= target_d && rem >= 0.0) {
+                    next_vel_d = std::min(max_slew_d, w * rem);
+                } else {
+                    next_vel_d = max_slew_d;
+                }
+            } else if (clamped_delta_d < 0.0) {
+                const double rem = next_pos_d - target_d;
+                if (prev_pos_d >= target_d && rem >= 0.0) {
+                    next_vel_d = -std::min(max_slew_d, w * rem);
+                } else {
+                    next_vel_d = -max_slew_d;
+                }
+            }
+        }
 
         // Enforce hard mechanical travel limits.
-        if (next_pos <= min_deg_) {
-            next_pos = min_deg_;
-            if (next_vel < 0.0f) {
-                next_vel = 0.0f;
+        if (next_pos_d <= min_d) {
+            next_pos_d = min_d;
+            if (next_vel_d < 0.0) {
+                next_vel_d = 0.0;
             }
-        } else if (next_pos >= max_deg_) {
-            next_pos = max_deg_;
-            if (next_vel > 0.0f) {
-                next_vel = 0.0f;
+        } else if (next_pos_d >= max_d) {
+            next_pos_d = max_d;
+            if (next_vel_d > 0.0) {
+                next_vel_d = 0.0;
             }
         }
 
         // Clean settle snap to avoid endless sub-millidegree creep.
-        if (std::fabs(next_pos - target_) < 1e-4f && std::fabs(next_vel) < 1e-3f) {
-            next_pos = target_;
-            next_vel = 0.0f;
+        if (std::fabs(next_pos_d - target_d) < 1e-4 && std::fabs(next_vel_d) < 1e-3) {
+            next_pos_d = target_d;
+            next_vel_d = 0.0;
         }
 
-        pos_ = clamp_float(next_pos, min_deg_, max_deg_, prev_pos);
-        vel_ = clamp_float(next_vel, -max_slew_, max_slew_, 0.0f);
+        const double bounded_vel_d = std::max(-max_slew_d, std::min(next_vel_d, max_slew_d));
+        pos_ = clamp_float(static_cast<float>(next_pos_d), min_deg_, max_deg_, pos_);
+        vel_ = clamp_float(static_cast<float>(bounded_vel_d), -max_slew_, max_slew_, 0.0f);
         return pos_;
     }
 
@@ -225,31 +262,36 @@ public:
     float target_deg() const noexcept { return target_; }
     float min_deg() const noexcept { return min_deg_; }
     float max_deg() const noexcept { return max_deg_; }
+    float natural_freq_rad_s() const noexcept { return omega_; }
     float max_slew_deg_per_sec() const noexcept { return max_slew_; }
 
 private:
+    static float clamp_limit_deg(float value) noexcept {
+        return std::max(-kMaxServoLimitDeg, std::min(value, kMaxServoLimitDeg));
+    }
+
     static float sanitize_min_deg(float min_deg, float max_deg) noexcept {
         if (std::isfinite(min_deg) && std::isfinite(max_deg)) {
-            return std::min(min_deg, max_deg);
+            return std::min(clamp_limit_deg(min_deg), clamp_limit_deg(max_deg));
         }
         if (std::isfinite(min_deg)) {
-            return std::min(min_deg, 0.0f);
+            return std::min(clamp_limit_deg(min_deg), 0.0f);
         }
         if (std::isfinite(max_deg)) {
-            return std::min(0.0f, max_deg);
+            return std::min(0.0f, clamp_limit_deg(max_deg));
         }
         return 0.0f;
     }
 
     static float sanitize_max_deg(float min_deg, float max_deg) noexcept {
         if (std::isfinite(min_deg) && std::isfinite(max_deg)) {
-            return std::max(min_deg, max_deg);
+            return std::max(clamp_limit_deg(min_deg), clamp_limit_deg(max_deg));
         }
         if (std::isfinite(max_deg)) {
-            return std::max(0.0f, max_deg);
+            return std::max(0.0f, clamp_limit_deg(max_deg));
         }
         if (std::isfinite(min_deg)) {
-            return std::max(min_deg, 0.0f);
+            return std::max(clamp_limit_deg(min_deg), 0.0f);
         }
         return 0.0f;
     }
@@ -279,9 +321,20 @@ public:
         float pan_max_slew_deg_per_sec = kDefaultPanMaxSlewDegPerSec,
         float tilt_max_slew_deg_per_sec = kDefaultTiltMaxSlewDegPerSec
     ) noexcept
-        : pan_(kPanMinDeg, kPanMaxDeg, pan_natural_freq_rad_s, pan_max_slew_deg_per_sec, 0.0f),
-          tilt_(kTiltMinDeg, kTiltMaxDeg, tilt_natural_freq_rad_s, tilt_max_slew_deg_per_sec,
-                0.0f) {}
+        : pan_(kPanMinDeg,
+               kPanMaxDeg,
+               pan_natural_freq_rad_s,
+               pan_max_slew_deg_per_sec,
+               0.0f,
+               kDefaultPanNaturalFreqRadS,
+               kDefaultPanMaxSlewDegPerSec),
+          tilt_(kTiltMinDeg,
+                kTiltMaxDeg,
+                tilt_natural_freq_rad_s,
+                tilt_max_slew_deg_per_sec,
+                0.0f,
+                kDefaultTiltNaturalFreqRadS,
+                kDefaultTiltMaxSlewDegPerSec) {}
 
     void set_target(float pan_deg, float tilt_deg) noexcept {
         pan_.set_target(pan_deg);
@@ -304,6 +357,8 @@ public:
     float tilt_target_deg() const noexcept { return tilt_.target_deg(); }
     float pan_vel_deg_per_sec() const noexcept { return pan_.velocity_deg_per_sec(); }
     float tilt_vel_deg_per_sec() const noexcept { return tilt_.velocity_deg_per_sec(); }
+    float pan_natural_freq_rad_s() const noexcept { return pan_.natural_freq_rad_s(); }
+    float tilt_natural_freq_rad_s() const noexcept { return tilt_.natural_freq_rad_s(); }
     float pan_max_slew_deg_per_sec() const noexcept { return pan_.max_slew_deg_per_sec(); }
     float tilt_max_slew_deg_per_sec() const noexcept { return tilt_.max_slew_deg_per_sec(); }
 

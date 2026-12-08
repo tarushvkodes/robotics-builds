@@ -55,7 +55,17 @@ PUBLISHED_FLOOR_PAYLOAD_KG = 2.2
 PUBLISHED_SPEED_M_S = 0.4
 DIAGONAL_RANGE_M = (3.0, 10.0)
 CEILING_RANGE_M = (2.3, 4.0)
+ROOM_SIDE_BOUNDS_M = (1.0, 20.0)
+ROOM_HEIGHT_BOUNDS_M = (1.5, 6.0)
+MAX_GRIPPER_ROD_M = 3.0
+MAX_GRIPPER_MASS_KG = 20.0
+MAX_PAYLOAD_KG = 100.0
+MAX_TENSION_LIMIT_N = 500.0
+MAX_SPOOL_RESERVE_M = 50.0
+MAX_TIE_OFF_M = 10.0
+CUT_INCREMENT_BOUNDS_M = (0.001, 5.0)
 RESIDUAL_TOLERANCE_N = 1e-9
+PULL_INTERVAL_TOL = 1e-12
 SUPPLY_V = 24.0
 AWG30_OHM_PER_M = 0.3386  # annealed copper at 20 C
 POWER_LINE_CONDUCTORS = 2  # supply and return, out and back
@@ -121,6 +131,48 @@ class RoomSpec:
                 raise ValueError(f"{name} must be zero or positive, got {value!r}")
         if self.min_tension_n >= self.tension_limit_n:
             raise ValueError("min_tension_n must be below tension_limit_n")
+        if not (ROOM_SIDE_BOUNDS_M[0] <= self.length_m <= ROOM_SIDE_BOUNDS_M[1]):
+            raise ValueError(
+                f"length_m must be between {ROOM_SIDE_BOUNDS_M[0]:g} and {ROOM_SIDE_BOUNDS_M[1]:g} m, "
+                f"got {self.length_m!r}"
+            )
+        if not (ROOM_SIDE_BOUNDS_M[0] <= self.width_m <= ROOM_SIDE_BOUNDS_M[1]):
+            raise ValueError(
+                f"width_m must be between {ROOM_SIDE_BOUNDS_M[0]:g} and {ROOM_SIDE_BOUNDS_M[1]:g} m, "
+                f"got {self.width_m!r}"
+            )
+        if not (ROOM_HEIGHT_BOUNDS_M[0] <= self.height_m <= ROOM_HEIGHT_BOUNDS_M[1]):
+            raise ValueError(
+                f"height_m must be between {ROOM_HEIGHT_BOUNDS_M[0]:g} and "
+                f"{ROOM_HEIGHT_BOUNDS_M[1]:g} m, got {self.height_m!r}"
+            )
+        if self.gripper_rod_m > MAX_GRIPPER_ROD_M:
+            raise ValueError(
+                f"gripper_rod_m must be <= {MAX_GRIPPER_ROD_M:g} m, got {self.gripper_rod_m!r}"
+            )
+        if self.gripper_mass_kg > MAX_GRIPPER_MASS_KG:
+            raise ValueError(
+                f"gripper_mass_kg must be <= {MAX_GRIPPER_MASS_KG:g} kg, got {self.gripper_mass_kg!r}"
+            )
+        if self.payload_kg > MAX_PAYLOAD_KG:
+            raise ValueError(
+                f"payload_kg must be <= {MAX_PAYLOAD_KG:g} kg, got {self.payload_kg!r}"
+            )
+        if self.tension_limit_n > MAX_TENSION_LIMIT_N:
+            raise ValueError(
+                f"tension_limit_n must be <= {MAX_TENSION_LIMIT_N:g} N, got {self.tension_limit_n!r}"
+            )
+        if self.spool_reserve_m > MAX_SPOOL_RESERVE_M:
+            raise ValueError(
+                f"spool_reserve_m must be <= {MAX_SPOOL_RESERVE_M:g} m, got {self.spool_reserve_m!r}"
+            )
+        if self.tie_off_m > MAX_TIE_OFF_M:
+            raise ValueError(f"tie_off_m must be <= {MAX_TIE_OFF_M:g} m, got {self.tie_off_m!r}")
+        if not (CUT_INCREMENT_BOUNDS_M[0] <= self.cut_increment_m <= CUT_INCREMENT_BOUNDS_M[1]):
+            raise ValueError(
+                f"cut_increment_m must be between {CUT_INCREMENT_BOUNDS_M[0]:g} and "
+                f"{CUT_INCREMENT_BOUNDS_M[1]:g} m, got {self.cut_increment_m!r}"
+            )
         if self.anchor_drop_m >= self.height_m:
             raise ValueError("anchor_drop_m must be smaller than the ceiling height")
         blade = self.ceiling_fan_blade_z_m
@@ -466,12 +518,15 @@ def solve_statics(
     """Exact four-line equilibrium A @ T = [0, 0, W] with the min-max tension distribution.
 
     status is "ok" when some distribution keeps every line in [min, limit],
-    "over_limit" when lines can stay taut but the lowest achievable peak exceeds
-    the limit (the brake would trip), and "slack" when no distribution keeps all
-    four lines at or above the minimum. T* is the min-max solution over the taut
-    set. With no taut split it is the min-max over non-negative tensions (lines
-    pull, never push), and over all real alpha only if even that set is empty,
-    which happens only for a hub outside the footprint of the four exits.
+    "over_limit" when no non-negative distribution can stay at or below the
+    brake limit (either every taut split exceeds the limit, or even the best
+    non-negative split exceeds the limit), and "slack" when no distribution
+    keeps all four lines at or above the minimum while the best non-negative
+    split still stays at or below the brake limit. T* is the min-max solution
+    over the taut set. With no taut split it is the min-max over non-negative
+    tensions (lines pull, never push), and over all real alpha only if even that
+    set is empty, which happens only for a hub outside the footprint of the four
+    exits.
     """
     if isinstance(weight_n, bool) or not (
         isinstance(weight_n, (int, float)) and math.isfinite(weight_n) and weight_n > 0.0
@@ -507,22 +562,35 @@ def solve_statics(
     tp = min_norm_solution(columns, wrench)
     taut_lo, taut_hi = alpha_interval(tp, n, min_tension_n)
     alpha_lo, alpha_hi = alpha_interval(tp, n, min_tension_n, tension_limit_n)
-    if taut_lo <= taut_hi:
-        alpha_star = minimax_alpha(tp, n, taut_lo, taut_hi)
-        status = STATUS_OK if alpha_lo <= alpha_hi else STATUS_OVER_LIMIT
+    if taut_lo <= taut_hi + PULL_INTERVAL_TOL:
+        if taut_lo > taut_hi:
+            alpha_star = 0.5 * (taut_lo + taut_hi)
+        else:
+            alpha_star = minimax_alpha(tp, n, taut_lo, taut_hi)
+        peak_taut = max(tp[i] + alpha_star * n[i] for i in range(4))
+        status = (
+            STATUS_OK
+            if (alpha_lo <= alpha_hi + PULL_INTERVAL_TOL and peak_taut <= tension_limit_n + 1e-9)
+            else STATUS_OVER_LIMIT
+        )
     else:
-        status = STATUS_SLACK
         pull_lo, pull_hi = alpha_interval(tp, n, 0.0)
-        if pull_lo <= pull_hi:
-            alpha_star = minimax_alpha(tp, n, pull_lo, pull_hi)
+        if pull_lo <= pull_hi + PULL_INTERVAL_TOL:
+            if pull_lo > pull_hi:
+                alpha_star = 0.5 * (pull_lo + pull_hi)
+            else:
+                alpha_star = minimax_alpha(tp, n, pull_lo, pull_hi)
+            raw_t = [tp[i] + alpha_star * n[i] for i in range(4)]
+            peak_pull = max(raw_t)
+            status = STATUS_OVER_LIMIT if peak_pull > tension_limit_n + 1e-9 else STATUS_SLACK
         else:
             alpha_star = minimax_alpha(tp, n)
-    tensions = (
-        tp[0] + alpha_star * n[0],
-        tp[1] + alpha_star * n[1],
-        tp[2] + alpha_star * n[2],
-        tp[3] + alpha_star * n[3],
-    )
+            peak_any = max(tp[i] + alpha_star * n[i] for i in range(4))
+            status = STATUS_OVER_LIMIT if peak_any > tension_limit_n + 1e-9 else STATUS_SLACK
+    raw_tensions = tuple(tp[i] + alpha_star * n[i] for i in range(4))
+    tensions: Quad = tuple(
+        0.0 if -1e-11 <= t < 0.0 else t for t in raw_tensions
+    )  # type: ignore[assignment]
     residual = _norm(_sub(columns_times(columns, tensions), wrench))
     return StaticsSolution(
         hub=(float(hub[0]), float(hub[1]), float(hub[2])),
@@ -602,7 +670,23 @@ def solve_hub(
     spec: RoomSpec, x: float, y: float, z: float, payload_kg: float | None = None
 ) -> StaticsSolution:
     """Statics for a hub at (x, y, z) in a room, using the spec payload unless overridden."""
-    payload = spec.payload_kg if payload_kg is None else payload_kg
+    for name, coord in (("x", x), ("y", y), ("z", z)):
+        if isinstance(coord, bool) or not (
+            isinstance(coord, (int, float)) and math.isfinite(coord)
+        ):
+            raise ValueError(f"{name} must be a finite number, got {coord!r}")
+    if payload_kg is None:
+        payload = spec.payload_kg
+    else:
+        if isinstance(payload_kg, bool) or not (
+            isinstance(payload_kg, (int, float))
+            and math.isfinite(payload_kg)
+            and 0.0 <= payload_kg <= MAX_PAYLOAD_KG
+        ):
+            raise ValueError(
+                f"payload_kg must be a finite number in [0, {MAX_PAYLOAD_KG:g}], got {payload_kg!r}"
+            )
+        payload = float(payload_kg)
     weight = (spec.gripper_mass_kg + payload) * G
     return solve_statics(
         (x, y, z), line_exits(spec), weight, spec.min_tension_n, spec.tension_limit_n
@@ -746,7 +830,16 @@ def _sample(spec: RoomSpec, x: float, y: float, z: float) -> Sample:
     return Sample(x, y, z, sol.status, sol.peak_tension_n, sol.residual_n)
 
 
+def _require_grid_count(name: str, count: object) -> int:
+    if isinstance(count, bool) or not isinstance(count, int) or count < 2:
+        raise ValueError(f"{name} must be an integer >= 2, got {count!r}")
+    return count
+
+
 def evaluate_workspace(spec: RoomSpec, nx: int = 24, ny: int = 24, nz: int = 12) -> Workspace:
+    _require_grid_count("nx", nx)
+    _require_grid_count("ny", ny)
+    _require_grid_count("nz", nz)
     xs, ys, zs = (
         cell_centers(spec.length_m, nx),
         cell_centers(spec.width_m, ny),
@@ -757,6 +850,8 @@ def evaluate_workspace(spec: RoomSpec, nx: int = 24, ny: int = 24, nz: int = 12)
 
 
 def evaluate_section(spec: RoomSpec, nx: int = 24, nz: int = 24) -> Section:
+    _require_grid_count("nx", nx)
+    _require_grid_count("nz", nz)
     lo, hi = spec.floor_reach_z_m, spec.anchor_z_m
     zs = tuple(lo + (k + 0.5) * (hi - lo) / nz for k in range(nz))
     y = spec.width_m / 2.0
@@ -792,6 +887,8 @@ def center_column(spec: RoomSpec) -> CenterColumn:
 
 
 def floor_capacity(spec: RoomSpec, nx: int = 24, ny: int = 24) -> FloorCapacity:
+    _require_grid_count("nx", nx)
+    _require_grid_count("ny", ny)
     z = spec.floor_reach_z_m
     exits = line_exits(spec)
     gripper_weight = spec.gripper_mass_kg * G
@@ -860,8 +957,8 @@ def power_line_budget(
 def analyze(
     spec: RoomSpec, nx: int = 24, ny: int = 24, nz: int = 12, section_nz: int = 24
 ) -> RoomAnalysis:
-    if min(nx, ny, nz, section_nz) < 2:
-        raise ValueError("grid sizes must be at least 2")
+    for name, count in (("nx", nx), ("ny", ny), ("nz", nz), ("section_nz", section_nz)):
+        _require_grid_count(name, count)
     lines = line_plans(spec)
     return RoomAnalysis(
         spec=spec,
@@ -986,18 +1083,24 @@ def report_text(analysis: RoomAnalysis) -> str:
             f"{_pct(ws.fraction(STATUS_OVER_LIMIT, k))}"
         )
     add(
-        f"  Slack cells are reachable, but a line would carry under {spec.min_tension_n:g} N. All four "
-        "lines pull upward, so they"
+        f"  Slack cells stay at or below the {spec.tension_limit_n:g} N brake, so they are reachable, "
+        f"but a line carries under {spec.min_tension_n:g} N."
     )
     add(
-        "  cannot be pre-tensioned against each other; light loads near a wall leave the far "
-        "lines loose."
+        "  Any cell where every non-negative split exceeds the brake is marked over brake. All four "
+        "lines pull upward, so light loads near a wall leave far lines loose."
     )
     add("")
     add("Room center column (closed form, four equal tensions)")
+    if center.floor_payload_capacity_kg >= 0.0:
+        cap_text = f"{center.floor_payload_capacity_kg:.2f} kg"
+    else:
+        cap_text = (
+            f"0.00 kg (bare gripper exceeds brake by {-center.floor_payload_capacity_kg:.2f} kg)"
+        )
     add(
         f"  floor reach: each line {center.floor_line_tension_n:.2f} N; brake-limited static payload "
-        f"{center.floor_payload_capacity_kg:.2f} kg"
+        f"{cap_text}"
     )
     if center.max_hub_z_m is None:
         add("  the configured load cannot leave floor reach at the room center under the brake")
@@ -1075,13 +1178,38 @@ def report_text(analysis: RoomAnalysis) -> str:
         f"{c[2]:.3f}), eyelets B ({b[0]:.3f}, {b[1]:.3f}, {b[2]:.3f}) and D ({d[0]:.3f}, "
         f"{d[1]:.3f}, {d[2]:.3f}) m."
     )
-    first_z = spec.floor_reach_z_m + 0.5 * (
-        (center.max_hub_z_m or spec.floor_reach_z_m) - spec.floor_reach_z_m
+    bare_spec = RoomSpec(
+        length_m=spec.length_m,
+        width_m=spec.width_m,
+        height_m=spec.height_m,
+        anchor_drop_m=spec.anchor_drop_m,
+        ceiling_fan_blade_z_m=spec.ceiling_fan_blade_z_m,
+        gripper_rod_m=spec.gripper_rod_m,
+        gripper_mass_kg=spec.gripper_mass_kg,
+        payload_kg=0.0,
+        tension_limit_n=spec.tension_limit_n,
+        min_tension_n=spec.min_tension_n,
+        spool_reserve_m=spec.spool_reserve_m,
+        tie_off_m=spec.tie_off_m,
+        cut_increment_m=spec.cut_increment_m,
     )
-    add(
-        f"  4. First powered motion at the room center, hub near z = {first_z:.2f} m, bare gripper; "
-        "stay inside the safe cells of the plan."
-    )
+    bare_center = center_column(bare_spec)
+    if (
+        bare_center.max_hub_z_m is not None
+        and bare_center.min_hub_z_m is not None
+        and bare_center.min_hub_z_m <= bare_center.max_hub_z_m
+    ):
+        low_z = max(spec.floor_reach_z_m, bare_center.min_hub_z_m)
+        first_z = 0.5 * (low_z + bare_center.max_hub_z_m)
+        add(
+            f"  4. First powered motion at the room center, hub near z = {first_z:.2f} m, bare gripper; "
+            "stay inside the safe cells of the plan."
+        )
+    else:
+        add(
+            "  4. WARNING: no safe bare-gripper hub height exists at the room center under the "
+            "configured tension limits; resolve site/load warnings before powering on."
+        )
     add(
         f"  5. Payload ladder at the room center near the floor: 0.5, 1.0, 1.5, then "
         f"{PUBLISHED_FLOOR_PAYLOAD_KG:g} kg. Stop at any brake trip."
@@ -1199,7 +1327,12 @@ def analysis_to_dict(analysis: RoomAnalysis) -> dict:
         },
         "model": "statics; massless inextensible lines; frictionless eyelets; point hub",
     }
-    return _clean(data)  # type: ignore[return-value]
+    cleaned = _clean(data)
+    assert isinstance(cleaned, dict)
+    cleaned["workspace"]["max_residual_n"] = (
+        float(f"{ws.max_residual_n:.6g}") if math.isfinite(ws.max_residual_n) else None
+    )
+    return cleaned
 
 
 # --------------------------------------------------------------------------- SVG
@@ -1221,6 +1354,14 @@ _FONT = "Helvetica, Arial, sans-serif"
 
 def tension_fill(value_n: float, limit_n: float) -> str:
     """Sequential blue ramp from 0 N (light) to the brake limit (dark)."""
+    if isinstance(value_n, bool) or not (
+        isinstance(value_n, (int, float)) and math.isfinite(value_n)
+    ):
+        raise ValueError(f"value_n must be a finite number, got {value_n!r}")
+    if isinstance(limit_n, bool) or not (
+        isinstance(limit_n, (int, float)) and math.isfinite(limit_n) and limit_n > 0.0
+    ):
+        raise ValueError(f"limit_n must be a finite number > 0, got {limit_n!r}")
     u = min(max(value_n / limit_n, 0.0), 1.0)
     for (u0, c0), (u1, c1) in itertools.pairwise(_RAMP):
         if u <= u1:
@@ -1228,6 +1369,14 @@ def tension_fill(value_n: float, limit_n: float) -> str:
             r, g, b = (round(lo + (hi - lo) * f) for lo, hi in zip(c0, c1))
             return f"#{r:02x}{g:02x}{b:02x}"
     return "#08306b"
+
+
+def _axis_step(extent: float, base_step: float, max_ticks: int = 20) -> float:
+    """Choose a clean tick spacing that never emits more than ~max_ticks labels."""
+    step = base_step
+    while extent / step > max_ticks:
+        step *= 2.0
+    return step
 
 
 def _fill_for(sample: Sample, limit_n: float) -> str:
@@ -1472,15 +1621,16 @@ def render_svg(analysis: RoomAnalysis) -> str:
         add(
             f'<circle cx="{cx:.1f}" cy="{top:.1f}" r="4" fill="#ffffff" stroke="{_INK}" stroke-width="1.5"/>'
         )
-    tick = 0.0
-    while tick <= length + 1e-9:
+    x_step = _axis_step(length, 1.0)
+    tick_idx = 0
+    while (tick := tick_idx * x_step) <= length + 1e-9:
         add(
             _line(
                 sx(tick), sec_y + sec_h, sx(tick), sec_y + sec_h + 5, stroke=_MUTED, stroke_width=1
             )
         )
         add(_text(sx(tick), sec_y + sec_h + 17, f"{tick:g}", 10, text_anchor="middle", fill=_MUTED))
-        tick += 1.0
+        tick_idx += 1
     add(
         _text(
             sec_x + sec_w / 2,
@@ -1491,11 +1641,12 @@ def render_svg(analysis: RoomAnalysis) -> str:
             fill=_MUTED,
         )
     )
-    tick = 0.0
-    while tick <= height + 1e-9:
+    z_step = _axis_step(height, 0.5)
+    tick_idx = 0
+    while (tick := tick_idx * z_step) <= height + 1e-9:
         add(_line(sec_x - 5, sz(tick), sec_x, sz(tick), stroke=_MUTED, stroke_width=1))
         add(_text(sec_x - 8, sz(tick) + 3.5, f"{tick:g}", 10, text_anchor="end", fill=_MUTED))
-        tick += 0.5
+        tick_idx += 1
     zlabel_y = sec_y + sec_h / 2
     add(
         _text(
@@ -1720,6 +1871,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--report", action="store_true", help="print the install and calibration report"
     )
     parser.add_argument("--json", action="store_true", help="print the analysis as JSON")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="exit 1 if any site or load warning is emitted",
+    )
     return parser
 
 
@@ -1730,6 +1886,8 @@ MAX_CLI_LEVELS = 100
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.svg is not None and not args.svg.strip():
+            raise ValueError("--svg path must not be empty")
         if not (2 <= args.grid <= MAX_CLI_GRID):
             raise ValueError(f"--grid must be between 2 and {MAX_CLI_GRID}, got {args.grid}")
         if not (2 <= args.levels <= MAX_CLI_LEVELS):
@@ -1749,10 +1907,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             tie_off_m=args.tie_off,
         )
         analysis = analyze(spec, nx=args.grid, ny=args.grid, nz=args.levels)
-    except ValueError as exc:
+    except (ValueError, TypeError, ArithmeticError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if args.svg:
+    if args.svg is not None:
         svg_path = Path(args.svg)
         try:
             svg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1762,10 +1920,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(f"wrote {args.svg}", file=sys.stderr)
     if args.json:
-        print(json.dumps(analysis_to_dict(analysis), indent=2, allow_nan=False))
-    elif args.report or not args.svg:
+        try:
+            print(json.dumps(analysis_to_dict(analysis), indent=2, allow_nan=False))
+        except ValueError as exc:
+            print(f"error: cannot serialize JSON: {exc}", file=sys.stderr)
+            return 2
+    elif args.report or args.svg is None:
         print(report_text(analysis))
-    return 0 if analysis.workspace.fraction(STATUS_OK) > 0.0 else 1
+    if analysis.workspace.fraction(STATUS_OK) <= 0.0:
+        return 1
+    if args.strict and analysis.warnings:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

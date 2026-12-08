@@ -12,6 +12,7 @@ set -euo pipefail
 LEROBOT_DIR="${LEROBOT_DIR:-$HOME/src/lerobot}"
 LEROBOT_REF="${LEROBOT_REF:-}"
 MODE="check"
+MODE_FLAG="--check-env"
 MODE_SET=0
 
 usage() {
@@ -29,12 +30,14 @@ EOF
 
 set_mode() {
   local requested="$1"
+  local flag="$2"
   if [[ "${MODE_SET}" -eq 1 && "${MODE}" != "${requested}" ]]; then
-    echo "Error: conflicting mode flags (--${MODE} and --${requested}); specify only one mode." >&2
+    echo "Error: conflicting mode flags (${MODE_FLAG} and ${flag}); specify only one mode." >&2
     usage >&2
     exit 2
   fi
   MODE="${requested}"
+  MODE_FLAG="${flag}"
   MODE_SET=1
 }
 
@@ -147,7 +150,7 @@ print_commands() {
 
 # 0. Install LeRobot with Feetech STS3215 support (Python 3.12+ via uv — upstream requires >=3.12)
 #    Optionally pin an upstream release tag first: export LEROBOT_REF="v0.4.x"
-git clone https://github.com/huggingface/lerobot.git "${LEROBOT_DIR:-$HOME/src/lerobot}"
+git clone ${LEROBOT_REF:+--branch "$LEROBOT_REF"} https://github.com/huggingface/lerobot.git "${LEROBOT_DIR:-$HOME/src/lerobot}"
 cd "${LEROBOT_DIR:-$HOME/src/lerobot}"
 uv venv --allow-existing --python 3.12
 source .venv/bin/activate
@@ -243,6 +246,11 @@ install_lerobot() {
     fi
   else
     echo "Using existing LeRobot clone at ${LEROBOT_DIR}"
+    if [[ -n "${LEROBOT_REF}" ]]; then
+      echo "Checking out pinned LEROBOT_REF=${LEROBOT_REF}"
+      git -C "${LEROBOT_DIR}" fetch --tags
+      git -C "${LEROBOT_DIR}" checkout "${LEROBOT_REF}"
+    fi
   fi
 
   cd "${LEROBOT_DIR}"
@@ -255,15 +263,15 @@ install_lerobot() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check-env)
-      set_mode "check"
+      set_mode "check" "$1"
       shift
       ;;
     --commands)
-      set_mode "commands"
+      set_mode "commands" "$1"
       shift
       ;;
     --install)
-      set_mode "install"
+      set_mode "install" "$1"
       shift
       ;;
     --help|-h)

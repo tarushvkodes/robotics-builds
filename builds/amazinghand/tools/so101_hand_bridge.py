@@ -32,6 +32,7 @@ from typing import Literal, Protocol
 HandSide = Literal["right", "left"]
 FingerName = Literal["index", "middle", "ring", "thumb"]
 ProtocolType = Literal["SCS", "STS"]
+GripperScale = Literal["percent", "unit"]
 
 FINGER_NAMES: tuple[FingerName, ...] = ("index", "middle", "ring", "thumb")
 
@@ -84,6 +85,20 @@ def _require_int(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer, got {value!r}.")
     return value
+
+
+def _require_hand_side(hand_side: object) -> HandSide:
+    """Validate that ``hand_side`` is strictly lowercase 'right' or 'left'."""
+    if not isinstance(hand_side, str) or hand_side not in ("right", "left"):
+        raise ValueError(f"Invalid hand side {hand_side!r}; expected 'right' or 'left'.")
+    return hand_side  # type: ignore[return-value]
+
+
+def _format_voltage_precise(v: float) -> str:
+    """Format voltage with enough precision to distinguish near-boundary rejections (e.g. 3.999 V)."""
+    if abs(round(v, 2) - v) > 1e-6:
+        return f"{v:.4f}".rstrip("0").rstrip(".")
+    return f"{v:.2f}"
 
 
 def _finite_float_arg(raw: str) -> float:
@@ -178,9 +193,14 @@ class HandConfig:
     supply_voltage_v: float = SCS0009_NOMINAL_VOLTAGE_V
     servo_variant: str = SCS0009_ALLOWED_VARIANT
 
+    def __post_init__(self) -> None:
+        _require_hand_side(self.side)
+        if self.start_id is not None:
+            _require_int("start_id", self.start_id)
+
     def resolved_start_id(self) -> int:
         if self.start_id is not None:
-            return self.start_id
+            return _require_int("start_id", self.start_id)
         return DEFAULT_RIGHT_START_ID if self.side == "right" else DEFAULT_LEFT_START_ID
 
 
@@ -269,7 +289,7 @@ def validate_supply_voltage(voltage_v: float) -> float:
         )
     if v < SCS0009_MIN_VOLTAGE_V or v > SCS0009_MAX_VOLTAGE_V:
         raise RailVoltageError(
-            f"Supply voltage {v:.2f} V is outside safe SCS0009 range "
+            f"Supply voltage {_format_voltage_precise(v)} V is outside safe SCS0009 range "
             f"[{SCS0009_MIN_VOLTAGE_V:.1f} V, {SCS0009_MAX_VOLTAGE_V:.1f} V]."
         )
     return v
@@ -285,12 +305,11 @@ def allocate_hand_ids(
       - right hand: IDs 1..8  (index: 1-2, middle: 3-4, ring: 5-6, thumb: 7-8)
       - left hand:  IDs 9..16 (index: 9-10, middle: 11-12, ring: 13-14, thumb: 15-16)
     """
-    if side not in ("right", "left"):
-        raise ValueError(f"Invalid hand side '{side}'; expected 'right' or 'left'.")
+    valid_side = _require_hand_side(side)
     base = (
-        start_id
+        _require_int("start_id", start_id)
         if start_id is not None
-        else (DEFAULT_RIGHT_START_ID if side == "right" else DEFAULT_LEFT_START_ID)
+        else (DEFAULT_RIGHT_START_ID if valid_side == "right" else DEFAULT_LEFT_START_ID)
     )
     end_id = base + SERVOS_PER_HAND - 1
     if base < 1 or end_id > SCS_MAX_SERVO_ID:
@@ -315,6 +334,7 @@ def validate_bus_topology(
     """Enforce Traps #1, #2, and #3 across single-hand, dual-hand, and SO-101 setups."""
     if not hands:
         raise ValueError("At least one HandConfig is required.")
+    validated_arm_ids = [_require_int("arm_sts_id", sid) for sid in arm_sts_ids]
 
     warnings: list[str] = []
     allocations: dict[str, dict[FingerName, tuple[int, int]]] = {}
@@ -349,7 +369,7 @@ def validate_bus_topology(
         shares_arm_bus = shared_physical_bus or (hand.bus_name == arm_bus_name)
         if shares_arm_bus:
             hand_ids = {sid for pair in hand_alloc.values() for sid in pair}
-            overlap = sorted(hand_ids.intersection(arm_sts_ids))
+            overlap = sorted(hand_ids.intersection(validated_arm_ids))
             if overlap:
                 raise BusCollisionError(
                     f"Bus ID collision between AmazingHand ({hand.side}) SCS0009 IDs and "
@@ -410,6 +430,7 @@ def finger_to_servos(
       - lateral_sign = +1.0 for right hand, -1.0 for mirrored left palm so positive
         abd_deg consistently represents anatomical outward splay on both hands.
     """
+    valid_side = _require_hand_side(hand_side)
     p = params or DifferentialKinematicsParams()
     flex_deg = _require_finite_float("flex_deg", flex_deg)
     abd_deg = _require_finite_float("abd_deg", abd_deg)
@@ -419,7 +440,7 @@ def finger_to_servos(
         flex_deg, abd_deg = clamped_pose.flex_deg, clamped_pose.abd_deg
         clamped = clamped or pose_clamped
 
-    lateral_sign = 1.0 if hand_side == "right" else -1.0
+    lateral_sign = 1.0 if valid_side == "right" else -1.0
     signed_abd = lateral_sign * abd_deg
 
     servo_a = (p.k_flex * flex_deg) + (p.k_abd * signed_abd)
@@ -445,10 +466,11 @@ def servos_to_finger(
     Exact analytical inverse of finger_to_servos within the unclamped workspace
     (round-trip error < 1e-12 deg).
     """
+    valid_side = _require_hand_side(hand_side)
     p = params or DifferentialKinematicsParams()
     servo_a_deg = _require_finite_float("servo_a_deg", servo_a_deg)
     servo_b_deg = _require_finite_float("servo_b_deg", servo_b_deg)
-    lateral_sign = 1.0 if hand_side == "right" else -1.0
+    lateral_sign = 1.0 if valid_side == "right" else -1.0
     flex_deg = (servo_a_deg - servo_b_deg) / (2.0 * p.k_flex)
     signed_abd = (servo_a_deg + servo_b_deg) / (2.0 * p.k_abd)
     abd_deg = lateral_sign * signed_abd
@@ -493,6 +515,10 @@ def encode_scs_write_goal_position(
     SCS protocol uses BIG-ENDIAN 16-bit fields (POS_H, POS_L, TIME_H, TIME_L, SPD_H, SPD_L),
     unlike SO-101 STS3215 servos which use LITTLE-ENDIAN 16-bit fields.
     """
+    servo_id = _require_int("servo_id", servo_id)
+    position_ticks = _require_int("position_ticks", position_ticks)
+    time_ms = _require_int("time_ms", time_ms)
+    speed = _require_int("speed", speed)
     if not (1 <= servo_id <= SCS_MAX_SERVO_ID or servo_id == SCS_BROADCAST_ID):
         raise ValueError(f"Invalid SCS servo ID {servo_id}.")
     if not (SCS0009_MIN_TICK <= position_ticks <= SCS0009_MAX_TICK):
@@ -675,23 +701,30 @@ class SO101HandBridge:
 
     def command_lerobot_gripper(
         self,
-        normalized_closure: float,
+        closure_value: float,
         *,
+        scale: GripperScale = "percent",
         grip_preset: Literal["power_grasp", "pinch"] = "power_grasp",
         hand_side: HandSide = "right",
         time_ms: int = 120,
     ) -> BridgeCommandResult:
-        """Translate a normalized [0.0, 1.0] LeRobot SO-101 gripper scalar to 8-DOF SCS0009 frames.
+        """Translate a LeRobot SO-101 gripper scalar to 8-DOF SCS0009 frames.
 
-        0.0 = open hand; 1.0 = full target grip ('power_grasp' or 'pinch').
-        Out-of-range inputs are safely clamped to [0.0, 1.0].
+        scale="percent" (default, matching LeRobot MotorNormMode.RANGE_0_100):
+          0.0 = open hand; 100.0 = full target grip ('power_grasp' or 'pinch').
+        scale="unit":
+          0.0 = open hand; 1.0 = full target grip.
+        Out-of-range inputs are safely clamped and reflected in ``any_clamped=True``.
         """
+        if scale not in ("percent", "unit"):
+            raise ValueError(f"scale must be 'percent' or 'unit', got {scale!r}.")
         if grip_preset not in ("power_grasp", "pinch"):
             raise ValueError(
                 f"grip_preset must be 'power_grasp' or 'pinch', got '{grip_preset}'."
             )
-        closure = _require_finite_float("normalized_closure", normalized_closure)
-        alpha, _ = _clamp(closure, 0.0, 1.0)
+        raw_val = _require_finite_float("closure_value", closure_value)
+        unit_closure = (raw_val / 100.0) if scale == "percent" else raw_val
+        alpha, closure_clamped = _clamp(unit_closure, 0.0, 1.0)
         open_pose = PRESET_POSES["open"]
         closed_pose = PRESET_POSES[grip_preset]
 
@@ -703,7 +736,17 @@ class SO101HandBridge:
                 flex_deg=p0.flex_deg + alpha * (p1.flex_deg - p0.flex_deg),
                 abd_deg=p0.abd_deg + alpha * (p1.abd_deg - p0.abd_deg),
             )
-        return self.command_finger_targets(interpolated, hand_side=hand_side, time_ms=time_ms)
+        res = self.command_finger_targets(interpolated, hand_side=hand_side, time_ms=time_ms)
+        if closure_clamped and not res.any_clamped:
+            return BridgeCommandResult(
+                hand_side=res.hand_side,
+                finger_poses=res.finger_poses,
+                servo_angles_deg=res.servo_angles_deg,
+                servo_ticks=res.servo_ticks,
+                packets=res.packets,
+                any_clamped=True,
+            )
+        return res
 
     def read_hand_state(self, *, hand_side: HandSide = "right") -> dict[FingerName, FingerPose]:
         """Read current servo ticks from the bus and reconstruct 2-DOF finger poses via FK."""
@@ -778,9 +821,11 @@ def _run_demo(*, as_json: bool) -> dict[str, object]:
         }
 
     lerobot_sweep: dict[str, dict[int, int]] = {}
-    for scalar in (0.0, 0.5, 1.0):
-        res = bridge.command_lerobot_gripper(scalar, grip_preset="power_grasp", hand_side="right")
-        lerobot_sweep[f"{scalar:.1f}"] = res.servo_ticks
+    for pct in (0.0, 50.0, 100.0):
+        res = bridge.command_lerobot_gripper(
+            pct, scale="percent", grip_preset="power_grasp", hand_side="right"
+        )
+        lerobot_sweep[f"{pct:.0f}%"] = res.servo_ticks
 
     # Verify analytical differential kinematics round-trip accuracy
     max_err = 0.0
@@ -814,7 +859,7 @@ def _run_demo(*, as_json: bool) -> dict[str, object]:
                 f"  Preset [{preset:11s}] ticks={info['servo_ticks']} "
                 f"ID1_frame=[{info['sample_packet_hex']}]"
             )
-        print("  LeRobot normalized gripper sweep (0.0 -> 0.5 -> 1.0):")
+        print("  LeRobot RANGE_0_100 gripper sweep (0% -> 50% -> 100%):")
         for scalar_key, ticks in lerobot_sweep.items():
             print(f"    closure={scalar_key}: {ticks}")
         print(f"  Kinematics max round-trip error: {max_err:.3e} deg")
@@ -828,59 +873,66 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "and SO-101 LeRobot protocol bridge."
         )
     )
-    parser.add_argument(
+    action_group = parser.add_mutually_exclusive_group()
+    action_group.add_argument(
         "--demo",
         action="store_true",
         help="Run simulated dual-hand pre-flight demo (presets, LeRobot sweep, SCS frames).",
     )
-    parser.add_argument(
+    action_group.add_argument(
         "--validate-bus",
         action="store_true",
         help="Validate servo variant, rail voltage, and dual-hand / SO-101 ID topology.",
     )
+    action_group.add_argument(
+        "--preset",
+        choices=tuple(sorted(PRESET_POSES)),
+        help="Run a simulated preset on the selected hand(s) and print SCS frames.",
+    )
+    action_group.add_argument(
+        "--lerobot-gripper",
+        type=_finite_float_arg,
+        help="Translate a LeRobot gripper scalar (default 0..100 percent) to SCS0009 ticks.",
+    )
+    parser.add_argument(
+        "--gripper-scale",
+        choices=("percent", "unit"),
+        default=None,
+        help="Scale for --lerobot-gripper: 'percent' (0..100, LeRobot RANGE_0_100 default) or 'unit' (0..1).",
+    )
     parser.add_argument(
         "--hands",
         choices=("right", "left", "both"),
-        default="both",
-        help="Which hand(s) to configure for --validate-bus (default: both).",
+        default=None,
+        help="Which hand(s) to configure (default: 'both' for --validate-bus, 'right' for --preset/--lerobot-gripper).",
     )
     parser.add_argument(
         "--voltage",
         type=_finite_float_arg,
-        default=SCS0009_NOMINAL_VOLTAGE_V,
-        help="Supply rail voltage in Volts (valid: 4.0-7.4 V; NEVER 12.0 V).",
+        default=None,
+        help="Supply rail voltage in Volts (default: 5.0; valid: 4.0-7.4 V; NEVER 12.0 V).",
     )
     parser.add_argument(
         "--variant",
-        default=SCS0009_ALLOWED_VARIANT,
-        help="SCS0009 hardware variant (must be C001 or SCS0009-C001; rejects dual-axis C013).",
+        default=None,
+        help="SCS0009 hardware variant (default: C001; rejects dual-axis C013).",
     )
     parser.add_argument(
         "--right-start-id",
         type=int,
-        default=DEFAULT_RIGHT_START_ID,
+        default=None,
         help="Starting Feetech bus ID for right hand (default: 1 -> IDs 1..8).",
     )
     parser.add_argument(
         "--left-start-id",
         type=int,
-        default=DEFAULT_LEFT_START_ID,
+        default=None,
         help="Starting Feetech bus ID for left hand (default: 9 -> IDs 9..16).",
     )
     parser.add_argument(
         "--shared-with-so101",
         action="store_true",
         help="Assume AmazingHand shares the physical serial bus with SO-101 STS3215 IDs 1..6.",
-    )
-    parser.add_argument(
-        "--preset",
-        choices=tuple(sorted(PRESET_POSES)),
-        help="Run a single simulated preset on the right hand and print SCS frames.",
-    )
-    parser.add_argument(
-        "--lerobot-gripper",
-        type=_finite_float_arg,
-        help="Translate a normalized [0.0, 1.0] LeRobot gripper scalar to SCS0009 ticks.",
     )
     parser.add_argument(
         "--json",
@@ -900,23 +952,50 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
 
+    if args.gripper_scale is not None and args.lerobot_gripper is None:
+        parser.error("--gripper-scale is only valid with --lerobot-gripper.")
+
+    if args.demo:
+        ignored = any(
+            (
+                args.hands is not None,
+                args.voltage is not None,
+                args.variant is not None,
+                args.right_start_id is not None,
+                args.left_start_id is not None,
+                args.shared_with_so101,
+                args.gripper_scale is not None,
+            )
+        )
+        if ignored:
+            parser.error(
+                "--demo runs the fixed safe pre-flight defaults (5.0 V, C001, both hands) and "
+                "cannot be combined with --voltage/--variant/--hands/--shared-with-so101."
+            )
+
+    voltage = SCS0009_NOMINAL_VOLTAGE_V if args.voltage is None else args.voltage
+    variant = SCS0009_ALLOWED_VARIANT if args.variant is None else args.variant
+    right_start_id = DEFAULT_RIGHT_START_ID if args.right_start_id is None else args.right_start_id
+    left_start_id = DEFAULT_LEFT_START_ID if args.left_start_id is None else args.left_start_id
+
     try:
         if args.demo:
             _run_demo(as_json=args.json)
             return 0
 
         if args.validate_bus:
+            hands_mode: Literal["right", "left", "both"] = args.hands or "both"
             bus_name = "sts_arm_bus" if args.shared_with_so101 else "scs_hand_bus"
             hands = _build_hand_configs(
-                args.hands,
-                voltage_v=args.voltage,
-                variant=args.variant,
-                right_start_id=args.right_start_id,
-                left_start_id=args.left_start_id,
+                hands_mode,
+                voltage_v=voltage,
+                variant=variant,
+                right_start_id=right_start_id,
+                left_start_id=left_start_id,
                 bus_name=bus_name,
             )
             report = validate_bus_topology(hands, shared_physical_bus=args.shared_with_so101)
-            payload = {
+            payload: dict[str, object] = {
                 "valid": report.valid,
                 "servo_count": report.servo_count,
                 "allocations": report.allocations,
@@ -932,44 +1011,75 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"  WARNING: {warning}")
             return 0
 
-        # Single right-hand simulated execution for --preset or --lerobot-gripper
-        hand = HandConfig(
-            side="right",
-            start_id=args.right_start_id,
-            supply_voltage_v=args.voltage,
-            servo_variant=args.variant,
+        # Simulated execution for --preset or --lerobot-gripper: always enforce full bus validation
+        hands_mode = args.hands or "right"
+        bus_name = "sts_arm_bus" if args.shared_with_so101 else "scs_hand_bus"
+        hands = _build_hand_configs(
+            hands_mode,
+            voltage_v=voltage,
+            variant=variant,
+            right_start_id=right_start_id,
+            left_start_id=left_start_id,
+            bus_name=bus_name,
         )
-        bus = SimulatedSCSBus(supply_voltage_v=args.voltage)
-        bridge = SO101HandBridge([hand], bus)
+        bus = SimulatedSCSBus(supply_voltage_v=voltage)
+        bridge = SO101HandBridge(hands, bus, shared_physical_bus=args.shared_with_so101)
+        scale: GripperScale = args.gripper_scale or "percent"
 
-        if args.preset is not None:
-            res = bridge.command_preset(args.preset, hand_side="right")
+        results: list[BridgeCommandResult] = []
+        for h in hands:
+            if args.preset is not None:
+                results.append(bridge.command_preset(args.preset, hand_side=h.side))
+            else:
+                results.append(
+                    bridge.command_lerobot_gripper(
+                        args.lerobot_gripper,
+                        scale=scale,
+                        hand_side=h.side,
+                    )
+                )
+
+        if len(results) == 1:
+            res = results[0]
+            payload = {
+                "hand_side": res.hand_side,
+                "servo_angles_deg": {
+                    str(k): round(v, 3) for k, v in res.servo_angles_deg.items()
+                },
+                "servo_ticks": {str(k): v for k, v in res.servo_ticks.items()},
+                "packets_hex": {str(k): v.hex(" ") for k, v in res.packets.items()},
+                "any_clamped": res.any_clamped,
+            }
         else:
-            res = bridge.command_lerobot_gripper(args.lerobot_gripper, hand_side="right")
-
-        payload = {
-            "hand_side": res.hand_side,
-            "servo_angles_deg": {
-                str(k): round(v, 3) for k, v in res.servo_angles_deg.items()
-            },
-            "servo_ticks": {str(k): v for k, v in res.servo_ticks.items()},
-            "packets_hex": {str(k): v.hex(" ") for k, v in res.packets.items()},
-            "any_clamped": res.any_clamped,
-        }
+            payload = {
+                "hands": {
+                    r.hand_side: {
+                        "servo_angles_deg": {
+                            str(k): round(v, 3) for k, v in r.servo_angles_deg.items()
+                        },
+                        "servo_ticks": {str(k): v for k, v in r.servo_ticks.items()},
+                        "packets_hex": {str(k): v.hex(" ") for k, v in r.packets.items()},
+                        "any_clamped": r.any_clamped,
+                    }
+                    for r in results
+                },
+                "any_clamped": any(r.any_clamped for r in results),
+            }
         if args.json:
             print(json.dumps(payload, indent=2, allow_nan=False))
         else:
-            print(f"Commanded right hand (clamped={res.any_clamped}):")
-            for sid in sorted(res.servo_ticks):
-                print(
-                    f"  ID {sid:2d}: {res.servo_angles_deg[sid]:+7.2f} deg -> "
-                    f"tick {res.servo_ticks[sid]:4d} | [{res.packets[sid].hex(' ')}]"
-                )
+            for r in results:
+                print(f"Commanded {r.hand_side} hand (clamped={r.any_clamped}):")
+                for sid in sorted(r.servo_ticks):
+                    print(
+                        f"  ID {sid:2d}: {r.servo_angles_deg[sid]:+7.2f} deg -> "
+                        f"tick {r.servo_ticks[sid]:4d} | [{r.packets[sid].hex(' ')}]"
+                    )
         return 0
     except HardwareSafetyError as exc:
         print(f"HARDWARE SAFETY BLOCK: {exc}", file=sys.stderr)
         return 2
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
