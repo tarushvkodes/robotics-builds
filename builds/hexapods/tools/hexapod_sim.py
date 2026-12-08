@@ -143,7 +143,7 @@ def _safe_repr(
             _seen.discard(obj_id)
     try:
         return repr(value)
-    except ValueError:
+    except Exception:  # noqa: BLE001
         return f"<{type(value).__name__}>"
 
 
@@ -456,24 +456,39 @@ def default_hexapod(
 # --------------------------------------------------------------------------------------
 
 
+def _clean_joint_angles(angles: JointAngles) -> JointAngles:
+    """Validate and coerce JointAngles fields to finite IEEE-754 floats with safe repr."""
+    return JointAngles(
+        _require_finite("angles.coxa", angles.coxa),
+        _require_finite("angles.femur", angles.femur),
+        _require_finite("angles.tibia", angles.tibia),
+    )
+
+
 def wrap_angle(angle: float) -> float:
     """Wrap to (-pi, pi]."""
-    wrapped = math.fmod(angle + math.pi, 2.0 * math.pi)
+    val = _require_finite("angle", angle)
+    wrapped = math.fmod(val + math.pi, 2.0 * math.pi)
     if wrapped <= 0.0:
         wrapped += 2.0 * math.pi
     return wrapped - math.pi
 
 
 def body_to_leg(leg: Leg, point: Sequence[float]) -> Vec3:
-    dx, dy = float(point[0]) - leg.mount_x, float(point[1]) - leg.mount_y
+    px = _to_float_or_inf(point[0])
+    py = _to_float_or_inf(point[1])
+    pz = _to_float_or_inf(point[2])
+    dx, dy = px - leg.mount_x, py - leg.mount_y
     c, s = math.cos(leg.yaw), math.sin(leg.yaw)
-    return Vec3(c * dx + s * dy, -s * dx + c * dy, float(point[2]))
+    return Vec3(c * dx + s * dy, -s * dx + c * dy, pz)
 
 
 def leg_to_body(leg: Leg, point: Sequence[float]) -> Vec3:
     c, s = math.cos(leg.yaw), math.sin(leg.yaw)
-    x, y = float(point[0]), float(point[1])
-    return Vec3(leg.mount_x + c * x - s * y, leg.mount_y + s * x + c * y, float(point[2]))
+    x = _to_float_or_inf(point[0])
+    y = _to_float_or_inf(point[1])
+    z = _to_float_or_inf(point[2])
+    return Vec3(leg.mount_x + c * x - s * y, leg.mount_y + s * x + c * y, z)
 
 
 def _planar(leg: Leg, angles: JointAngles) -> tuple[float, float]:
@@ -487,20 +502,18 @@ def _planar(leg: Leg, angles: JointAngles) -> tuple[float, float]:
 
 def forward_kinematics(leg: Leg, angles: JointAngles) -> Vec3:
     """Foot position in the body frame."""
-    c = _require_finite("angles.coxa", angles.coxa)
-    f = _require_finite("angles.femur", angles.femur)
-    t = _require_finite("angles.tibia", angles.tibia)
-    clean = JointAngles(c, f, t)
+    clean = _clean_joint_angles(angles)
     rho, z = _planar(leg, clean)
     return leg_to_body(leg, (rho * math.cos(clean.coxa), rho * math.sin(clean.coxa), z))
 
 
 def joint_positions(leg: Leg, angles: JointAngles) -> tuple[Vec3, Vec3, Vec3, Vec3]:
     """Coxa pivot, femur pivot, knee and foot in the body frame."""
-    c1, s1 = math.cos(angles.coxa), math.sin(angles.coxa)
-    r_knee = leg.coxa + leg.femur * math.cos(angles.femur)
-    z_knee = leg.femur * math.sin(angles.femur)
-    rho, z = _planar(leg, angles)
+    clean = _clean_joint_angles(angles)
+    c1, s1 = math.cos(clean.coxa), math.sin(clean.coxa)
+    r_knee = leg.coxa + leg.femur * math.cos(clean.femur)
+    z_knee = leg.femur * math.sin(clean.femur)
+    rho, z = _planar(leg, clean)
     planar = ((0.0, 0.0), (leg.coxa, 0.0), (r_knee, z_knee), (rho, z))
     p0, p1, p2, p3 = (leg_to_body(leg, (r * c1, r * s1, h)) for r, h in planar)
     return p0, p1, p2, p3
@@ -535,9 +548,10 @@ def _format_violation_pair_deg(
 
 
 def joint_limit_violations(leg: Leg, angles: JointAngles) -> list[str]:
+    clean = _clean_joint_angles(angles)
     out = []
     for joint, (lo, hi) in leg.limits.bounds().items():
-        value = getattr(angles, joint)
+        value = getattr(clean, joint)
         if value < lo - ANGLE_TOL_RAD or value > hi + ANGLE_TOL_RAD:
             lo_deg, hi_deg = math.degrees(lo), math.degrees(hi)
             if value < lo:
@@ -556,9 +570,10 @@ def joint_limit_violations(leg: Leg, angles: JointAngles) -> list[str]:
 
 def joint_limit_margin_deg(leg: Leg, angles: JointAngles) -> tuple[float, str]:
     """Smallest distance (deg) from any joint to its nearest limit, and that joint."""
+    clean = _clean_joint_angles(angles)
     best = (math.inf, "")
     for joint, (lo, hi) in leg.limits.bounds().items():
-        value = getattr(angles, joint)
+        value = getattr(clean, joint)
         margin = math.degrees(min(value - lo, hi - value))
         if margin < best[0]:
             best = (margin, joint)
@@ -570,13 +585,14 @@ def configuration_issues(leg: Leg, angles: JointAngles) -> list[str]:
 
     A usable configuration is exactly one that :func:`inverse_kinematics` can return.
     """
-    issues = joint_limit_violations(leg, angles)
-    rho, _ = _planar(leg, angles)
+    clean = _clean_joint_angles(angles)
+    issues = joint_limit_violations(leg, clean)
+    rho, _ = _planar(leg, clean)
     if rho < MIN_COXA_RADIUS_MM:
         issues.append(f"foot {rho:.2f} mm from the coxa axis (coxa singular or behind the hip)")
-    if abs(math.sin(angles.tibia)) < math.sin(math.radians(KNEE_SINGULARITY_MARGIN_DEG)):
+    if abs(math.sin(clean.tibia)) < math.sin(math.radians(KNEE_SINGULARITY_MARGIN_DEG)):
         issues.append(f"knee within {KNEE_SINGULARITY_MARGIN_DEG} deg of straight/folded")
-    if angles.tibia > 0.0:
+    if clean.tibia > 0.0:
         issues.append("tibia > 0 is the knee-down branch; inverse kinematics returns knee-up")
     return issues
 
@@ -595,7 +611,9 @@ def inverse_kinematics(leg: Leg, target: Sequence[float]) -> JointAngles:
     :class:`SingularityError` for targets on the coxa axis or with the knee (nearly)
     straight or folded.
     """
-    if isinstance(target, (str, bytes)) or not isinstance(target, Sequence):
+    if isinstance(target, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+        target, Sequence
+    ):
         raise TypeError(
             f"{leg.name}: target must be a 3-coordinate sequence, got {_safe_repr(target)}"
         )
@@ -660,9 +678,10 @@ Matrix3 = tuple[tuple[float, float, float], tuple[float, float, float], tuple[fl
 
 def jacobian(leg: Leg, angles: JointAngles) -> Matrix3:
     """Analytic body-frame Jacobian d(foot xyz)/d(coxa, femur, tibia), mm/rad."""
-    c1, s1 = math.cos(angles.coxa), math.sin(angles.coxa)
-    a23 = angles.femur + angles.tibia
-    rho, z = _planar(leg, angles)
+    clean = _clean_joint_angles(angles)
+    c1, s1 = math.cos(clean.coxa), math.sin(clean.coxa)
+    a23 = clean.femur + clean.tibia
+    rho, z = _planar(leg, clean)
     drho2, drho3 = -z, -leg.tibia * math.sin(a23)
     dz2, dz3 = rho - leg.coxa, leg.tibia * math.cos(a23)
     leg_rows = (
@@ -686,8 +705,9 @@ def det3(m: Sequence[Sequence[float]]) -> float:
 
 def jacobian_determinant(leg: Leg, angles: JointAngles) -> float:
     """Closed form: det J = -rho * femur * tibia * sin(tibia). Zero <=> singular."""
-    rho, _ = _planar(leg, angles)
-    return -rho * leg.femur * leg.tibia * math.sin(angles.tibia)
+    clean = _clean_joint_angles(angles)
+    rho, _ = _planar(leg, clean)
+    return -rho * leg.femur * leg.tibia * math.sin(clean.tibia)
 
 
 def _radial_interval(
@@ -871,7 +891,14 @@ def foot_targets(
 
 def convex_hull(points: Iterable[Sequence[float]]) -> list[tuple[float, float]]:
     """Andrew's monotone chain: counter-clockwise hull, collinear points removed."""
-    pts = sorted({(float(p[0]), float(p[1])) for p in points})
+    validated: list[tuple[float, float]] = []
+    for idx, p in enumerate(points):
+        if isinstance(p, (str, bytes)) or not isinstance(p, Sequence) or len(p) < 2:
+            raise TypeError(f"points[{idx}] must be a 2-coordinate sequence, got {_safe_repr(p)}")
+        x = _require_finite(f"points[{idx}][0]", p[0])
+        y = _require_finite(f"points[{idx}][1]", p[1])
+        validated.append((x, y))
+    pts = sorted(set(validated))
     if len(pts) <= 2:
         return pts
 
@@ -1077,12 +1104,11 @@ def static_joint_torques(leg: Leg, angles: JointAngles, vertical_force_n: float)
         raise ValueError(
             f"vertical_force_n must be >= 0 (unilateral ground contact); got {_safe_repr(vertical_force_n)}"
         )
-    if not all(math.isfinite(a) for a in angles):
-        raise ValueError(f"joint angles must be finite, got {angles!r}")
+    clean = _clean_joint_angles(angles)
     force = max(0.0, force_val)
-    rho, _ = _planar(leg, angles)
+    rho, _ = _planar(leg, clean)
     femur_arm_mm = abs(rho - leg.coxa)
-    tibia_arm_mm = abs(leg.tibia * math.cos(angles.femur + angles.tibia))
+    tibia_arm_mm = abs(leg.tibia * math.cos(clean.femur + clean.tibia))
     return force * femur_arm_mm / 1000.0, force * tibia_arm_mm / 1000.0
 
 
@@ -1457,28 +1483,125 @@ _GOLDEN_INVPHI = (math.sqrt(5.0) - 1.0) / 2.0
 _GOLDEN_INVPHI2 = (3.0 - math.sqrt(5.0)) / 2.0
 
 
-def _golden_min(fn: Any, lo: float, hi: float, iters: int = 45) -> float:
-    """Bracketed golden-section minimization on a smooth 1D interval [lo, hi]."""
+def _golden_min_with_value(
+    fn: Any, lo: float, hi: float, iters: int = 45
+) -> tuple[float, float]:
+    """Bracketed golden-section minimization returning the best (x, fn(x)) observed."""
     a, b = lo, hi
     h = b - a
+    mid0 = 0.5 * (a + b)
     if h <= 1e-12:
-        return 0.5 * (a + b)
+        return mid0, fn(mid0)
     c = a + _GOLDEN_INVPHI2 * h
     d = a + _GOLDEN_INVPHI * h
     fc = fn(c)
     fd = fn(d)
+    best_x, best_f = (c, fc) if fc <= fd else (d, fd)
     for _ in range(iters):
         if fc < fd:
             b, d, fd = d, c, fc
             h = _GOLDEN_INVPHI * h
             c = a + _GOLDEN_INVPHI2 * h
             fc = fn(c)
+            if fc < best_f:
+                best_x, best_f = c, fc
         else:
             a, c, fc = c, d, fd
             h = _GOLDEN_INVPHI * h
             d = a + _GOLDEN_INVPHI * h
             fd = fn(d)
-    return 0.5 * (a + b)
+            if fd < best_f:
+                best_x, best_f = d, fd
+    mid = 0.5 * (a + b)
+    fmid = fn(mid)
+    if fmid < best_f:
+        best_x, best_f = mid, fmid
+    return best_x, best_f
+
+
+def _golden_min(fn: Any, lo: float, hi: float, iters: int = 45) -> float:
+    """Bracketed golden-section minimization on a smooth 1D interval [lo, hi]."""
+    return _golden_min_with_value(fn, lo, hi, iters=iters)[0]
+
+
+def _clip_u_to_convex_hull(
+    hull: Sequence[tuple[float, float]],
+    p0: tuple[float, float],
+    d: tuple[float, float],
+) -> tuple[float, float] | None:
+    """Analytically clip u in [0, 1] to the strict interior of CCW convex polygon `hull`.
+
+    Returns a closed interior subinterval `[dom_lo, dom_hi]` where
+    `stability_margin(hull, p0 + u * d) > 0.0` at both endpoints (and therefore everywhere
+    in between by convexity), or `None` if no strictly stable `u` exists in `[0, 1]`.
+    """
+    n_edges = len(hull)
+    if n_edges < 3:
+        return None
+    u_lo = 0.0
+    u_hi = 1.0
+    lo_strict = False
+    hi_strict = False
+    px, py = p0
+    dx, dy = d
+    for i in range(n_edges):
+        ax, ay = hull[i]
+        bx, by = hull[(i + 1) % n_edges]
+        ex, ey = bx - ax, by - ay
+        length = math.hypot(ex, ey)
+        if length <= 0.0:
+            return None
+        alpha = (ex * (py - ay) - ey * (px - ax)) / length
+        beta = (ex * dy - ey * dx) / length
+        if abs(beta) <= 1e-15:
+            if alpha <= 0.0:
+                return None
+        else:
+            u_root = -alpha / beta
+            if beta > 0.0:
+                if u_root > u_lo:
+                    u_lo = u_root
+                    lo_strict = True
+                elif u_root == u_lo:
+                    lo_strict = True
+            else:
+                if u_root < u_hi:
+                    u_hi = u_root
+                    hi_strict = True
+                elif u_root == u_hi:
+                    hi_strict = True
+    if u_lo > u_hi or (u_lo == u_hi and (lo_strict or hi_strict)):
+        return None
+    span = u_hi - u_lo
+    if span <= 0.0:
+        pt = (px + u_lo * dx, py + u_lo * dy)
+        return (u_lo, u_hi) if stability_margin(hull, pt) > 0.0 else None
+
+    def _nudge_inward(u_edge: float, direction: float) -> float | None:
+        eps = max(1e-13, 1e-12 * span)
+        while eps < 0.5 * span:
+            cand = u_edge + direction * eps
+            if stability_margin(hull, (px + cand * dx, py + cand * dy)) > 0.0:
+                return cand
+            eps *= 4.0
+        mid = 0.5 * (u_lo + u_hi)
+        if stability_margin(hull, (px + mid * dx, py + mid * dy)) > 0.0:
+            return mid
+        return None
+
+    dom_lo = _nudge_inward(u_lo, 1.0) if lo_strict else u_lo
+    dom_hi = _nudge_inward(u_hi, -1.0) if hi_strict else u_hi
+    if dom_lo is None or dom_hi is None or dom_lo > dom_hi:
+        return None
+    if not lo_strict and not (stability_margin(hull, (px + dom_lo * dx, py + dom_lo * dy)) > 0.0):
+        dom_lo = _nudge_inward(u_lo, 1.0)
+        if dom_lo is None or dom_lo > dom_hi:
+            return None
+    if not hi_strict and not (stability_margin(hull, (px + dom_hi * dx, py + dom_hi * dy)) > 0.0):
+        dom_hi = _nudge_inward(u_hi, -1.0)
+        if dom_hi is None or dom_lo > dom_hi:
+            return None
+    return dom_lo, dom_hi
 
 
 def _leg_target_for_progress(
@@ -1705,10 +1828,11 @@ def _refine_cycle_peak_torques(
     neutrals = {leg.name: hexapod.neutral_foot(leg) for leg in hexapod.legs}
     duty_frac = float(gait.duty_factor)
     weight_n = hexapod.weight_n
-    n_sub = 4
-    us = [q / n_sub for q in range(n_sub + 1)]
+    n_sub = 8
 
-    # Pass 1: coarse grid on each rigidly translating contact interval (hull computed once per interval).
+    # Pass 1: clip each rigidly translating contact interval analytically to the strict interior
+    # of its convex support polygon so stability boundaries never create discontinuous cliffs or
+    # miss narrow stable subwindows between coarse grid points.
     interval_data: list[tuple[Any, ...]] = []
     global_grid_max = [0.0, 0.0]
 
@@ -1737,16 +1861,19 @@ def _refine_cycle_peak_torques(
         base_hull = convex_hull(base_feet_xy)
         if len(base_hull) < 3:
             continue
-        m0 = stability_margin(base_hull, com)
-        m1 = stability_margin(base_hull, (com[0] - dx_span, com[1] - dy_span))
-        always_stable = (m0 > 0.0) and (m1 > 0.0)
+        clipped = _clip_u_to_convex_hull(base_hull, com, (-dx_span, -dy_span))
+        if clipped is None:
+            continue
+        dom_lo, dom_hi = clipped
+        dom_span = dom_hi - dom_lo
+        if dom_span <= 1e-14:
+            us = [dom_lo]
+        else:
+            us = [dom_lo + dom_span * q / n_sub for q in range(n_sub + 1)]
 
         grid: list[tuple[dict[str, float], dict[str, float]] | None] = []
         for u in us:
             shifted_com = (com[0] - u * dx_span, com[1] - u * dy_span)
-            if not always_stable and not (stability_margin(base_hull, shifted_com) > 0.0):
-                grid.append(None)
-                continue
             forces = _fast_load_share_shifted(bx, by, base_feet_xy, shifted_com, weight_n)
             if forces is None:
                 grid.append(None)
@@ -1780,12 +1907,12 @@ def _refine_cycle_peak_torques(
                     base_hull,
                     dx_span,
                     dy_span,
-                    always_stable,
+                    us,
                     grid,
                 )
             )
 
-    # Pass 2: golden-section refine only candidate (interval, leg, joint) curves near the cycle max.
+    # Pass 2: golden-section refine candidate (interval, leg, joint) curves on the clipped stable domain.
     peaks: list[tuple[str, float, str, float]] = []
     for (
         a_f,
@@ -1798,12 +1925,13 @@ def _refine_cycle_peak_torques(
         base_hull,
         dx_span,
         dy_span,
-        always_stable,
+        us,
         grid,
     ) in interval_data:
         contact_idx = {nm: i for i, nm in enumerate(contacts)}
+        n_pts = len(us)
         for joint_idx, joint_name in ((0, "femur"), (1, "tibia")):
-            cutoff = 0.80 * global_grid_max[joint_idx]
+            cutoff = 0.60 * global_grid_max[joint_idx]
             for nm in contacts:
                 vals = [
                     -(row[joint_idx][nm])
@@ -1811,12 +1939,12 @@ def _refine_cycle_peak_torques(
                     else 1.0
                     for row in grid
                 ]
-                q_min = min(range(n_sub + 1), key=vals.__getitem__)
+                q_min = min(range(n_pts), key=vals.__getitem__)
                 best_neg = vals[q_min]
                 if best_neg > 0.0:
                     continue
                 best_u = us[q_min]
-                if -best_neg < cutoff:
+                if n_pts == 1 or -best_neg < cutoff:
                     peaks.append((joint_name, (a_f + best_u * span_f) % 1.0, nm, -best_neg))
                     continue
 
@@ -1837,11 +1965,8 @@ def _refine_cycle_peak_torques(
                     _bh: list[tuple[float, float]] = base_hull,
                     _dx: float = dx_span,
                     _dy: float = dy_span,
-                    _ok: bool = always_stable,
                 ) -> float:
                     s_com = (com[0] - u_val * _dx, com[1] - u_val * _dy)
-                    if not _ok and not (stability_margin(_bh, s_com) > 0.0):
-                        return 1.0
                     forces = _fast_load_share_shifted(_bx, _by, _bf, s_com, weight_n)
                     if forces is None:
                         return 1.0
@@ -1853,27 +1978,74 @@ def _refine_cycle_peak_torques(
                     return -val if math.isfinite(val) else 1.0
 
                 sub_brackets: list[tuple[float, float]] = []
-                for q in range(1, n_sub):
-                    if vals[q] <= vals[q - 1] and vals[q] <= vals[q + 1]:
-                        sub_brackets.append((us[q - 1], us[q + 1]))
-                if vals[0] <= vals[1]:
-                    h0 = us[1] - us[0]
-                    if (
-                        _neg_tau(us[0] + 1e-4 * h0) < vals[0]
+                last_idx = n_pts - 1
+                for q in range(1, last_idx):
+                    if vals[q] <= 0.0 and vals[q] <= vals[q - 1] and vals[q] <= vals[q + 1]:
+                        lo_b = us[q - 1]
+                        hi_b = us[q + 1]
+                        if vals[q - 1] > 0.0:
+                            bad_u, good_u = us[q - 1], us[q]
+                            for _ in range(36):
+                                m_u = 0.5 * (bad_u + good_u)
+                                if _neg_tau(m_u) <= 0.0:
+                                    good_u = m_u
+                                else:
+                                    bad_u = m_u
+                            lo_b = good_u
+                        if vals[q + 1] > 0.0:
+                            good_u, bad_u = us[q], us[q + 1]
+                            for _ in range(36):
+                                m_u = 0.5 * (good_u + bad_u)
+                                if _neg_tau(m_u) <= 0.0:
+                                    good_u = m_u
+                                else:
+                                    bad_u = m_u
+                            hi_b = good_u
+                        sub_brackets.append((lo_b, hi_b))
+                if vals[0] <= 0.0 and vals[0] <= vals[1]:
+                    hi0 = us[1]
+                    if vals[1] > 0.0:
+                        good_u, bad_u = us[0], us[1]
+                        for _ in range(36):
+                            m_u = 0.5 * (good_u + bad_u)
+                            if _neg_tau(m_u) <= 0.0:
+                                good_u = m_u
+                            else:
+                                bad_u = m_u
+                        hi0 = good_u
+                    h0 = hi0 - us[0]
+                    if h0 > 1e-12 and (
+                        _neg_tau(hi0) < vals[0]
+                        or _neg_tau(us[0] + 1e-4 * h0) < vals[0]
                         or _neg_tau(us[0] + _GOLDEN_INVPHI2 * h0) < vals[0]
                     ):
-                        sub_brackets.append((us[0], us[1]))
-                if vals[n_sub] <= vals[n_sub - 1]:
-                    h1 = us[n_sub] - us[n_sub - 1]
-                    if (
-                        _neg_tau(us[n_sub] - 1e-4 * h1) < vals[n_sub]
-                        or _neg_tau(us[n_sub] - _GOLDEN_INVPHI2 * h1) < vals[n_sub]
+                        sub_brackets.append((us[0], hi0))
+                if vals[last_idx] <= 0.0 and vals[last_idx] <= vals[last_idx - 1]:
+                    lo1 = us[last_idx - 1]
+                    if vals[last_idx - 1] > 0.0:
+                        bad_u, good_u = us[last_idx - 1], us[last_idx]
+                        for _ in range(36):
+                            m_u = 0.5 * (bad_u + good_u)
+                            if _neg_tau(m_u) <= 0.0:
+                                good_u = m_u
+                            else:
+                                bad_u = m_u
+                        lo1 = good_u
+                    h1 = us[last_idx] - lo1
+                    if h1 > 1e-12 and (
+                        _neg_tau(lo1) < vals[last_idx]
+                        or _neg_tau(us[last_idx] - 1e-4 * h1) < vals[last_idx]
+                        or _neg_tau(us[last_idx] - _GOLDEN_INVPHI2 * h1) < vals[last_idx]
                     ):
-                        sub_brackets.append((us[n_sub - 1], us[n_sub]))
+                        sub_brackets.append((lo1, us[last_idx]))
 
                 for lo_u, hi_u in sub_brackets:
-                    u_star = _golden_min(_neg_tau, lo_u, hi_u, iters=38)
-                    v_star = _neg_tau(u_star)
+                    for ep in (lo_u, hi_u):
+                        vep = _neg_tau(ep)
+                        if vep < best_neg:
+                            best_neg = vep
+                            best_u = ep
+                    u_star, v_star = _golden_min_with_value(_neg_tau, lo_u, hi_u, iters=38)
                     if v_star < best_neg:
                         best_neg = v_star
                         best_u = u_star

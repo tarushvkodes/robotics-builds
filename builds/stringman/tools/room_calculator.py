@@ -138,7 +138,7 @@ def _safe_repr(
             _seen.discard(obj_id)
     try:
         return repr(value)
-    except ValueError:
+    except Exception:  # noqa: BLE001
         return f"<{type(value).__name__}>"
 
 
@@ -992,8 +992,11 @@ def power_line_budget(
             f"conductors must be an integer in [1, {MAX_POWER_CONDUCTORS}], "
             f"got {_safe_repr(conductors)}"
         )
+    len_f = float(length_m)
+    vs = float(supply_v)
+    ohm = float(ohm_per_m)
     try:
-        resistance = ohm_per_m * length_m * conductors
+        resistance = ohm * len_f * conductors
     except OverflowError as exc:
         raise ValueError(
             f"loop resistance overflows IEEE-754 float (conductors={_safe_repr(conductors)})"
@@ -1002,19 +1005,47 @@ def power_line_budget(
         raise ValueError(
             f"loop resistance must be finite and positive, got {_safe_repr(resistance)}"
         )
+    vs2 = vs * vs
+    four_r = 4.0 * resistance
+    if math.isfinite(vs2) and math.isfinite(four_r) and four_r > 0.0:
+        max_power_w = vs2 / four_r
+    else:
+        half_v = 0.5 * vs
+        max_power_w = (half_v / resistance) * half_v
+    if not math.isfinite(max_power_w) or max_power_w <= 0.0:
+        raise ValueError(
+            "power line max_power_w overflows or underflows IEEE-754 float "
+            f"(supply_v={_safe_repr(supply_v)}, loop_resistance_ohm={_safe_repr(resistance)})"
+        )
     rows: list[tuple[float, float | None, float | None]] = []
     for load in loads_w:
         if not (_is_finite_real(load) and load >= 0.0):
             raise ValueError(f"load must be finite and >= 0, got {_safe_repr(load)}")
-        disc = supply_v * supply_v - 4.0 * load * resistance
-        if disc < 0.0:
-            rows.append((load, None, None))
-            continue
-        v_load = (supply_v + math.sqrt(disc)) / 2.0
-        rows.append((load, v_load, load / v_load))
-    return PowerLineBudget(
-        length_m, resistance, supply_v * supply_v / (4.0 * resistance), tuple(rows)
-    )
+        load_f = float(load)
+        four_pr = 4.0 * load_f * resistance
+        if math.isfinite(vs2) and math.isfinite(four_pr):
+            disc = vs2 - four_pr
+            if disc < 0.0:
+                rows.append((load_f, None, None))
+                continue
+            v_load = (vs + math.sqrt(disc)) / 2.0
+        else:
+            ratio = load_f / max_power_w
+            if not math.isfinite(ratio) or ratio > 1.0:
+                rows.append((load_f, None, None))
+                continue
+            v_load = 0.5 * vs * (1.0 + math.sqrt(max(0.0, 1.0 - ratio)))
+        if not (math.isfinite(v_load) and v_load > 0.0):
+            raise ValueError(
+                f"computed load voltage is non-finite or non-positive for load={_safe_repr(load)}"
+            )
+        current_a = load_f / v_load
+        if not math.isfinite(current_a):
+            raise ValueError(
+                f"computed load current overflows IEEE-754 float for load={_safe_repr(load)}"
+            )
+        rows.append((load_f, v_load, current_a))
+    return PowerLineBudget(len_f, resistance, max_power_w, tuple(rows))
 
 
 def analyze(

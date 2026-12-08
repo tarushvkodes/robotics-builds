@@ -15,6 +15,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from dataclasses import asdict, dataclass
 from enum import Enum
 from fractions import Fraction
@@ -153,7 +154,7 @@ def _safe_repr(
             _seen.discard(obj_id)
     try:
         return repr(value)
-    except ValueError:
+    except Exception:  # noqa: BLE001
         return f"<{type(value).__name__}>"
 
 
@@ -301,72 +302,137 @@ _IDIOMATIC_RIGHT_RE = re.compile(
     r"(?:,\s*(?:all\s+)?right\s*\??(?=\s|$|[.!?])|\ball\s+right\b|\bright\s+(?:now|away|here|there)\b)",
     re.IGNORECASE,
 )
-_UNICODE_DASHES: tuple[str, ...] = (
-    "\u2010",  # HYPHEN
-    "\u2011",  # NON-BREAKING HYPHEN
-    "\u2012",  # FIGURE DASH
-    "\u2013",  # EN DASH
-    "\u2014",  # EM DASH
-    "\u2015",  # HORIZONTAL BAR
-    "\u2212",  # MINUS SIGN
+_CLAUSE_BREAK_DASHES: frozenset[str] = frozenset(
+    {
+        "\u2013",  # EN DASH
+        "\u2014",  # EM DASH
+        "\u2015",  # HORIZONTAL BAR
+    }
+)
+_EXTRA_HYPHEN_CHARS: frozenset[str] = frozenset(
+    {
+        "\u2212",  # MINUS SIGN
+        "\u00ad",  # SOFT HYPHEN
+        "\u2043",  # HYPHEN BULLET
+        "\u30fc",  # KATAKANA-HIRAGANA PROLONGED SOUND MARK
+    }
+)
+_CLAUSE_DASH_LEAD_RE = re.compile(
+    r"(?:^|[\s,;:.!?])(?:rocky|hey|hi|ok|okay|yo|hello|please|now|well)$",
+    re.IGNORECASE,
 )
 _SPATIAL_HYPHEN_ALLOWLIST: frozenset[str] = frozenset(
-    {"up-left", "up-right", "down-left", "down-right"}
+    {
+        "up-left",
+        "up-right",
+        "down-left",
+        "down-right",
+        "left-up",
+        "right-up",
+        "left-down",
+        "right-down",
+    }
 )
 _COMMAND_HYPHEN_ALLOWLIST: frozenset[str] = frozenset(
     {
         "look-up",
         "look-down",
+        "look-left",
+        "look-right",
         "tilt-up",
         "tilt-down",
         "glance-up",
         "glance-down",
+        "glance-left",
+        "glance-right",
         "point-up",
         "point-down",
+        "turn-left",
+        "turn-right",
+        "pan-left",
+        "pan-right",
+        "face-left",
+        "face-right",
+        "check-left",
+        "check-right",
         "wake-up",
         "power-down",
     }
 )
-_HYPHEN_UP_DOWN_COMPOUND_RE = re.compile(
-    r"\b(?:[a-z]+(?:-[a-z]+)*-(?:up|down)s?|(?:up|down)-[a-z]+(?:-[a-z]+)*)\b",
+_HYPHEN_DIR_COMPOUND_RE = re.compile(
+    r"\b(?:[a-z0-9]+(?:-[a-z0-9]+)*-(?:up|down|left|right)s?|"
+    r"(?:up|down|left|right)-[a-z]+(?:-[a-z0-9]+)*)\b",
     re.IGNORECASE,
 )
-_NOUN_MODIFIER_PREFIX_RE = re.compile(
-    r"\b(?:the|a|an|my|your|his|her|its|our|their|this|that|these|those|some|any|no|"
-    r"at|about|for|of|with|on|in)\s+$",
+_COMMAND_PREFIX_RE = re.compile(
+    r"^(?:(?:(?:hey|hi|ok|okay|yo|hello|well)\s*,?\s+)?(?:rocky\s*,?\s+)?)?"
+    r"(?:(?:please|now|just|(?:it(?:'s|\s+is)\s+)?time\s+to|"
+    r"(?:ready|need|want|going|about)\s+to|can\s+you|could\s+you|"
+    r"would\s+you|go\s+ahead\s+and)\s*,?\s+)*$",
     re.IGNORECASE,
 )
+_COMMAND_SUFFIX_RE = re.compile(
+    r"^(?:\s*(?:$|[,;:!?.](?:\s*(?:please|now|right\s+(?:now|away)|rocky))*[\s!?.]*$)|"
+    r"\s+(?:please|now|right\s+(?:now|away)|rocky|"
+    r"(?:by\s+)?-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)"
+    r"(?:\s*(?:$|[,;:!?.]|please\b|now\b|rocky\b)))",
+    re.IGNORECASE,
+)
+
+
+def _normalize_unicode_dashes(text: str) -> str:
+    """Normalize Unicode dash/hyphen characters, treating vocative/spaced em/en dashes as clause breaks."""
+    out: list[str] = []
+    n = len(text)
+    for idx, ch in enumerate(text):
+        is_dash = ch in _EXTRA_HYPHEN_CHARS or unicodedata.category(ch) == "Pd"
+        if not is_dash:
+            out.append(ch)
+            continue
+        if ch in _CLAUSE_BREAK_DASHES:
+            prev_ch = text[idx - 1] if idx > 0 else ""
+            next_ch = text[idx + 1] if idx + 1 < n else ""
+            prefix = "".join(out)
+            if (
+                prev_ch.isspace()
+                or next_ch.isspace()
+                or _CLAUSE_DASH_LEAD_RE.search(prefix) is not None
+            ):
+                out.append(" ")
+                continue
+        out.append("-")
+    return "".join(out)
 
 
 def _neutralize_hyphen_up_down(text: str) -> str:
-    """Collapse hyphenated up/down compounds unless allowlisted as spatial or bare command verbs."""
+    """Collapse hyphenated direction compounds unless allowlisted as spatial diagonals or imperative commands."""
 
     def _replace(match: re.Match[str]) -> str:
         token = match.group(0)
-        if token in _SPATIAL_HYPHEN_ALLOWLIST:
+        suffix = text[match.end() :]
+        if token in _SPATIAL_HYPHEN_ALLOWLIST and _COMMAND_SUFFIX_RE.search(suffix):
             return token
         if token in _COMMAND_HYPHEN_ALLOWLIST:
             prefix = text[: match.start()]
-            if not _NOUN_MODIFIER_PREFIX_RE.search(prefix):
+            if _COMMAND_PREFIX_RE.search(prefix) and _COMMAND_SUFFIX_RE.search(suffix):
                 return token
         return token.replace("-", "")
 
-    return _HYPHEN_UP_DOWN_COMPOUND_RE.sub(_replace, text)
+    return _HYPHEN_DIR_COMPOUND_RE.sub(_replace, text)
 
 
 def _normalize_text(text: str) -> str:
     lowered = text.strip().lower()
-    # Normalize Unicode dashes to ASCII '-' first so compound collapsing and unary minus see one form.
-    for dash in _UNICODE_DASHES:
-        lowered = lowered.replace(dash, "-")
-    # Normalize curly/grave apostrophes to ASCII ', treat comma-decimals like 30,5 as 30.5,
-    # turn sentence periods into spaces while keeping decimal points between digits,
-    # preserve unary minus before digits, and replace remaining punctuation with spaces.
+    # Normalize curly/grave apostrophes before dash/compound checks so possessives like "rocky's" stay intact.
     for apos in ("\u2018", "\u2019", "\u02bc", "`"):
         lowered = lowered.replace(apos, "'")
-    # Collapse hyphenated -up/-down compounds into single tokens except allowlisted spatial
-    # diagonals and bare command verb pairs, so nouns like cover-up/upside-down/wake-up call
-    # never spuriously trigger LOOK_UP/LOOK_DOWN/WAKE/SLEEP.
+    # Normalize Unicode dashes/hyphens: vocative/spaced em/en dashes act as clause separators,
+    # while intra-word Unicode dashes map to '-' so compound collapsing sees one uniform form.
+    lowered = _normalize_unicode_dashes(lowered)
+    # Collapse hyphenated direction/up/down compounds into single tokens except allowlisted spatial
+    # diagonals and hyphenated commands in imperative command position, so modified noun phrases
+    # ("morning wake-up call", "system power-down menu", "DNS look-up", "left-over pizza", "1-up")
+    # are collapsed and cannot spuriously trigger WAKE/SLEEP/LOOK_* intents.
     lowered = _neutralize_hyphen_up_down(lowered)
     # Strip thousands separators (e.g. 1,000 or 1,000,000) before normalizing decimal commas (e.g. 30,5).
     lowered = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", lowered)
@@ -423,12 +489,16 @@ def _extract_angle_deg(normalized: str) -> float | None:
     return value
 
 
+_VOCATIVE_PREFIX = r"(?:(?:(?:hey|hi|ok|okay|yo|hello)\s+)?rocky\s+|please\s+)*"
+_TRAILING_POLITE = r"(?:\s+(?:please|now|right\s+now|rocky))*"
+
 # Ordered non-directional intent patterns: explicit wake/sleep/center first.
 _NON_DIRECTIONAL_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
     (
         Intent.WAKE,
         (
             r"\bwake\s+up\b",
+            rf"^{_VOCATIVE_PREFIX}wakeup{_TRAILING_POLITE}$",
             r"\bwake\b",
             r"\bgood\s+morning\b",
             r"\brise\s+and\s+shine\b",
@@ -477,26 +547,26 @@ _BARE_DIRECTION_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
         Intent.LOOK_LEFT,
         (
             r"\bleft\s+(?:side|please)\b",
-            r"^left(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
+            rf"^{_VOCATIVE_PREFIX}left(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?{_TRAILING_POLITE}$",
         ),
     ),
     (
         Intent.LOOK_RIGHT,
         (
             r"\bright\s+(?:side|please)\b",
-            r"^right(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
+            rf"^{_VOCATIVE_PREFIX}right(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?{_TRAILING_POLITE}$",
         ),
     ),
     (
         Intent.LOOK_UP,
         (
-            r"^up(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
+            rf"^{_VOCATIVE_PREFIX}up(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?{_TRAILING_POLITE}$",
         ),
     ),
     (
         Intent.LOOK_DOWN,
         (
-            r"^down(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
+            rf"^{_VOCATIVE_PREFIX}down(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?{_TRAILING_POLITE}$",
         ),
     ),
 )

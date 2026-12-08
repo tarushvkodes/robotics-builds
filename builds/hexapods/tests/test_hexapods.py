@@ -1885,5 +1885,82 @@ def test_r7_endpoint_extrema_torque_invariance_bounds_na_ik_type_and_safe_repr(
         assert "4300" not in str(exc_info2.value)
 
 
+@pytest.mark.parametrize(
+    ("mass_kg", "com_offset", "gait", "stride_mm", "expected_status"),
+    [
+        (2.942887, (95.0, 35.0), "ripple", 60.0, "FAIL"),
+        (2.5, (95.0, 35.0), "ripple", 60.0, "WARN"),
+        (2.5, (22.5, 188.0), "tripod", 60.0, "FAIL"),
+        (1.60, (24.0, 185.0), "tripod", 60.0, "FAIL"),
+        (2.0, (-45.0, -95.0), "ripple", 160.0, "WARN"),
+        (2.0, (55.0, -70.0), "ripple", 160.0, "WARN"),
+    ],
+)
+def test_r8_partially_stable_torque_status_steps_invariant(
+    mass_kg: float,
+    com_offset: tuple[float, float],
+    gait: str,
+    stride_mm: float,
+    expected_status: str,
+) -> None:
+    # NEON-R7-2 / CARBON-R7-4: analytical hull clipping eliminates stability-cliff --steps drift
+    hex_cfg = hs.default_hexapod(mass_kg=mass_kg, com_offset=com_offset)
+    reps = [
+        hs.simulate_gait(hex_cfg, gait, steps=st, stride_mm=stride_mm)
+        for st in (1, 12, 24, 36, 48, 72, 120, 360)
+    ]
+    statuses = {r.torque_status() for r in reps}
+    assert statuses == {expected_status}, (mass_kg, com_offset, gait, statuses)
+    femurs = [r.peak_torque("femur")[0] for r in reps]
+    tibias = [r.peak_torque("tibia")[0] for r in reps]
+    assert max(femurs) - min(femurs) < 1e-5, (mass_kg, com_offset, gait, femurs)
+    assert max(tibias) - min(tibias) < 1e-5, (mass_kg, com_offset, gait, tibias)
+
+
+def test_r8_all_gaits_partially_stable_steps_invariance_sweep() -> None:
+    # Broad multi-gait check across partially-stable and fully-stable CoM offsets
+    base = hs.default_hexapod(mass_kg=2.5)
+    for gait in ("tripod", "ripple", "wave"):
+        for com in ((0.0, 0.0), (95.0, 35.0), (22.5, 188.0), (250.0, 0.0)):
+            h = dataclasses.replace(base, com_offset=com)
+            reps = [hs.simulate_gait(h, gait, steps=st) for st in (12, 24, 72, 120)]
+            assert len({r.torque_status() for r in reps}) == 1, (gait, com)
+            fems = [r.peak_torque("femur")[0] for r in reps]
+            assert max(fems) - min(fems) < 1e-5, (gait, com, fems)
+
+
+def test_r8_huge_int_geometry_and_torque_guards() -> None:
+    # NEON-R7-3 / CARBON-R7-4: 10**5000 and (nan, 10**5000, -1) never crash with 4300-digit or OverflowError
+    leg0 = HEX.legs[0]
+    big = 10**5000
+    for fn in (
+        lambda: hs.static_joint_torques(leg0, hs.JointAngles(float("nan"), big, -1.0), 5.0),
+        lambda: hs.static_joint_torques(leg0, hs.JointAngles(big, 0.0, -1.0), 5.0),
+        lambda: hs.joint_positions(leg0, hs.JointAngles(big, 0.0, -1.0)),
+        lambda: hs.joint_limit_violations(leg0, hs.JointAngles(big, 0.0, -1.0)),
+        lambda: hs.joint_limit_margin_deg(leg0, hs.JointAngles(big, 0.0, -1.0)),
+        lambda: hs.configuration_issues(leg0, hs.JointAngles(big, 0.0, -1.0)),
+        lambda: hs.jacobian(leg0, hs.JointAngles(float("nan"), big, -1.0)),
+        lambda: hs.jacobian_determinant(leg0, hs.JointAngles(big, 0.0, -1.0)),
+        lambda: hs.convex_hull([(0, 0), (big, 0), (0, 1)]),
+        lambda: hs.wrap_angle(big),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            fn()
+        assert "4300" not in str(exc_info.value)
+
+    # OPUS-R7-5: bytearray/memoryview/range rejected by IK, and raising __repr__ stays safe
+    for bad_seq in (bytearray(3), memoryview(b"abc"), range(3)):
+        with pytest.raises(TypeError, match="3-coordinate sequence"):
+            hs.inverse_kinematics(leg0, bad_seq)  # type: ignore[arg-type]
+
+    class _BadRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("boom")
+
+    assert hs._safe_repr(_BadRepr()) == "<_BadRepr>"
+
+
+
 
 

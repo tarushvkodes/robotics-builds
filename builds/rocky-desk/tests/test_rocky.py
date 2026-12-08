@@ -1000,3 +1000,108 @@ def test_r7_hyphen_allowlist_unicode_dashes_and_node_budgeted_safe_repr() -> Non
                 rocky_brain.estimate_monthly_cost(interactions_per_day=big)
             assert "4300" not in str(exc_inter_big.value)
 
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "look at the morning wake-up call",
+        "look at the loud wake-up call",
+        "look at the early wake-up call",
+        "that was a real wake-up call",
+        "an early wake-up call",
+        "my morning wake-up routine",
+        "after a sudden wake-up",
+        "ignore every wake-up alarm",
+        "rocky's wake-up routine",
+        "set wake-up alarms",
+        "wake-up call",
+        "hey rocky, wake-up call at 7",
+        "look at the system power-down menu",
+        "check the system power-down menu",
+        "read the full power-down manual",
+        "the scheduled power-down",
+        "after a quick power-down",
+        "power-down menu",
+        "DNS look-up",
+        "do a quick dictionary look-up",
+        "do a quick look-up of the word",
+        "do a quick look-up",
+        "use look-up tables",
+        "look-up table",
+        "a big point-up arrow",
+        "look at the left-over pizza",
+        "look at the right-click menu",
+        "look at the up-right piano",
+        "look at the 1-up mushroom",
+        "look at the close\uff0dup",
+        "look at the close\ufe63up",
+        "look at the close\ufe58up",
+        "look at the close\u2e3aup",
+        "look at the close\u00adup",
+        "look at the close\u2043up",
+        "look at the close\u30fcup",
+        "look at the close\u2013up",
+        "look at the close\u2014up",
+    ],
+)
+def test_r8_compound_nouns_and_unicode_dashes_never_actuate(phrase: str) -> None:
+    # CARBON-R7-2 / NEON-R7-6 / OPUS-R7-4: modified noun compounds and Unicode dashes stay UNKNOWN
+    parsed = rocky_brain.parse_voice_intent(phrase)
+    assert parsed.intent == rocky_brain.Intent.UNKNOWN, (phrase, parsed)
+
+    brain = rocky_brain.RockyBrain()
+    frame = brain.handle_command(phrase)
+    assert frame.intent == rocky_brain.Intent.UNKNOWN.value, (phrase, frame)
+    assert frame.pan_deg == 0.0 and frame.tilt_deg == 0.0, (phrase, frame)
+
+    # Also must NOT wake a sleeping Rocky even when allow_wake_on_command=True
+    sleeper = rocky_brain.RockyBrain(allow_wake_on_command=True)
+    sleeper.handle_command("go to sleep")
+    s_frame = sleeper.handle_command(phrase)
+    assert s_frame.state == rocky_brain.EyeState.SLEEPING.value, (phrase, s_frame)
+    assert s_frame.sleeping_gated is True
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected_intent", "expected_pan", "expected_tilt"),
+    [
+        ("wake up", rocky_brain.Intent.WAKE, 0.0, 0.0),
+        ("wake-up", rocky_brain.Intent.WAKE, 0.0, 0.0),
+        ("wakeup", rocky_brain.Intent.WAKE, 0.0, 0.0),
+        ("rocky, wake up", rocky_brain.Intent.WAKE, 0.0, 0.0),
+        ("rocky, wake-up", rocky_brain.Intent.WAKE, 0.0, 0.0),
+        ("time to wake-up", rocky_brain.Intent.WAKE, 0.0, 0.0),
+        ("please power-down now", rocky_brain.Intent.SLEEP, 0.0, -20.0),
+        ("power-down", rocky_brain.Intent.SLEEP, 0.0, -20.0),
+        ("look-up 20 degrees", rocky_brain.Intent.LOOK_UP, 0.0, 20.0),
+        ("look left-up", rocky_brain.Intent.LOOK_LEFT, -45.0, 0.0),
+        ("look right-down", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
+        ("look up-left", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("look down-right", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0),
+        ("rocky\u2014up", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("rocky\u2013up", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("rocky \u2014 look up", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("rocky\u2014down", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0),
+        ("hey rocky\u2014up", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("rocky\u2014wake up", rocky_brain.Intent.WAKE, 0.0, 0.0),
+    ],
+)
+def test_r8_command_position_diagonals_and_em_en_dash_commands(
+    cmd: str,
+    expected_intent: Any,
+    expected_pan: float,
+    expected_tilt: float,
+) -> None:
+    # CARBON-R7-2 / NEON-R7-6 / OPUS-R7-4 / OPUS-R7-5: genuine commands, diagonals, em/en-dash breaks work
+    frame = rocky_brain.RockyBrain().handle_command(cmd)
+    assert frame.intent == expected_intent.value, (cmd, frame)
+    assert frame.pan_deg == expected_pan and frame.tilt_deg == expected_tilt, (cmd, frame)
+
+    # OPUS-R7-5: custom __repr__ raising RuntimeError never escapes _safe_repr
+    class _BadRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("boom")
+
+    assert rocky_brain._safe_repr(_BadRepr()) == "<_BadRepr>"
+
+

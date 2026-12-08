@@ -1048,5 +1048,44 @@ def test_r7_grid_and_conductor_bounds_plus_node_budgeted_safe_repr() -> None:
             assert "4300" not in str(exc_info.value)
 
 
+def test_r8_power_line_budget_extreme_finite_overflow_guards() -> None:
+    # NEON-R7-5: huge finite supply_v / loads_w never silently emit inf or NaN
+    with pytest.raises(ValueError, match="overflows or underflows"):
+        rc.power_line_budget(10.0, supply_v=1e200, loads_w=(10.0,))
+    with pytest.raises(ValueError, match="overflows or underflows"):
+        rc.power_line_budget(10.0, supply_v=1e-200, loads_w=(1.0,))
+    with pytest.raises(ValueError, match="overflows or underflows"):
+        rc.power_line_budget(1e-308, supply_v=24.0, loads_w=(1.0,), ohm_per_m=1.0)
+
+    # Scaled path handles large balanced (length, supply_v, load) without inf - inf = NaN
+    b_collapse = rc.power_line_budget(1e200, supply_v=1e200, loads_w=(1e200,), ohm_per_m=1.0)
+    assert math.isfinite(b_collapse.max_power_w)
+    assert b_collapse.max_power_w == pytest.approx(1.25e199)
+    assert b_collapse.loads == ((1e200, None, None),)
+    json.dumps(
+        {
+            "max_power_w": b_collapse.max_power_w,
+            "loop_resistance_ohm": b_collapse.loop_resistance_ohm,
+            "loads": b_collapse.loads,
+        },
+        allow_nan=False,
+    )
+
+    b_feasible = rc.power_line_budget(1e200, supply_v=1e200, loads_w=(1e199,), ohm_per_m=1.0)
+    load_w, v_load, amps = b_feasible.loads[0]
+    assert v_load is not None and amps is not None
+    assert math.isfinite(v_load) and math.isfinite(amps)
+    assert load_w == 1e199
+    assert amps == pytest.approx(load_w / v_load)
+
+    # OPUS-R7-5: custom __repr__ raising RuntimeError never escapes _safe_repr
+    class _BadRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("boom")
+
+    assert rc._safe_repr(_BadRepr()) == "<_BadRepr>"
+
+
+
 
 
