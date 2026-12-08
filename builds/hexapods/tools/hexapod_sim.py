@@ -98,10 +98,13 @@ def _safe_repr(
     if _seen is None:
         _seen = set()
     if isinstance(value, int) and not isinstance(value, bool):
-        bits = int.bit_length(value)
-        if bits > 1024:
-            digits = int(bits * 0.30103) + 1
-            return f"<int (~{digits} digits)>"
+        try:
+            bits = int.bit_length(value)
+            if bits > 1024:
+                digits = int(bits * 0.30103) + 1
+                return f"<int (~{digits} digits)>"
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
     if isinstance(value, Fraction):
         try:
             return (
@@ -1050,16 +1053,17 @@ def stability_margin(
         return math.nan
     if len(hull) < 3:
         return -math.inf
-    max_coord = max(max(abs(cx), abs(cy)), *(max(abs(x), abs(y)) for x, y in hull))
-    if max_coord == 0.0:
-        return -math.inf
-    _, exp = math.frexp(max_coord)
     best = math.inf
     n_hull = len(hull)
     for i, (ax, ay) in enumerate(hull):
         bx, by = hull[(i + 1) % n_hull]
-        ex_s = math.ldexp(bx, -exp) - math.ldexp(ax, -exp)
-        ey_s = math.ldexp(by, -exp) - math.ldexp(ay, -exp)
+        # Scale each hull edge independently of com_xy so tiny hulls vs huge CoMs never underflow len_s.
+        edge_scale = max(abs(ax), abs(ay), abs(bx), abs(by))
+        if edge_scale == 0.0:
+            return math.nan
+        _, edge_exp = math.frexp(edge_scale)
+        ex_s = math.ldexp(bx, -edge_exp) - math.ldexp(ax, -edge_exp)
+        ey_s = math.ldexp(by, -edge_exp) - math.ldexp(ay, -edge_exp)
         len_s = math.hypot(ex_s, ey_s)
         if not math.isfinite(len_s) or len_s <= 0.0:
             return math.nan
@@ -1070,19 +1074,24 @@ def stability_margin(
         else:
             dist = math.nan
         if not math.isfinite(dist):
-            dist_s = ux * (math.ldexp(cy, -exp) - math.ldexp(ay, -exp)) - uy * (
-                math.ldexp(cx, -exp) - math.ldexp(ax, -exp)
-            )
-            if not math.isfinite(dist_s):
-                return math.nan
-            try:
-                dist = math.ldexp(dist_s, exp)
-            except OverflowError:
-                dist = -math.inf if dist_s < 0.0 else math.nan
+            pair_scale = max(abs(ax), abs(ay), abs(cx), abs(cy))
+            if pair_scale == 0.0:
+                dist = 0.0
+            else:
+                _, pair_exp = math.frexp(pair_scale)
+                dist_s = ux * (math.ldexp(cy, -pair_exp) - math.ldexp(ay, -pair_exp)) - uy * (
+                    math.ldexp(cx, -pair_exp) - math.ldexp(ax, -pair_exp)
+                )
+                if not math.isfinite(dist_s):
+                    return math.nan
+                try:
+                    dist = math.ldexp(dist_s, pair_exp)
+                except OverflowError:
+                    dist = -math.inf if dist_s < 0.0 else math.inf
         if math.isnan(dist):
             return math.nan
         best = min(best, dist)
-    return best if (math.isfinite(best) or best < 0.0) else math.nan
+    return best
 
 
 def _solve3(m: Sequence[Sequence[float]], b: Sequence[float]) -> tuple[float, float, float]:
@@ -2256,7 +2265,14 @@ def simulate_gait(
     _require_non_negative("stride_mm", stride_mm)
     _require_positive("lift_mm", lift_mm)
     _require_finite("heading_deg", heading_deg)
-    g = GAITS[gait] if isinstance(gait, str) else gait
+    if isinstance(gait, str):
+        if gait not in GAITS:
+            raise ValueError(f"Unknown gait {_safe_repr(gait)}; expected one of {sorted(GAITS)}")
+        g = GAITS[gait]
+    elif isinstance(gait, Gait):
+        g = gait
+    else:
+        raise TypeError(f"gait must be a gait name (str) or Gait, got {_safe_repr(gait)}")
     com = hexapod.com_offset
     samples: list[PhaseSample] = []
     boundary_samples: list[PhaseSample] = []
@@ -2544,28 +2560,32 @@ class Rail:
             raise ValueError("rail.name must be a non-empty string")
         if not isinstance(self.source, str):
             raise TypeError("rail.source must be a string")
-        _require_positive(f"rail[{self.name}].voltage_v", self.voltage_v)
-        _require_positive(f"rail[{self.name}].continuous_a", self.continuous_a)
-        _require_positive(f"rail[{self.name}].burst_a", self.burst_a)
+        try:
+            rail_label = str.__str__(self.name)
+        except Exception:  # noqa: BLE001
+            rail_label = _safe_repr(self.name)
+        _require_positive(f"rail[{rail_label}].voltage_v", self.voltage_v)
+        _require_positive(f"rail[{rail_label}].continuous_a", self.continuous_a)
+        _require_positive(f"rail[{rail_label}].burst_a", self.burst_a)
         if self.burst_a < self.continuous_a:
             raise ValueError(
-                f"rail[{self.name}].burst_a ({_safe_repr(self.burst_a)}) must be >= "
+                f"rail[{rail_label}].burst_a ({_safe_repr(self.burst_a)}) must be >= "
                 f"continuous_a ({_safe_repr(self.continuous_a)})"
             )
-        _require_int_min(f"rail[{self.name}].wire_awg", self.wire_awg, 1)
+        _require_int_min(f"rail[{rail_label}].wire_awg", self.wire_awg, 1)
         chassis_ampacity_a(self.wire_awg)
-        _require_non_negative(f"rail[{self.name}].wire_one_way_m", self.wire_one_way_m)
+        _require_non_negative(f"rail[{rail_label}].wire_one_way_m", self.wire_one_way_m)
         if not isinstance(self.feeds_logic, bool):
-            raise TypeError(f"rail[{self.name}].feeds_logic must be a bool")
-        _require_non_negative(f"rail[{self.name}].logic_load_a", self.logic_load_a)
+            raise TypeError(f"rail[{rail_label}].feeds_logic must be a bool")
+        _require_non_negative(f"rail[{rail_label}].logic_load_a", self.logic_load_a)
         if self.max_input_v is not None:
-            max_in = _require_positive(f"rail[{self.name}].max_input_v", self.max_input_v)
+            max_in = _require_positive(f"rail[{rail_label}].max_input_v", self.max_input_v)
             if max_in <= self.voltage_v:
                 raise ValueError(
-                    f"rail[{self.name}].max_input_v ({max_in}) must be > voltage_v ({_safe_repr(self.voltage_v)})"
+                    f"rail[{rail_label}].max_input_v ({max_in}) must be > voltage_v ({_safe_repr(self.voltage_v)})"
                 )
         if not isinstance(self.legs, tuple) or not all(isinstance(lg, str) for lg in self.legs):
-            raise ValueError(f"rail[{self.name}].legs must be a tuple of leg names")
+            raise ValueError(f"rail[{rail_label}].legs must be a tuple of leg names")
 
     @property
     def servo_count(self) -> int:
@@ -2632,20 +2652,28 @@ class GpioLoad:
             raise ValueError("gpio.pin must be a non-empty string")
         if not isinstance(self.description, str):
             raise TypeError("gpio.description must be a string")
-        _require_non_negative(f"gpio[{self.pin}].supply_v", self.supply_v)
-        _require_non_negative(f"gpio[{self.pin}].forward_v", self.forward_v)
+        try:
+            pin_label = str.__str__(self.pin)
+        except Exception:  # noqa: BLE001
+            pin_label = _safe_repr(self.pin)
+        _require_non_negative(f"gpio[{pin_label}].supply_v", self.supply_v)
+        _require_non_negative(f"gpio[{pin_label}].forward_v", self.forward_v)
         if self.current_a is not None:
-            _require_non_negative(f"gpio[{self.pin}].current_a", self.current_a)
+            _require_non_negative(f"gpio[{pin_label}].current_a", self.current_a)
         if self.series_ohm is not None:
-            _require_positive(f"gpio[{self.pin}].series_ohm", self.series_ohm)
+            _require_positive(f"gpio[{pin_label}].series_ohm", self.series_ohm)
         if self.current_a is None and self.series_ohm is None:
-            raise ValueError(f"{self.pin}: give current_a or a positive series_ohm")
+            raise ValueError(f"{pin_label}: give current_a or a positive series_ohm")
 
     def current(self) -> float:
         if self.current_a is not None:
             return self.current_a
         if not self.series_ohm or self.series_ohm <= 0:
-            raise ValueError(f"{self.pin}: give current_a or a positive series_ohm")
+            try:
+                pin_label = str.__str__(self.pin)
+            except Exception:  # noqa: BLE001
+                pin_label = _safe_repr(self.pin)
+            raise ValueError(f"{pin_label}: give current_a or a positive series_ohm")
         return max(0.0, self.supply_v - self.forward_v) / self.series_ohm
 
 

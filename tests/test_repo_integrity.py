@@ -2056,6 +2056,46 @@ def test_r9_all_six_build_tools_safe_repr_contract() -> None:
             ok.OmniBaseGeometry(wheel_radius_m=_BadFloat(1e-9))
         with pytest.raises(TypeError, match="<_BadDict>"):
             ok.ChassisTwist(_BadDict({1: 2}), 0.0, 0.0)
+
+        # OPUS-R10-6 / NEON-R10-6: Mock(spec=int), __class__=int spoof, and raising str subclasses
+        # never crash _safe_repr / _safe_int_str / _sanitize_summary_value across all 6 build tools.
+        from unittest.mock import Mock
+
+        class _IntSpoof:
+            __class__ = int  # type: ignore[assignment]
+
+        class _BadStr(str):
+            def __str__(self) -> str:
+                raise RuntimeError("boom str")
+
+            def __repr__(self) -> str:
+                raise RuntimeError("boom repr")
+
+        class _BadFloatConv(float):
+            def __float__(self) -> float:
+                raise RuntimeError("boom float conv")
+
+            def __repr__(self) -> str:
+                raise RuntimeError("boom float repr")
+
+        for rel_path, fn_name in tool_helpers:
+            helper = getattr(loaded[rel_path], fn_name)
+            assert helper(Mock(spec=int)) == "<Mock>", rel_path
+            assert helper(_IntSpoof()) == "<_IntSpoof>", rel_path
+            assert helper(_BadStr("bad")) == "<_BadStr>", rel_path
+
+        assert ah._safe_int_str(Mock(spec=int)) == "<Mock>"
+        assert ah._safe_int_str(_IntSpoof()) == "<_IntSpoof>"
+        assert vs._sanitize_summary_value(_BadFloatConv(1.0)) == 1.0
+        assert vs._sanitize_summary_value(Mock(spec=float)).startswith("<Mock")
+        assert vs._sanitize_summary_value(Mock(spec=int)) == "<Mock>"
+        assert vs._sanitize_summary_value(_IntSpoof()) == "<_IntSpoof>"
+        assert vs._safe_str(_BadStr("ok")) == "ok"
+        assert vs._safe_str(Mock(spec=str)).startswith("<Mock")
+        with pytest.raises(ValueError, match="<_BadStr>"):
+            ok.estimate_power_budget(_BadStr("turbo"))
+        with pytest.raises(ValueError, match="<_BadStr>"):
+            hs.simulate_gait(hs.default_hexapod(), _BadStr("gallop"))
     finally:
         for mod_name in created_names:
             sys.modules.pop(mod_name, None)

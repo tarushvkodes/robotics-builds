@@ -109,10 +109,13 @@ def _safe_repr(
     if _seen is None:
         _seen = set()
     if isinstance(value, int) and not isinstance(value, bool):
-        bits = int.bit_length(value)
-        if bits > 1024:
-            digits = int(bits * 0.30103) + 1
-            return f"<int (~{digits} digits)>"
+        try:
+            bits = int.bit_length(value)
+            if bits > 1024:
+                digits = int(bits * 0.30103) + 1
+                return f"<int (~{digits} digits)>"
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
     if isinstance(value, Fraction):
         try:
             return (
@@ -539,6 +542,8 @@ def _normalize_text(text: str) -> str:
     # Strip thousands separators (e.g. 1,000 or 1,000,000) before normalizing decimal commas (e.g. 30,5).
     lowered = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", lowered)
     lowered = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))", ".", lowered)
+    # Preserve Unicode degree symbol (°) as explicit "deg" token before stripping punctuation.
+    lowered = re.sub(r"(?<=\d)\s*°", " deg ", lowered)
     lowered = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", lowered)
     lowered = re.sub(r"([a-z])'([a-z])", r"\1'\2", lowered)
     cleaned = re.sub(r"(?<!\w)-(\d)", r" -\1", lowered)
@@ -563,12 +568,12 @@ _NON_SPATIAL_PHRASAL_RE = re.compile(
     re.IGNORECASE,
 )
 _ANGLE_WITH_UNIT_RE = re.compile(
-    r"(?<!\w)(-?\d+(?:\.\d+)?)\s*(?:deg|degs|degree|degrees)\b",
+    r"(?<![\w.])(-?\d+(?:\.\d+)?)(?!\.\d)\s*(?:deg|degs|degree|degrees)\b",
     re.IGNORECASE,
 )
 _ANGLE_AFTER_DIR_RE = re.compile(
     r"\b(?:left(?:wards?)?|right(?:wards?)?|up(?:wards?)?|down(?:wards?)?)\s+"
-    r"(-?\d+(?:\.\d+)?)"
+    r"(?:by\s+)?(?<![\w.])(-?\d+(?:\.\d+)?)(?!\.\d)"
     r"(?!\s*(?:times?|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|"
     r"monitors?|screens?|feet|ft|inches?|in|cm|mm|m)\b)\b",
     re.IGNORECASE,
@@ -593,45 +598,53 @@ def _extract_angle_deg(normalized: str) -> float | None:
     return value
 
 
-_VOCATIVE_PREFIX = r"(?:(?:(?:hey|hi|ok|okay|yo|hello)\s+)?rocky\s+|please\s+)*"
-_TRAILING_POLITE = r"(?:\s+(?:please|now|right\s+now|rocky))*"
+_NON_DIR_PREFIX = (
+    r"(?:please\s+)?"
+    r"(?:(?:(?:hey|hi|ok|okay|yo|hello)\s+)?rocky\s+)?"
+    r"(?:(?:please|now|just|then|(?:it'?s|it\s+is)\s+time\s+to|time\s+to|"
+    r"can\s+you|could\s+you|would\s+you|will\s+you|go\s+ahead\s+and)\s+)*"
+)
+_NON_DIR_SUFFIX = (
+    r"(?:\s+(?:please|now|right\s+(?:now|away)|rocky|thanks|thank\s+you))*"
+)
+_NON_DIR_JOIN = r"(?:\s+(?:rocky|please))*\s+(?:and\s+)?"
+_WAKE_CLAUSE = (
+    r"(?:wake\s+up|wakeup|wake|good\s+morning|rise\s+and\s+shine|"
+    r"open\s+(?:your\s+)?eyes|get\s+up)"
+)
+_SLEEP_CLAUSE = (
+    r"(?:go\s+to\s+sleep|sleep(?:\s+mode)?|good\s*night|take\s+a\s+nap|"
+    r"nap\s+time|shut\s+(?:your\s+)?eyes|power\s+down|bed\s*time)"
+)
+_CENTER_CLAUSE = (
+    r"(?:center(?:\s+(?:head|yourself|up))?|recenter|"
+    r"look\s+(?:straight(?:\s+(?:ahead|forward))?|forward|ahead|at\s+me)|"
+    r"face\s+(?:forward|front|me|straight)|reset\s+(?:head|pose|gaze)|"
+    r"straight\s+ahead)"
+)
 
-# Ordered non-directional intent patterns: explicit wake/sleep/center first.
+# Ordered non-directional intent patterns: strictly anchored to command boundaries so
+# ambient/conversational speech never wakes a sleeping Rocky or toggles sleep/center.
 _NON_DIRECTIONAL_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
     (
         Intent.WAKE,
         (
-            r"\bwake\s+up\b",
-            rf"^{_VOCATIVE_PREFIX}wakeup{_TRAILING_POLITE}$",
-            r"\bwake\b",
-            r"\bgood\s+morning\b",
-            r"\brise\s+and\s+shine\b",
-            r"\bopen\s+(?:your\s+)?eyes\b",
-            r"\bget\s+up\b",
+            rf"^{_NON_DIR_PREFIX}wake\s+up{_NON_DIR_SUFFIX}$",
+            rf"^{_NON_DIR_PREFIX}{_WAKE_CLAUSE}(?:{_NON_DIR_JOIN}{_WAKE_CLAUSE})*{_NON_DIR_SUFFIX}$",
         ),
     ),
     (
         Intent.SLEEP,
         (
-            r"\bgo\s+to\s+sleep\b",
-            r"\bsleep(?:\s+mode)?\b",
-            r"\bgood\s*night\b",
-            r"\btake\s+a\s+nap\b",
-            r"\bnap\s+time\b",
-            r"\bshut\s+(?:your\s+)?eyes\b",
-            r"\bpower\s+down\b",
-            r"\bbed\s*time\b",
+            rf"^{_NON_DIR_PREFIX}go\s+to\s+sleep{_NON_DIR_SUFFIX}$",
+            rf"^{_NON_DIR_PREFIX}{_SLEEP_CLAUSE}(?:{_NON_DIR_JOIN}{_SLEEP_CLAUSE})*{_NON_DIR_SUFFIX}$",
         ),
     ),
     (
         Intent.CENTER,
         (
-            r"\bcenter(?:\s+(?:head|yourself|up))?\b",
-            r"\brecenter\b",
-            r"\blook\s+(?:straight(?:\s+(?:ahead|forward))?(?!\s+(?:up(?:wards?)?|down(?:wards?)?|left(?:wards?)?|right(?:wards?)?)\b)|forward|ahead|at\s+me)\b",
-            r"\bface\s+(?:forward|front|me|straight(?!\s+(?:up(?:wards?)?|down(?:wards?)?|left(?:wards?)?|right(?:wards?)?)\b))\b",
-            r"\breset\s+(?:head|pose|gaze)\b",
-            r"\bstraight\s+ahead\b",
+            rf"^{_NON_DIR_PREFIX}center(?:\s+(?:head|yourself|up))?{_NON_DIR_SUFFIX}$",
+            rf"^{_NON_DIR_PREFIX}{_CENTER_CLAUSE}(?:{_NON_DIR_JOIN}{_CENTER_CLAUSE})*{_NON_DIR_SUFFIX}$",
         ),
     ),
 )
@@ -644,11 +657,11 @@ _DIRECTION_TOKEN_RE = re.compile(
     r"\b(?P<up>up(?:wards?)?|ceiling|sky)\b|\b(?P<down>down(?:wards?)?|desk|floor)\b"
 )
 _PRE_TOKEN_CONTRAST_RE = re.compile(
-    r"\b(?:not|but\s+not|leave)\s+(?:to\s+)?(?:the\s+|your\s+)?$"
+    r"\b(?:but\s+not|not|leave)\s+(?:(?:over\s+)?to\s+|towards?\s+|at\s+)?(?:the\s+|your\s+)?$"
 )
 _NEGATED_CONTRAST_CLAUSE_RE = re.compile(
     r"\b(?:but\s+not|not|leave)\s+"
-    r"(?:(?:to\s+)?(?:the\s+|your\s+)?)?"
+    r"(?:(?:(?:over\s+)?to\s+|towards?\s+|at\s+)?(?:the\s+|your\s+)?)?"
     r"(?:"
     r"(?:left(?:wards?)?|right(?:wards?)?|up(?:wards?)?|down(?:wards?)?|ceiling|sky|desk|floor)"
     r"(?:\s+(?:by\s+)?-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees)\b)?)?"
@@ -657,38 +670,91 @@ _NEGATED_CONTRAST_CLAUSE_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_PRE_DIR_WINDOW_RE = re.compile(
+    r"^(?:"
+    r"(?:over|back|slightly|a\s+bit|a\s+little|straight|directly|just|now|please|"
+    r"further|far|more|hard|all\s+the\s+way|way|"
+    r"to|toward|towards|at|on|in|the|your|my|our|"
+    r"look|turn|glance|pan|face|tilt|point|check|"
+    r"by|-?\d+(?:\.\d+)*\s*(?:deg|degs|degree|degrees)|nan\s*(?:deg|degs|degree|degrees))"
+    r"(?:\s+|$))*$",
+    re.IGNORECASE,
+)
+_POST_DIR_ANGLE = (
+    r"(?:by\s+)?(?:-?\d+(?:\.\d+)*|nan)"
+    r"(?:\s*(?:deg|degs|degree|degrees|times?))?"
+)
+_POST_DIR_TARGET = (
+    r"(?:hand\s+side|side|corner|monitor|monitors|screen|screens|window|door|wall|shelf|desk|floor|ceiling|sky)"
+)
+_POST_DIR_PREP_TARGET = (
+    r"(?:at|toward|towards|to)\s+(?:the|my|your|our)\s+"
+    r"(?:\d+\s+)?(?:(?:left|right|upper|lower|top|bottom)\s+)?"
+    rf"{_POST_DIR_TARGET}"
+)
+_POST_DIR_HOLD = (
+    r"(?:and|then)\s+(?:hold|stay|pause|wait|stop|freeze|keep|"
+    r"thank(?:s|\s+you)|blink|smile|"
+    r"leave\s+(?:the\s+|your\s+)?(?:left|right|up|down)\s+alone)"
+)
+_POST_DIR_WINDOW_RE = re.compile(
+    r"^(?:"
+    r"(?:\s+(?:left(?:wards?)?|right(?:wards?)?|up(?:wards?)?|down(?:wards?)?))?"
+    rf"(?:\s+{_POST_DIR_TARGET})?"
+    rf"(?:\s+{_POST_DIR_ANGLE})?"
+    rf"(?:\s+{_POST_DIR_PREP_TARGET})?"
+    rf"{_NON_DIR_SUFFIX}"
+    rf"(?:\s+{_POST_DIR_HOLD})?"
+    rf"{_NON_DIR_SUFFIX}"
+    r")$",
+    re.IGNORECASE,
+)
+_SELF_CORRECTION_RE = re.compile(
+    r"^(?P<lead>.*?\b(?P<verb>look|turn|glance|pan|face|tilt|point|check)\b.*?)"
+    r"(?:[,;:\u2013\u2014\u2015]\s*|\s+-\s+|\s+(?=no\b|i\s+mean\b))"
+    r"\b(?:no\s*,?\s*wait|no|wait|i\s+mean|actually)\b\s*[,;:\u2013\u2014\u2015-]*\s*"
+    r"(?P<tail>.+)$",
+    re.IGNORECASE,
+)
+_DISCOURSE_VERB_COMMA_RE = re.compile(
+    rf"^{_COMMAND_PREFIX_BODY}"
+    r"(?:look|turn|glance|pan|face|tilt|point|check)\s*,\s*(?=\S)"
+    r"(?!(?:over|back|straight|slightly|to|toward|towards|at|not|by|\d+|"
+    r"left(?:wards?)?|right(?:wards?)?|up(?:wards?)?|down(?:wards?)?|ceiling|sky|desk|floor)\b)",
+    re.IGNORECASE,
+)
+_PRE_ANGLE_DEG_OPT = r"(?:-?\d+(?:\.\d+)?\s*(?:deg|degs|degree|degrees)\s+)?"
+_POST_ANGLE_OPT = r"(?:\s+(?:by\s+)?-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?"
 _BARE_DIRECTION_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
     (
         Intent.LOOK_LEFT,
         (
-            r"\bleft\s+(?:side|please)\b",
-            rf"^{_VOCATIVE_PREFIX}left(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?{_TRAILING_POLITE}$",
+            rf"^{_NON_DIR_PREFIX}{_PRE_ANGLE_DEG_OPT}left(?:wards?|\s+side)?{_POST_ANGLE_OPT}{_NON_DIR_SUFFIX}$",
         ),
     ),
     (
         Intent.LOOK_RIGHT,
         (
-            r"\bright\s+(?:side|please)\b",
-            rf"^{_VOCATIVE_PREFIX}right(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?{_TRAILING_POLITE}$",
+            rf"^{_NON_DIR_PREFIX}{_PRE_ANGLE_DEG_OPT}right(?:wards?|\s+side)?{_POST_ANGLE_OPT}{_NON_DIR_SUFFIX}$",
         ),
     ),
     (
         Intent.LOOK_UP,
         (
-            rf"^{_VOCATIVE_PREFIX}up(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?{_TRAILING_POLITE}$",
+            rf"^{_NON_DIR_PREFIX}{_PRE_ANGLE_DEG_OPT}up(?:wards?)?{_POST_ANGLE_OPT}{_NON_DIR_SUFFIX}$",
         ),
     ),
     (
         Intent.LOOK_DOWN,
         (
-            rf"^{_VOCATIVE_PREFIX}down(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?{_TRAILING_POLITE}$",
+            rf"^{_NON_DIR_PREFIX}{_PRE_ANGLE_DEG_OPT}down(?:wards?)?{_POST_ANGLE_OPT}{_NON_DIR_SUFFIX}$",
         ),
     ),
 )
 
 
 def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
-    """Resolve look/turn/tilt direction by token position after the verb, ignoring contrasts."""
+    """Resolve look/turn/tilt direction inside a bounded command window, ignoring contrasts."""
     verb_match = _MOTION_VERB_RE.search(dir_norm)
     if verb_match is not None:
         pre_verb = dir_norm[: verb_match.start()]
@@ -700,12 +766,28 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
             prefix = after[: tok.start()]
             if _PRE_TOKEN_CONTRAST_RE.search(prefix):
                 continue
+            clean_prefix = re.sub(
+                r"\s+", " ", _NEGATED_CONTRAST_CLAUSE_RE.sub(" ", prefix)
+            ).strip()
+            if clean_prefix and not _PRE_DIR_WINDOW_RE.match(clean_prefix):
+                continue
             if tok.group(0) == "floor" and re.search(
                 r"\b(?:\w*\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth|"
                 r"sixth|seventh|eighth|ninth|tenth|ground|top|upper|lower|next|"
                 r"main|dance|shop|factory|trading|ocean|sea)\s+$",
                 prefix,
             ):
+                continue
+            after_tok = after[tok.end() :]
+            raw_after = after_tok.strip()
+            clean_after = re.sub(
+                r"\s+", " ", _NEGATED_CONTRAST_CLAUSE_RE.sub(" ", after_tok)
+            ).strip()
+            raw_ok = _POST_DIR_WINDOW_RE.match(f" {raw_after}" if raw_after else "") is not None
+            clean_ok = (
+                _POST_DIR_WINDOW_RE.match(f" {clean_after}" if clean_after else "") is not None
+            )
+            if not (raw_ok or clean_ok):
                 continue
             if tok.lastgroup == "left" and verb in _PAN_VERBS:
                 return Intent.LOOK_LEFT, 1.0
@@ -759,12 +841,44 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
                     confidence=confidence,
                 )
 
-    # Strip idiomatic non-directional "right" phrases (plus any following clause-break dash)
-    # before positional direction scanning and angle extraction.
+    # Strip leading discourse interjection + pause punctuation ("wait—up", "sorry—wake-up")
+    # BEFORE normalizing clause-break dashes, then resolve mid-utterance self-corrections
+    # ("look left — no, right", "look left, no wait, right") BEFORE stripping idiomatic
+    # "right now"/"right away"/tag ", right?" so self-corrections to "right" are preserved.
     _lead_strip = " ,;:.-" + "".join(_CLAUSE_BREAK_DASHES) + "".join(_EXTRA_HYPHEN_CHARS)
-    dir_raw = _IDIOMATIC_RIGHT_RE.sub(" ", raw.strip().lower()).lstrip(_lead_strip)
-    dir_norm = _normalize_text(dir_raw)
-    resolved = _resolve_directional_intent(dir_norm)
+    pre_dashed = _LEADING_INTERJECTION_PAUSE_RE.sub("", raw.strip().lower())
+    dashed_raw = _normalize_unicode_dashes(pre_dashed)
+    corr_match = _SELF_CORRECTION_RE.match(dashed_raw)
+    if corr_match is not None:
+        tail_raw = corr_match.group("tail").strip()
+        tail_clean = _IDIOMATIC_RIGHT_RE.sub(" ", tail_raw).lstrip(_lead_strip)
+        tail_norm = _normalize_text(tail_clean)
+        if _MOTION_VERB_RE.match(tail_norm):
+            dir_norm = tail_norm
+        else:
+            dir_norm = f"{corr_match.group('verb').lower()} {tail_norm}".strip()
+        resolved = _resolve_directional_intent(dir_norm)
+        if resolved is None:
+            return ParsedIntent(
+                intent=Intent.UNKNOWN,
+                raw_text=raw,
+                normalized_text=normalized,
+                requested_angle_deg=None,
+                confidence=0.0,
+            )
+    else:
+        dir_raw = _IDIOMATIC_RIGHT_RE.sub(" ", dashed_raw).lstrip(_lead_strip)
+        # Treat a discourse comma immediately after a bare verb ("look, I left my keys...") as non-command.
+        if _DISCOURSE_VERB_COMMA_RE.search(dir_raw):
+            return ParsedIntent(
+                intent=Intent.UNKNOWN,
+                raw_text=raw,
+                normalized_text=normalized,
+                requested_angle_deg=None,
+                confidence=0.0,
+            )
+        dir_norm = _normalize_text(dir_raw)
+        resolved = _resolve_directional_intent(dir_norm)
     if resolved is not None:
         intent, confidence = resolved
         angle_source = _NEGATED_CONTRAST_CLAUSE_RE.sub(" ", dir_norm)

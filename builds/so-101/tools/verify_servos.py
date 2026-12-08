@@ -66,9 +66,14 @@ EXPECTED_BOM_HEADERS: tuple[str, ...] = (
     "trap_warning",
 )
 
-_V_SPEC = r"(?:DC\s*)?\d+(?:\.\d+)?\s*-?\s*V(?:DC|OLTS?|\s+DC)?(?![A-Z])"
-_AMP_SPEC = r"\d+(?:\.\d+)?\s*-?\s*(?:mA|A)(?:MP(?:S|ERES?)?)?(?![A-Z])"
-_WATT_SPEC = r"\d+(?:\.\d+)?\s*-?\s*W(?:ATTS?)?(?![A-Z])"
+_DEC_NUM = (
+    r"(?:(?<!\d[.,·])(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+(?:[.,·]\d+)?)"
+    r"|(?<![\d.,·])\.\d+|(?<![A-Za-z0-9.,·])[,·]\d+)"
+)
+_V_SPEC = rf"(?:DC\s*)?{_DEC_NUM}\s*-?\s*V(?:DC|OLTS?|\s+DC)?(?![A-Z])"
+_AMP_SPEC = rf"{_DEC_NUM}\s*-?\s*(?:mA|A)(?:MP(?:S|ERES?)?)?(?![A-Z])"
+_AMP_RANGE_SPEC = rf"(?:{_AMP_SPEC}(?:\s*[-–/~]\s*{_AMP_SPEC})?|{_DEC_NUM}\s*[-–/~]\s*{_AMP_SPEC})"
+_WATT_SPEC = rf"{_DEC_NUM}\s*-?\s*W(?:ATTS?)?(?![A-Z])"
 _POWER_ATOM = rf"(?:{_AMP_SPEC}|{_WATT_SPEC})"
 _POWER_QUAL = r"(?:(?:rated(?:\s+at)?|output|at(?:\s+max\.?)?|up\s+to|max\.?)\s+)"
 _POWER_SEP = (
@@ -93,9 +98,17 @@ _POS_RAIL_DESC = (
     r"(?:OUTPUT|OUT|RAIL|SUPPL(?:Y|IES)|PSU|ADAPTER|BRICK|POWER|VERSION|MODEL|EDITION|"
     r"BUCK|BOOST|CHARGER|REGULATOR|CONVERTER|SMPS|STEP[-\s]*(?:DOWN|UP)|"
     r"SERVO|DRIVER|BOARD|TRIGGER|DECOY|MODULE|INVERTER|BATTERY|BANK|"
-    r"BARREL|JACK|PLUG|PORT|CHANNEL|LINE|MULTI[-\s]*RAIL|DUAL[-\s]*RAIL|AUXILIARY|SWITCHING)\b"
+    r"BARREL|JACK|PLUG|PORT|CHANNEL|LINE|MULTI[-\s]*RAIL|DUAL[-\s]*RAIL|AUXILIARY|SWITCHING|"
+    r"SELECTABLE|SWITCHABLE|ADJUSTABLE)\b"
 )
 _NOT_POS_RAIL = rf"(?!(?:\s+[a-z0-9-]+){{0,2}}\s+{_POS_RAIL_DESC})"
+_OR_POS_RAIL_DESC = (
+    r"(?:OUTPUT|OUT|RAIL|BUCK|BOOST|CHARGER|REGULATOR|CONVERTER|SMPS|STEP[-\s]*(?:DOWN|UP)|"
+    r"SERVO|DRIVER|BOARD|TRIGGER|DECOY|MODULE|INVERTER|BATTERY|BANK|"
+    r"BARREL|JACK|PLUG|PORT|CHANNEL|LINE|MULTI[-\s]*RAIL|DUAL[-\s]*RAIL|AUXILIARY|SWITCHING|"
+    r"SELECTABLE|SWITCHABLE|ADJUSTABLE)\b"
+)
+_OR_NOT_POS_RAIL = rf"(?!(?:\s+[a-z0-9-]+){{0,2}}\s+{_OR_POS_RAIL_DESC})"
 _BARE_CONT_V = (
     rf"{_V_SPEC}(?!{_POWER_SEP}{_POWER_ATOM})"
     rf"(?!\s*\(\s*(?:{_POWER_QUAL})?{_POWER_ATOM})"
@@ -127,7 +140,7 @@ _NEGATED_VOLT_RE = re.compile(
     rf"|{_NEG_PREFIX}{_V_SPEC}{_NEG_MODEL_REF}{_PAIRED_POWER_TAIL}"
     rf"(?:"
     rf"(?:\s*,\s*{_V_SPEC}(?:{_PAIRED_POWER_TAIL})?{_NOT_POS_RAIL})*"
-    rf"(?:\s*,?\s+\b(?:OR|NOR)\b\s+{_V_SPEC}(?:{_PAIRED_POWER_TAIL})?)+"
+    rf"(?:\s*,?\s+\b(?:OR|NOR)\b\s+{_V_SPEC}(?:{_PAIRED_POWER_TAIL})?{_OR_NOT_POS_RAIL})+"
     rf"|(?:\s*,\s*{_V_SPEC}(?:{_PAIRED_POWER_TAIL})?{_NOT_POS_RAIL})+(?=\s*[)\];])"
     rf")?"
     # Branch 2: tight slash-joined voltage list (e.g. "NOT 12V/24V" or "NOT 12V/24V 5A adapter")
@@ -141,7 +154,7 @@ _NEGATED_VOLT_RE = re.compile(
     # or closed-bracket bare comma continuations (never spaced '/' contrasts).
     rf"|{_NEG_PREFIX}{_V_SPEC}"
     rf"(?:"
-    rf"(?:\s*,\s*{_BARE_CONT_V})*(?:\s*,?\s+\b(?:OR|NOR)\b\s+{_V_SPEC}(?:{_PAIRED_POWER_TAIL})?)+"
+    rf"(?:\s*,\s*{_BARE_CONT_V})*(?:\s*,?\s+\b(?:OR|NOR)\b\s+{_V_SPEC}(?:{_PAIRED_POWER_TAIL})?{_OR_NOT_POS_RAIL})+"
     rf"|(?:\s*,\s*{_BARE_CONT_V})+(?=\s*[)\];])"
     rf")?"
     # Branch 4: suffix-negated voltage(s) (+ optional paired current/wattage), e.g. "(12V/24V UNSUPPORTED)".
@@ -161,38 +174,48 @@ _NEGATED_RATIO_RE = re.compile(
     re.IGNORECASE,
 )
 _AC_MAINS_AMP_TAIL = (
-    rf"(?:(?:\s*[,/;]\s*|\s+)(?:50\s*/\s*60\s*Hz\s*[,/;]?\s*)?"
-    rf"(?:(?:max\.?|up\s+to)\s+)?{_AMP_SPEC}(?:\s+(?:max\.?|ac|input))*)?"
+    rf"(?:(?:\s*[,/;]\s*|\s+)(?:50\s*[-–~/]\s*60\s*Hz(?:\s*[,/;]\s*|\s+)?)?"
+    rf"(?:(?:max\.?|up\s+to)\s+)?{_AMP_RANGE_SPEC}(?:\s+(?:max\.?|ac|input))*"
+    rf"|(?:\s*[,/;]\s*|\s+)50\s*[-–~/]\s*60\s*Hz)?"
 )
 _AC_MAINS_VOLT_RE = re.compile(
-    rf"(?:(?:\bAC\s*)?(?<![.\d])(?:85|90|100|110|115|120|200|210|220|230)\s*(?:V(?:AC|OLTS?)?)?\s*[-–~/]\s*"
-    rf"(?:220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?:\s*AC)?(?![A-Z])"
-    rf"(?!\s*DC\b(?!\s*\d+(?:\.\d+)?\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])))"
-    rf"|\bAC\s*(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?![A-Z])"
-    rf"|(?<![.\d])(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|\s*AC)\b)"
+    rf"(?:(?:\bAC\s*)?(?<!\d[.,·])(?<![\d.])(?:85|90|100|110|115|120|200|210|220|230)\s*(?:V(?:AC|OLTS?)?)?\s*[-–~/]\s*"
+    rf"(?:220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?:\s*(?:AC|~))?(?![A-Z])"
+    rf"(?!\s*DC\b(?!\s*{_DEC_NUM}\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])))"
+    rf"|\bAC\s*(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?:\s*~)?(?![A-Z])"
+    rf"|(?<!\d[.,·])(?<![\d.])(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|\s*AC|\s*~)(?![A-Z]))"
     rf"{_AC_MAINS_AMP_TAIL}",
     re.IGNORECASE,
 )
-_NON_OUTPUT_AMP_RE = re.compile(
-    rf"(?<![.\d]){_AMP_SPEC}\s+(?:"
+_NON_OUTPUT_AMP_SUFFIX_RE = re.compile(
+    rf"{_AMP_SPEC}\s+(?:"
     rf"(?:max\.?\s+)?(?:peak|surge|inrush|burst|transient)(?:\s+(?:surge|current|load|rating|output))?"
-    rf"|(?:max\.?\s+)?(?:ac\s+)?input"
-    rf"|(?:rated\s+)?(?:fuse|breaker|barrel(?:\s+cable)?|cable|cord|wire|jack|plug|connector|lead|harness)"
-    rf")s?\b"
-    rf"|\b(?:rev(?:ision)?\.?|model|ver(?:sion)?\.?|type|class|series|grade|part|"
-    rf"peak|surge|inrush|burst|fuse|breaker|(?:ac\s+)?input)\s*[:=#-]?\s*{_AMP_SPEC}",
+    rf"|(?:max\.?\s+)?(?:(?:ac|dc)\s+)?input(?:\s+current)?"
+    rf"|(?:rated\s+)?(?:(?:dc\s+)?(?:barrel(?:\s+cable)?|cable|cord|wire|jack|plug|connector|lead|harness)|"
+    rf"(?:[tf]-?)?fused?|breaker)"
+    rf")s?\b",
+    re.IGNORECASE,
+)
+_NON_OUTPUT_AMP_PREFIX_RE = re.compile(
+    rf"\b(?:"
+    rf"rev(?:ision)?\.?|model|ver(?:sion)?\.?|type|class|series|grade|part"
+    rf"|(?:max\.?\s+)?(?:peak|surge|inrush|burst|transient)(?:\s+(?:surge|current|load|rating|output))?"
+    rf"|(?:[tf]-?)?fuse(?:\s+rating)?|fused(?:\s+(?:at|for|to))?|breaker(?:\s+rating)?"
+    rf"|(?:ac\s+)?input(?:\s+(?:current|rating))?"
+    rf"|(?:dc\s+)?(?:barrel|jack|plug|connector|cable|cord|wire|lead|harness)\s+(?:rated(?:\s+(?:at|for))?|rating)"
+    rf")\s*[:=#-]?\s*(?:(?:max\.?|up\s+to)\s+)?{_AMP_RANGE_SPEC}",
     re.IGNORECASE,
 )
 _TWELVE_V_RE = re.compile(
-    r"(?<![.\d])12(?:\.0+)?\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])",
+    r"(?<!\d[.,·])(?<![\d.])12(?:[.,·]0+)?\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])",
     re.IGNORECASE,
 )
 _VOLT_RE = re.compile(
-    r"(?<![.\d])(\d+(?:\.\d+)?)\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])",
+    rf"({_DEC_NUM})\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])",
     re.IGNORECASE,
 )
 _AMP_RE = re.compile(
-    r"(?<![.\d])(\d+(?:\.\d+)?)\s*-?\s*(mA|A)(?:MP(?:S|ERES?)?)?(?![A-Z])",
+    rf"({_DEC_NUM})\s*-?\s*(mA|A)(?:MP(?:S|ERES?)?)?(?![A-Z])",
     re.IGNORECASE,
 )
 _GEAR_RATIO_RE = re.compile(
@@ -227,13 +250,13 @@ _DRIVER_BOARD_NAME_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _DRIVER_PSU_KIT_RE = re.compile(
-    r"\b(?:PSU|KIT|BUNDLE|COMBO|CHARGER|BRICK|WALL\s+ADAPTER|WALL\s+WART|POWER\s+ADAPTER|"
-    r"DC\s+ADAPTER|AC\s*/?\s*DC|SMPS|LRS-\d+|POWER[\s-]*BANK|BARREL\s+SUPPLY|"
-    r"PD\s+TRIGGER|DECOY|BUCK|BOOST)\b"
-    r"|\b\d+(?:\.\d+)?\s*-?\s*V(?:DC)?\s+ADAPTER\b"
-    r"|\bADAPTER\s+INCLUDED\b"
-    r"|(?:\+|&|\b(?:WITH|INCL(?:UDING|UDES?)?|PLUS|BUNDLE(?:D)?)\b|\bW/(?=\s|\w))[^,;()]{0,40}"
-    r"\b(?:POWER\s+SUPPL(?:Y|IES)|SUPPL(?:Y|IES)|PSU|POWER\s+ADAPTER|WALL\s+ADAPTER|ADAPTER|CHARGER|BRICK)\b",
+    rf"\b(?:PSU|KIT|BUNDLE|COMBO|CHARGER|BRICK|WALL\s+ADAPTER|WALL\s+WART|POWER\s+ADAPTER|"
+    rf"DC\s+ADAPTER|AC\s*/?\s*DC|SMPS|LRS-\d+|POWER[\s-]*BANK|BARREL\s+SUPPLY|"
+    rf"PD\s+TRIGGER|DECOY|BUCK|BOOST)\b"
+    rf"|{_DEC_NUM}\s*-?\s*V(?:DC)?\s+ADAPTER\b"
+    rf"|\bADAPTER\s+INCLUDED\b"
+    rf"|(?:\+|&|\b(?:WITH|INCL(?:UDING|UDES?)?|PLUS|BUNDLE(?:D)?)\b|\bW/(?=\s|\w))[^,;()]{{0,40}}"
+    rf"\b(?:POWER\s+SUPPL(?:Y|IES)|SUPPL(?:Y|IES)|PSU|POWER\s+ADAPTER|WALL\s+ADAPTER|ADAPTER|CHARGER|BRICK)\b",
     re.IGNORECASE,
 )
 _DRIVER_REMAINDER_PSU_RE = re.compile(
@@ -243,10 +266,10 @@ _DRIVER_REMAINDER_PSU_RE = re.compile(
     re.IGNORECASE,
 )
 _PSU_EXTRA_ADAPTER_RE = re.compile(
-    r"\b\d+(?:\.\d+)?\s*-?\s*V(?:DC)?\s+ADAPTER\b"
-    r"|\bADAPTER\s+INCLUDED\b"
-    r"|(?:\+|&|\b(?:WITH|INCL(?:UDING|UDES?)?|PLUS)\b|\bW/(?=\s|\w))\s*"
-    r"(?:\d+(?:\.\d+)?\s*-?\s*V(?:DC)?\s+)?(?:POWER\s+|WALL\s+|DC\s+)?ADAPTER\b",
+    rf"{_DEC_NUM}\s*-?\s*V(?:DC)?\s+ADAPTER\b"
+    rf"|\bADAPTER\s+INCLUDED\b"
+    rf"|(?:\+|&|\b(?:WITH|INCL(?:UDING|UDES?)?|PLUS)\b|\bW/(?=\s|\w))\s*"
+    rf"(?:{_DEC_NUM}\s*-?\s*V(?:DC)?\s+)?(?:POWER\s+|WALL\s+|DC\s+)?ADAPTER\b",
     re.IGNORECASE,
 )
 _DRIVER_INTEGRATED_SUPPLY_PHRASE_RE = re.compile(
@@ -277,7 +300,8 @@ _USB_ENDPOINT_PREFIX_RE = re.compile(
 )
 _USB_CONNECTOR_PREFIX_RE = re.compile(
     rf"(?:{_USB_ENDPOINT_TOKEN}|(?:to|↔|<->|->|=>|→|⟶|⇒|⇄|/)\s*[ac]|(?:to|↔|<->|->|=>|→|⟶|⇒|⇄|/)-?[ac])"
-    r"(?:\s+(?:male|female))?\s+$",
+    r"(?:\s+(?:male|female))?\s+$"
+    r"|\b(?:gold|nickel|tin)[-\s]+plated\s+$",
     re.IGNORECASE,
 )
 _USB_BARREL_OR_DIM_RE = re.compile(
@@ -289,33 +313,33 @@ _USB_BARREL_OR_DIM_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_USB_MM_LEN_RE = re.compile(r"(?<![.\d])(\d+(?:[.,]\d+)?)\s*-?\s*mm\b", re.IGNORECASE)
-_USB_CM_LEN_RE = re.compile(r"(?<![.\d])(\d+(?:[.,]\d+)?)\s*-?\s*cm\b", re.IGNORECASE)
-_USB_M_LEN_RE = re.compile(r"(?<![.\d])(\d+(?:[.,]\d+)?)\s*-?\s*m(?:eters?|etres?)?\b", re.IGNORECASE)
+_USB_MM_LEN_RE = re.compile(rf"({_DEC_NUM})\s*-?\s*mm\b", re.IGNORECASE)
+_USB_CM_LEN_RE = re.compile(rf"({_DEC_NUM})\s*-?\s*cm\b", re.IGNORECASE)
+_USB_M_LEN_RE = re.compile(rf"({_DEC_NUM})\s*-?\s*m(?:eters?|etres?)?\b", re.IGNORECASE)
 _USB_IN_LEN_RE = re.compile(
-    r"(?<![.\d])(\d+(?:[.,]\d+)?)\s*-?\s*(?:in|inch(?:es)?)\b",
+    rf"({_DEC_NUM})\s*-?\s*(?:in|inch(?:es)?)\b",
     re.IGNORECASE,
 )
-_USB_FT_LEN_RE = re.compile(r"(?<![.\d])(\d+(?:[.,]\d+)?)\s*-?\s*(?:ft|feet|foot)\b", re.IGNORECASE)
+_USB_FT_LEN_RE = re.compile(rf"({_DEC_NUM})\s*-?\s*(?:ft|feet|foot)\b", re.IGNORECASE)
 _USB_BOM_QTY_NOTE_RE = re.compile(
     r"\b\d+\s+per\s+(?:(?:controller|driver)\s+boards?|arms?)\b",
     re.IGNORECASE,
 )
 _USB_STRUCTURED_SPEC_RE = re.compile(
-    r"(?:"
-    r"\b(?:usb|type)[-\s]?[abc]\s*[234](?:\.[012])?(?:\s*gen\s*[12](?:x[12])?)?\b"
-    r"|\busb\s*[234](?:\.[012])?(?:\s*gen\s*[12](?:x[12])?)?\b"
-    r"|\bthunderbolt\s*[345]\b"
-    r"|\btb[345]\b"
-    r"|\bgen\s*[12](?:x[12])?\b"
-    r"|\be[-\s]?marker\b"
-    r"|\bpower\s+delivery\b"
-    r"|\b(?:usb|type)[-\s]?[abc]\b"
-    r"|\b(?:micro|mini)[-\s]?usb\b"
-    r"|\b90\s*(?:°|-?\s*deg(?:ree)?s?)\b"
-    r"|\b\d+\s*-?\s*(?:pack|pcs?|pk)\b"
-    r"|\b\d+(?:\.\d+)?\s*-?\s*(?:v(?:olts?)?|w(?:atts?)?|a(?:mps?|mperes?)?|[mg]bps|m(?:eters?|etres?)?|cm|mm|ft|feet|foot|in|inch(?:es)?)\b"
-    r")",
+    rf"(?:"
+    rf"\b(?:usb|type)[-\s]?[abc]\s*[234](?:\.[012])?(?:\s*gen\s*[12](?:x[12])?)?\b"
+    rf"|\busb\s*[234](?:\.[012])?(?:\s*gen\s*[12](?:x[12])?)?\b"
+    rf"|\bthunderbolt\s*[345]\b"
+    rf"|\btb[345]\b"
+    rf"|\bgen\s*[12](?:x[12])?\b"
+    rf"|\be[-\s]?marker(?:\s+chip)?\b"
+    rf"|\bpower\s+delivery\b"
+    rf"|\b(?:usb|type)[-\s]?[abc]\b"
+    rf"|\b(?:micro|mini)[-\s]?usb\b"
+    rf"|\b90\s*(?:°|-?\s*deg(?:ree)?s?)\b"
+    rf"|\b\d+\s*-?\s*(?:pack|pcs?|pk)\b"
+    rf"|{_DEC_NUM}\s*-?\s*(?:v(?:olts?)?|w(?:atts?)?|a(?:mps?|mperes?)?|[mg]bps|m(?:eters?|etres?)?|cm|mm|ft|feet|foot|in|inch(?:es)?)\b"
+    rf")",
     re.IGNORECASE,
 )
 _USB_SHORTHAND_PAIR_RE = re.compile(
@@ -374,7 +398,6 @@ _PASSIVE_USBC_ALLOWED_WORDS: frozenset[str] = frozenset(
         "pps",
         "emarker",
         "marker",
-        "chip",
         "passive",
         "certified",
         "compliant",
@@ -453,6 +476,24 @@ _PASSIVE_USBC_ALLOWED_WORDS: frozenset[str] = frozenset(
         "of",
         "on",
         "in",
+        "anker",
+        "ugreen",
+        "baseus",
+        "belkin",
+        "monoprice",
+        "startech",
+        "plugable",
+        "satechi",
+        "jsaux",
+        "iniu",
+        "spigen",
+        "nomad",
+        "amazon",
+        "basics",
+        "apple",
+        "samsung",
+        "google",
+        "cablematters",
     }
 )
 _PASSIVE_USBC_SHORTHAND_MODIFIERS: frozenset[str] = frozenset(
@@ -510,13 +551,14 @@ _PASSIVE_USBC_SHORTHAND_MODIFIERS: frozenset[str] = frozenset(
         "usb4",
     }
 )
-_PASSIVE_USBC_PN_EXTRA_WORDS: frozenset[str] = frozenset(
-    {"cbl", "cab", "wir", "so101", "c2c", "c2a", "a2c", "x", "ok", "test"}
-)
 _PASSIVE_USBC_PN_FORBIDDEN_RE = re.compile(
-    r"(?:uart|serial|ttl|ftdi|ft232|ch340|cp2102|pl2303|"
+    r"(?:uart|serial|ttl|ftdi|ft232|ch34\d|cp210\d|pl2303|"
     r"xt30|xt60|xt90|ec[235]|mr30|mr60|deans|tamiya|jst|dupont|molex|xlr|"
-    r"barrel|alligator|banana|spade|ring|lug|pigtail|trigger|decoy|buck|boost)",
+    r"barrel|alligator|banana|spade|ring|lug|pigtail|trig(?:ger)?|decoy|spoof|"
+    r"buck|boost|zy12pd|pdn|qc\d|pps\d|pd\d+|5521|5525|4017|35135|"
+    r"(?<![a-z])(?:chip|ic|mcu|pcb|board|module|adapter|dongle|converter|"
+    r"breakout|phoenix|wago|poe|rj45|jack|plug|tip|screw|terminal|solder)(?![a-z])|"
+    r"(?<![a-z0-9])(?:9|12|15|24)v(?![a-z0-9]))",
     re.IGNORECASE,
 )
 _NEGATED_DATA_RE = re.compile(
@@ -563,7 +605,11 @@ _SERVO_HEAD_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 _SERVO_BUNDLE_CLAUSE_RE = re.compile(
-    r"(?:\+|&|\b(?:with|incl(?:uding|udes?)?|plus)\b|\bw/(?=\s|\w)|\s+/\s+|,\s*)\s*([^+&,;()]+)",
+    r"(?:"
+    r"(?P<delim>\+|&|;|,\s*|\s+[-–—/]\s+|\b(?:with|incl(?:uding|udes?)?|plus|and)\b|\bw/(?=\s|\w))"
+    r"\s*(?!(?:for|compatible\s+with|fits?)\b)(?P<clause1>[^+&,;()\[\]]+)"
+    r"|(?:[\(\[])\s*(?!(?:for|compatible\s+with|fits?)\b)(?P<clause2>[^)\]]+)"
+    r")",
     re.IGNORECASE,
 )
 _ACTUATOR_VARIANT_SKU_RE = re.compile(r"\b(?:101090141|101090142)\b", re.IGNORECASE)
@@ -674,9 +720,12 @@ def _safe_int_repr(
     if _seen is None:
         _seen = set()
     if isinstance(value, int) and not isinstance(value, bool):
-        bits = int.bit_length(value)
-        if bits > 64:
-            return f"<int({bits} bits)>"
+        try:
+            bits = int.bit_length(value)
+            if bits > 64:
+                return f"<int({bits} bits)>"
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
     if isinstance(value, Fraction):
         try:
             return (
@@ -732,7 +781,10 @@ def _safe_int_repr(
 def _safe_str(value: Any) -> str:
     """Stringify arbitrary values without hitting Python's 4300-digit int-to-str limit."""
     if isinstance(value, str):
-        return value
+        try:
+            return str.__str__(value)
+        except Exception:  # noqa: BLE001
+            return _safe_int_repr(value)
     return _safe_int_repr(value)
 
 
@@ -743,10 +795,18 @@ def _sanitize_summary_value(
     if _seen is None:
         _seen = set()
     if isinstance(value, float):
-        fval = float(value)
-        return repr(fval) if not math.isfinite(fval) else fval
-    if isinstance(value, int) and not isinstance(value, bool) and int.bit_length(value) > 64:
-        return _safe_int_repr(value)
+        try:
+            fval = float.__float__(value)
+            return repr(fval) if not math.isfinite(fval) else fval
+        except Exception:  # noqa: BLE001
+            return _safe_int_repr(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        try:
+            if int.bit_length(value) > 64:
+                return _safe_int_repr(value)
+            return int.__index__(value)
+        except Exception:  # noqa: BLE001
+            return _safe_int_repr(value)
     if isinstance(value, (dict, list)):
         obj_id = id(value)
         if obj_id in _seen or _depth >= _MAX_JSON_DEPTH:
@@ -1211,7 +1271,7 @@ def _check_variant_traps(
         return variant
 
     # Validate any voltage or gear-ratio token embedded directly in the variant string
-    volts_in_text = [float(v) for v in _VOLT_RE.findall(raw_no_neg)]
+    volts_in_text = _extract_volts(raw_no_neg)
     if any(not math.isclose(v, REQUIRED_SERVO_VOLTAGE_V, abs_tol=0.15) for v in volts_in_text):
         _add_issue(
             issues,
@@ -1676,18 +1736,45 @@ def validate_manifest(
 _KNOWN_FEETECH_C_CODES: frozenset[str] = frozenset(VARIANT_SPECS) | frozenset(FORBIDDEN_VARIANTS)
 
 
+def _parse_decimal_number(raw_num: str, *, allow_thousands: bool = False) -> float:
+    """Parse US/EU decimal numbers (supporting ',', '·', and optional mA thousands groups)."""
+    if (
+        allow_thousands or raw_num.count(",") >= 2
+    ) and re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+", raw_num):
+        return float(raw_num.replace(",", ""))
+    return float(raw_num.replace(",", ".").replace("·", "."))
+
+
+def _extract_volts(text: str) -> list[float]:
+    """Extract voltage ratings in volts (supporting both '.' and EU ',' / '·' decimals)."""
+    return [_parse_decimal_number(raw_num) for raw_num in _VOLT_RE.findall(text)]
+
+
 def _extract_amps(text: str) -> list[float]:
-    """Extract current ratings in amperes (converting mA to A)."""
+    """Extract current ratings in amperes (converting mA to A; supporting EU decimal commas)."""
     out: list[float] = []
     for raw_num, unit in _AMP_RE.findall(text):
-        val = float(raw_num)
-        out.append(val / 1000.0 if unit.lower() == "ma" else val)
+        is_ma = unit.lower() == "ma"
+        val = _parse_decimal_number(raw_num, allow_thousands=is_ma)
+        out.append(val / 1000.0 if is_ma else val)
     return out
 
 
 def _extract_output_amps(text: str) -> list[float]:
     """Extract continuous DC output current ratings in amperes, stripping non-output qualifiers."""
-    return _extract_amps(_NON_OUTPUT_AMP_RE.sub(" ", text))
+    # Evaluate BOTH qualifier-before-number first ("4A Peak 6A" -> 4A) AND number-before-qualifier
+    # first ("6A peak 4A continuous" -> 4A), failing closed so the lower continuous rating is kept.
+    prefix_first = _extract_amps(
+        _NON_OUTPUT_AMP_SUFFIX_RE.sub(" ", _NON_OUTPUT_AMP_PREFIX_RE.sub(" ", text))
+    )
+    suffix_first = _extract_amps(
+        _NON_OUTPUT_AMP_PREFIX_RE.sub(" ", _NON_OUTPUT_AMP_SUFFIX_RE.sub(" ", text))
+    )
+    if not prefix_first or not suffix_first:
+        return []
+    if prefix_first == suffix_first:
+        return prefix_first
+    return prefix_first + [a for a in suffix_first if a not in prefix_first]
 
 
 def _is_driver_board_row(item: str, part_number: str) -> bool:
@@ -1695,7 +1782,7 @@ def _is_driver_board_row(item: str, part_number: str) -> bool:
     combined = f"{part_number} {item}".strip()
     upper = combined.upper()
     clean_volts = _strip_ac_mains_voltages(_strip_negated_voltages(combined))
-    volts = [float(v) for v in _VOLT_RE.findall(clean_volts)]
+    volts = _extract_volts(clean_volts)
     amps = _extract_output_amps(clean_volts)
     has_non_logic_v = any(
         not (math.isclose(v, 5.0, abs_tol=0.25) or math.isclose(v, 3.3, abs_tol=0.15))
@@ -1753,7 +1840,22 @@ def _is_servo_row(item: str, part_number: str) -> bool:
         # "+ 6x STS3215", "+ STS3215-C013", "+ STS3215-C047", "& SCS0009") where any bundled
         # sub-clause names a real servo actuator rather than an accessory.
         for match in _SERVO_BUNDLE_CLAUSE_RE.finditer(item):
-            clause_head = _SERVO_HEAD_SPLIT_RE.split(match.group(1), maxsplit=1)[0].strip()
+            delim = (match.group("delim") or "").strip().lower()
+            clause_raw = (match.group("clause1") or match.group("clause2") or "").strip()
+            prefix = item[: match.start()]
+            if delim == "with" and re.search(r"\bcompatible\s+$", prefix, re.IGNORECASE):
+                continue
+            if (
+                delim in {"and", ","}
+                and re.search(
+                    r"\b(?:for|compatible\s+with|fits?)\b[^+;()\[\]]*$", prefix, re.IGNORECASE
+                )
+                and not re.search(
+                    r"\b(?:\d+\s*x|kit|bundle|pack|combo|servos?)\b", clause_raw, re.IGNORECASE
+                )
+            ):
+                continue
+            clause_head = _SERVO_HEAD_SPLIT_RE.split(clause_raw, maxsplit=1)[0].strip()
             if not clause_head or _SERVO_NON_ACTUATOR_EXCLUDE_RE.search(clause_head):
                 continue
             clause_upper = clause_head.upper()
@@ -1857,19 +1959,19 @@ def _is_passive_usb_data_cable(item: str, part_number: str) -> bool:
     # Enforce minimum physical cable length bounds across ALL metric and imperial units
     # (>= 50 mm, >= 5 cm, >= 0.05 m, >= 4 in, >= 0.16 ft) to reject barrel/jack dimensions.
     for mm_raw in _USB_MM_LEN_RE.findall(combined):
-        if float(mm_raw.replace(",", ".")) < 50.0:
+        if _parse_decimal_number(mm_raw) < 50.0:
             return False
     for cm_raw in _USB_CM_LEN_RE.findall(combined):
-        if float(cm_raw.replace(",", ".")) < 5.0:
+        if _parse_decimal_number(cm_raw) < 5.0:
             return False
     for m_raw in _USB_M_LEN_RE.findall(combined):
-        if float(m_raw.replace(",", ".")) < 0.05:
+        if _parse_decimal_number(m_raw) < 0.05:
             return False
     for in_raw in _USB_IN_LEN_RE.findall(combined):
-        if float(in_raw.replace(",", ".")) < 4.0:
+        if _parse_decimal_number(in_raw) < 4.0:
             return False
     for ft_raw in _USB_FT_LEN_RE.findall(combined):
-        if float(ft_raw.replace(",", ".")) < 0.16:
+        if _parse_decimal_number(ft_raw) < 0.16:
             return False
     item_low = item.lower()
     has_usbc = bool(
@@ -1888,7 +1990,7 @@ def _is_passive_usb_data_cable(item: str, part_number: str) -> bool:
         return False
     # Only standard passive USB-C E-Marker cable voltages (5 V, 20 V, 48 V EPR) are tolerated.
     clean_volts = _strip_ac_mains_voltages(_strip_negated_voltages(combined))
-    volts = [float(v) for v in _VOLT_RE.findall(clean_volts)]
+    volts = _extract_volts(clean_volts)
     if not all(
         any(math.isclose(v, allowed, abs_tol=0.25) for allowed in _PASSIVE_USBC_VOLTS_V)
         for v in volts
@@ -1905,19 +2007,7 @@ def _is_passive_usb_data_cable(item: str, part_number: str) -> bool:
     if part_number:
         if _PASSIVE_USBC_PN_FORBIDDEN_RE.search(part_number):
             return False
-        has_high_v = any(v > 5.25 for v in volts)
-        if has_high_v:
-            # High-voltage (20 V / 48 V) leads keep strict closed token allowlist on part_number.
-            pn_rem = _USB_SHORTHAND_PAIR_RE.sub(" ", part_number)
-            pn_rem = _USB_STRUCTURED_SPEC_RE.sub(" ", pn_rem)
-            for tok in re.findall(r"[a-z0-9]+", pn_rem.lower()):
-                if (
-                    tok not in _PASSIVE_USBC_ALLOWED_WORDS
-                    and tok not in _PASSIVE_USBC_PN_EXTRA_WORDS
-                    and not re.fullmatch(r"\d{1,2}", tok)
-                ):
-                    return False
-        elif not re.fullmatch(r"[A-Za-z0-9._/-]+", part_number.strip()):
+        if not re.fullmatch(r"[A-Za-z0-9._/-]+", part_number.strip()):
             return False
     return True
 
@@ -2063,7 +2153,7 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                 counts[variant] += qty
                 if variant != "C047":
                     clean_act = _strip_negated_voltages(combined)
-                    act_volts = [float(v) for v in _VOLT_RE.findall(clean_act)]
+                    act_volts = _extract_volts(clean_act)
                     if not act_volts:
                         _add_issue(
                             bom_issues,
@@ -2116,7 +2206,7 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                         ),
                     )
                 clean_power = _strip_ac_mains_voltages(_strip_negated_voltages(f"{part_number} {item}"))
-                volts_found = [float(v) for v in _VOLT_RE.findall(clean_power)]
+                volts_found = _extract_volts(clean_power)
                 amps_found = _extract_output_amps(clean_power)
                 row_bad = False
                 if is_passive_power_acc:
@@ -2202,7 +2292,7 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                     and _is_passive_usb_data_cable(item, part_number)
                 )
                 clean_other = _strip_ac_mains_voltages(_strip_negated_voltages(combined_other))
-                other_volts = [float(v) for v in _VOLT_RE.findall(clean_other)]
+                other_volts = _extract_volts(clean_other)
                 if not is_usb_data_cable and any(
                     not (
                         math.isclose(v, 5.0, abs_tol=0.25)

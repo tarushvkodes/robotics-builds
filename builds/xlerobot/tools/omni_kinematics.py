@@ -65,10 +65,13 @@ def _safe_repr(
     if _seen is None:
         _seen = set()
     if isinstance(value, int) and not isinstance(value, bool):
-        bits = int.bit_length(value)
-        if bits > 1024:
-            digits = int(bits * 0.30103) + 1
-            return f"<int (~{digits} digits)>"
+        try:
+            bits = int.bit_length(value)
+            if bits > 1024:
+                digits = int(bits * 0.30103) + 1
+                return f"<int (~{digits} digits)>"
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
     if isinstance(value, Fraction):
         try:
             return (
@@ -812,7 +815,7 @@ def estimate_power_budget(
     if isinstance(profile, str):
         if profile not in POWER_PROFILES:
             valid = ", ".join(sorted(POWER_PROFILES))
-            raise ValueError(f"Unknown power profile '{profile}'. Valid profiles: {valid}.")
+            raise ValueError(f"Unknown power profile {_safe_repr(profile)}. Valid profiles: {valid}.")
         prof = POWER_PROFILES[profile]
     elif isinstance(profile, PowerProfile):
         prof = profile

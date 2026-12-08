@@ -76,10 +76,13 @@ def _safe_repr(
     if _seen is None:
         _seen = set()
     if isinstance(value, int) and not isinstance(value, bool):
-        bits = int.bit_length(value)
-        if bits > 1024:
-            digits = int(bits * 0.30103) + 1
-            return f"<int (~{digits} digits)>"
+        try:
+            bits = int.bit_length(value)
+            if bits > 1024:
+                digits = int(bits * 0.30103) + 1
+                return f"<int (~{digits} digits)>"
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
     if isinstance(value, Fraction):
         try:
             return (
@@ -276,7 +279,23 @@ def _clip_polygon_halfplane(
 def _feasible_uv_polygon(
     p: DifferentialKinematicsParams, lateral_sign: float
 ) -> list[tuple[float, float]]:
-    """Vertices of the feasible (u = k_flex*flex, v = k_abd*signed_abd) convex polygon."""
+    """Vertices of the feasible (u = k_flex*flex, v = k_abd*signed_abd) convex polygon.
+
+    Starts from the exact 4-vertex bounded servo diamond (guaranteed inside [-150, 150]^2)
+    and clips by axis-aligned joint limits clamped against the diamond bounding box,
+    eliminating both k * limit overflow and catastrophic cancellation on wide bounds/gains.
+    """
+    s_min = p.servo_min_deg
+    s_max = p.servo_max_deg
+    mid = 0.5 * (s_min + s_max)
+    half = 0.5 * (s_max - s_min)
+    poly: list[tuple[float, float]] = [
+        (0.0, s_min),
+        (half, mid),
+        (0.0, s_max),
+        (-half, mid),
+    ]
+
     u_min = p.k_flex * p.flex_min_deg
     u_max = p.k_flex * p.flex_max_deg
     if lateral_sign > 0.0:
@@ -285,22 +304,53 @@ def _feasible_uv_polygon(
     else:
         v_min = -p.k_abd * p.abd_max_deg
         v_max = -p.k_abd * p.abd_min_deg
-    poly: list[tuple[float, float]] = [
-        (u_min, v_min),
-        (u_max, v_min),
-        (u_max, v_max),
-        (u_min, v_max),
-    ]
-    for a, b, c in (
-        (1.0, 1.0, p.servo_max_deg),
-        (-1.0, -1.0, -p.servo_min_deg),
-        (-1.0, 1.0, p.servo_max_deg),
-        (1.0, -1.0, -p.servo_min_deg),
-    ):
-        poly = _clip_polygon_halfplane(poly, a, b, c)
+
+    # Reject completely disjoint joint intervals immediately (even when products overflow to +/-inf)
+    # and skip non-binding limits strictly outside the bounded servo diamond.
+    if u_min > half + 1e-12 or u_max < -half - 1e-12 or v_min > s_max + 1e-12 or v_max < s_min - 1e-12:
+        return []
+    if u_min > -half - 1.0:
+        poly = _clip_polygon_halfplane(poly, -1.0, 0.0, -u_min)
+    if u_max < half + 1.0:
+        poly = _clip_polygon_halfplane(poly, 1.0, 0.0, u_max)
+    if v_min > s_min - 1.0:
+        poly = _clip_polygon_halfplane(poly, 0.0, -1.0, -v_min)
+    if v_max < s_max + 1.0:
+        poly = _clip_polygon_halfplane(poly, 0.0, 1.0, v_max)
     if not all(math.isfinite(u) and math.isfinite(v) for u, v in poly):
         return []
     return poly
+
+
+def _is_point_closer(
+    cand: tuple[float, float],
+    best: tuple[float, float],
+    qx_q: float,
+    qy_q: float,
+    exp_p: int,
+    exp_q: int,
+) -> bool:
+    """Return True iff ||cand - q||^2 < ||best - q||^2 without overflow or cancellation."""
+    cx_p = math.ldexp(cand[0], -exp_p)
+    cy_p = math.ldexp(cand[1], -exp_p)
+    bx_p = math.ldexp(best[0], -exp_p)
+    by_p = math.ldexp(best[1], -exp_p)
+    dx_p = cx_p - bx_p
+    dy_p = cy_p - by_p
+    if dx_p == 0.0 and dy_p == 0.0:
+        return False
+    sx_p = cx_p + bx_p
+    sy_p = cy_p + by_p
+    # Exact identity: ||c - q||^2 - ||b - q||^2 = (c - b).(c + b) - 2*(c - b).q
+    quad = dx_p * sx_p + dy_p * sy_p  # scale 2^(2 * exp_p)
+    lin = -2.0 * (dx_p * qx_q + dy_p * qy_q)  # scale 2^(exp_p + exp_q)
+    if exp_p >= exp_q:
+        diff = quad + math.ldexp(lin, exp_q - exp_p)
+        return diff < 0.0
+    diff = lin + math.ldexp(quad, exp_p - exp_q)
+    if diff != 0.0:
+        return diff < 0.0
+    return quad < 0.0
 
 
 def _project_pose_to_polygon(
@@ -318,41 +368,48 @@ def _project_pose_to_polygon(
         raise ValueError("Feasible joint polygon coordinates overflowed finite IEEE-754 float.")
     if len(joint_poly) == 1:
         return joint_poly[0]
-    scale = max(
-        abs(flex_deg),
-        abs(abd_deg),
-        *(max(abs(x), abs(y)) for x, y in joint_poly),
-    )
-    if scale == 0.0:
+    poly_scale = max(max(abs(x), abs(y)) for x, y in joint_poly)
+    target_scale = max(abs(flex_deg), abs(abd_deg))
+    if poly_scale == 0.0:
         return joint_poly[0]
-    # Bit-exact power-of-2 scaling prevents OverflowError on squared distances for extreme gains/limits.
-    _, exp = math.frexp(scale)
-    fx = math.ldexp(flex_deg, -exp)
-    fy = math.ldexp(abd_deg, -exp)
-    scaled_poly = [(math.ldexp(x, -exp), math.ldexp(y, -exp)) for x, y in joint_poly]
+    _, exp_p = math.frexp(poly_scale)
+    _, exp_q = math.frexp(target_scale) if target_scale > 0.0 else (0.0, exp_p)
+    qx_q = math.ldexp(flex_deg, -exp_q) if target_scale > 0.0 else 0.0
+    qy_q = math.ldexp(abd_deg, -exp_q) if target_scale > 0.0 else 0.0
+    shift = exp_q - exp_p
+    scaled_poly = [(math.ldexp(x, -exp_p), math.ldexp(y, -exp_p)) for x, y in joint_poly]
+
     best_pt = joint_poly[0]
-    best_dist = math.inf
     n = len(joint_poly)
     for i in range(n):
         x1, y1 = joint_poly[i]
         x2, y2 = joint_poly[(i + 1) % n]
+        if _is_point_closer((x1, y1), best_pt, qx_q, qy_q, exp_p, exp_q):
+            best_pt = (x1, y1)
         sx1, sy1 = scaled_poly[i]
         sx2, sy2 = scaled_poly[(i + 1) % n]
         dx, dy = sx2 - sx1, sy2 - sy1
         edge_len = math.hypot(dx, dy)
-        if not math.isfinite(edge_len) or edge_len <= 1e-15:
-            scx, scy = sx1, sy1
-            cx, cy = x1, y1
+        if not math.isfinite(edge_len) or edge_len <= 0.0:
+            continue
+        ux, uy = dx / edge_len, dy / edge_len
+        q_dot_u = qx_q * ux + qy_q * uy
+        p1_dot_u = sx1 * ux + sy1 * uy
+        if shift >= 0:
+            try:
+                proj_num = math.ldexp(q_dot_u, shift) - p1_dot_u
+                t = max(0.0, min(1.0, proj_num / edge_len))
+            except OverflowError:
+                t = 1.0 if q_dot_u > 0.0 else 0.0
         else:
-            ux, uy = dx / edge_len, dy / edge_len
-            t = max(0.0, min(1.0, ((fx - sx1) * ux + (fy - sy1) * uy) / edge_len))
-            scx, scy = sx1 + t * dx, sy1 + t * dy
-            cx = (1.0 - t) * x1 + t * x2
-            cy = (1.0 - t) * y1 + t * y2
-        dist = math.hypot(scx - fx, scy - fy)
-        if math.isfinite(dist) and dist < best_dist:
-            best_dist = dist
-            best_pt = (cx, cy)
+            proj_num = math.ldexp(q_dot_u, shift) - p1_dot_u
+            t = max(0.0, min(1.0, proj_num / edge_len))
+        if 0.0 < t < 1.0:
+            cand = ((1.0 - t) * x1 + t * x2, (1.0 - t) * y1 + t * y2)
+            if math.isfinite(cand[0]) and math.isfinite(cand[1]) and _is_point_closer(
+                cand, best_pt, qx_q, qy_q, exp_p, exp_q
+            ):
+                best_pt = cand
     if not (math.isfinite(best_pt[0]) and math.isfinite(best_pt[1])):
         raise ValueError("Projected finger pose overflowed finite IEEE-754 float.")
     return best_pt
@@ -493,10 +550,10 @@ def validate_supply_voltage(voltage_v: float) -> float:
 
 def _safe_int_str(value: int) -> str:
     """Format arbitrary-size ints safely without hitting Python's 4300-digit int-to-str limit."""
-    bits = int.bit_length(value)
-    if bits > 64:
-        return f"<int({bits} bits)>"
     try:
+        bits = int.bit_length(value)
+        if bits > 64:
+            return f"<int({bits} bits)>"
         return str(value)
     except Exception:  # noqa: BLE001
         return f"<{type(value).__name__}>"
@@ -684,15 +741,19 @@ def finger_to_servos(
 
     servo_a = (p.k_flex * flex_deg) + (p.k_abd * signed_abd)
     servo_b = -(p.k_flex * flex_deg) + (p.k_abd * signed_abd)
-    if not (math.isfinite(servo_a) and math.isfinite(servo_b)):
+    if not clamp and not (math.isfinite(servo_a) and math.isfinite(servo_b)):
         raise ValueError(
             f"Differential kinematics overflowed to non-finite servo angles for "
             f"flex_deg={_safe_repr(flex_deg)}, abd_deg={_safe_repr(abd_deg)}."
         )
 
     if clamp:
-        a_c, c_a = _clamp(servo_a, p.servo_min_deg, p.servo_max_deg)
-        b_c, c_b = _clamp(servo_b, p.servo_min_deg, p.servo_max_deg)
+        if not (math.isfinite(servo_a) and math.isfinite(servo_b)):
+            c_a = c_b = True
+            a_c = b_c = 0.0
+        else:
+            a_c, c_a = _clamp(servo_a, p.servo_min_deg, p.servo_max_deg)
+            b_c, c_b = _clamp(servo_b, p.servo_min_deg, p.servo_max_deg)
         if c_a or c_b:
             clamped = True
             proj_flex, proj_abd = _project_pose_to_polygon(flex_deg, abd_deg, p, lateral_sign)

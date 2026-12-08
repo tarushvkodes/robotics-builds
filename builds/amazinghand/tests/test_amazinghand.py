@@ -1126,5 +1126,61 @@ def test_r10_project_pose_extreme_params_and_raising_subclasses() -> None:
     assert hb._safe_repr(_BadDict({1: 2})) == "<_BadDict>"
 
 
+def test_r11_bounded_servo_diamond_prevents_cancellation_and_wide_limit_overflow() -> None:
+    from ..tools import so101_hand_bridge as hb
+
+    # NEON-R10-4 #1: wide +/-1e20 limits preserve full positive flexion travel
+    p_wide = DifferentialKinematicsParams(flex_min_deg=-1e20, flex_max_deg=1e20)
+    r_wide = finger_to_servos(120.0, 0.0, params=p_wide, clamp=True)
+    assert r_wide.clamped is True
+    assert r_wide.servo_a_deg == pytest.approx(105.0, abs=1e-9)
+    assert r_wide.servo_b_deg == pytest.approx(-105.0, abs=1e-9)
+
+    # NEON-R10-4 #2: flex_max=1e18 produces zero phantom out-of-window polygon vertices
+    p_1e18 = DifferentialKinematicsParams(k_flex=1.0, flex_min_deg=0.0, flex_max_deg=1e18)
+    poly_1e18 = hb._feasible_uv_polygon(p_1e18, 1.0)
+    assert len(poly_1e18) == 5
+    for u, v in poly_1e18:
+        assert -105.0 - 1e-9 <= u + v <= 105.0 + 1e-9
+        assert -105.0 - 1e-9 <= -u + v <= 105.0 + 1e-9
+
+    # NEON-R10-4 #3: anisotropic high-gain k_flex=1e17 keeps full (105, -85) travel
+    p_aniso = DifferentialKinematicsParams(k_flex=1e17, flex_min_deg=0.0, flex_max_deg=90.0)
+    r_aniso = finger_to_servos(45.0, 10.0, params=p_aniso, clamp=True)
+    assert r_aniso.clamped is True
+    assert r_aniso.servo_a_deg == pytest.approx(105.0, abs=1e-9)
+    assert r_aniso.servo_b_deg == pytest.approx(-85.0, abs=1e-9)
+
+    # NEON-R10-4 #4 & CARBON-R10-6: wide +/-1e308 limits & high gain k_flex=1e200 construct and clamp cleanly
+    p_308 = DifferentialKinematicsParams(
+        k_flex=1.0,
+        k_abd=1.0,
+        flex_min_deg=-1e308,
+        flex_max_deg=1e308,
+        abd_min_deg=-1e308,
+        abd_max_deg=1e308,
+    )
+    r_308_0 = finger_to_servos(0.0, 0.0, params=p_308, clamp=True)
+    assert r_308_0 == hb.ServoPairAngles(0.0, 0.0, clamped=False)
+    r_308_x = finger_to_servos(1e308, 0.0, params=p_308, clamp=True)
+    assert r_308_x.servo_a_deg == pytest.approx(105.0, abs=1e-9)
+    assert r_308_x.servo_b_deg == pytest.approx(-105.0, abs=1e-9)
+    r_308_diag = finger_to_servos(1e308, 1e308, params=p_308, clamp=True)
+    assert r_308_diag.servo_a_deg == pytest.approx(105.0, abs=1e-9)
+    assert r_308_diag.servo_b_deg == pytest.approx(0.0, abs=1e-9)
+
+    p_gain = DifferentialKinematicsParams(
+        k_flex=1e200,
+        k_abd=1.0,
+        flex_min_deg=-1e200,
+        flex_max_deg=1e200,
+    )
+    r_gain = finger_to_servos(1e200, 0.0, params=p_gain, clamp=True)
+    assert r_gain.clamped is True
+    assert r_gain.servo_a_deg == pytest.approx(105.0, abs=1e-9)
+    assert r_gain.servo_b_deg == pytest.approx(-105.0, abs=1e-9)
+
+
+
 
 

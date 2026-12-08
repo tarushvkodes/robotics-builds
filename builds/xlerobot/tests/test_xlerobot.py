@@ -1053,6 +1053,22 @@ def test_r10_raising_numeric_and_container_subclasses_never_escape() -> None:
     with pytest.raises(TypeError, match="<_BadDict>"):
         OmniBaseGeometry(wheel_radius_m=_BadDict({1: 2}))  # type: ignore[arg-type]
 
+    # NEON-R10-6: raising str subclass & Mock(spec=str) never escape estimate_power_budget
+    from unittest.mock import Mock
+
+    class _BadStr(str):
+        def __str__(self) -> str:
+            raise RuntimeError("boom badstr str")
+
+        def __repr__(self) -> str:
+            raise RuntimeError("boom badstr repr")
+
+    with pytest.raises(ValueError, match="<_BadStr>"):
+        estimate_power_budget(_BadStr("turbo"))
+    with pytest.raises(ValueError, match="<Mock"):
+        estimate_power_budget(Mock(spec=str))  # type: ignore[arg-type]
+
+
 
 
 

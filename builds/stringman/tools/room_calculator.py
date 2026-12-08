@@ -93,10 +93,13 @@ def _safe_repr(
     if _seen is None:
         _seen = set()
     if isinstance(value, int) and not isinstance(value, bool):
-        bits = int.bit_length(value)
-        if bits > 1024:
-            digits = int(bits * 0.30103) + 1
-            return f"<int (~{digits} digits)>"
+        try:
+            bits = int.bit_length(value)
+            if bits > 1024:
+                digits = int(bits * 0.30103) + 1
+                return f"<int (~{digits} digits)>"
+        except Exception:  # noqa: BLE001
+            return f"<{type(value).__name__}>"
     if isinstance(value, Fraction):
         try:
             return (

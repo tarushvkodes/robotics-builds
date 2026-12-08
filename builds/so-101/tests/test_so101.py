@@ -3001,6 +3001,194 @@ def test_r10_head_noun_first_servo_detection_and_ws25514_bundles(tmp_path: Path)
         assert "WRONG_PSU_VOLTAGE" not in codes, (item, codes)
 
 
+def test_r11_decimal_comma_psu_cli_peak_fuse_or_guard_and_ac_mains(tmp_path: Path) -> None:
+    # OPUS-R10-1: EU decimal-comma / middle-dot voltages and currents never pass as 5V/5A
+    for idx, (item, exp_code) in enumerate(
+        (
+            ("12,5V 5A DC Power Supply", "WRONG_PSU_VOLTAGE"),
+            ("13,5V 6A DC Power Supply", "WRONG_PSU_VOLTAGE"),
+            ("7,5V 5A DC Power Supply", "WRONG_PSU_VOLTAGE"),
+            ("4,5V 5A DC Power Supply", "WRONG_PSU_VOLTAGE"),
+            ("Netzteil 7,5V 5A", "WRONG_PSU_VOLTAGE"),
+            ("5V 2,5A DC Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 0,5A DC Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 4,5A DC Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2,5 A DC Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2\u00b75A DC Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2,500A DC Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2,500mA DC Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            # OPUS-R10-2: unpunctuated "<cont>A Peak <peak>A" keeps continuous rating
+            ("5V 4A Peak 6A DC Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 4A peak current 6A DC Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 4A surge 6A DC Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            ("Output 5V 3A Peak 8A Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 6A peak 4A continuous DC Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            # CARBON-R10-3: unrated 5V bricks citing fuse/transient/DC-jack amps stay rejected
+            ("5V DC Power Supply (fused at 5A)", "MISSING_PSU_CURRENT"),
+            ("5V DC Power Supply (5A fused)", "MISSING_PSU_CURRENT"),
+            ("5V DC Power Supply (transient 5A)", "MISSING_PSU_CURRENT"),
+            ("5V DC Power Supply (5A DC jack)", "MISSING_PSU_CURRENT"),
+            ("5V DC Power Supply (jack rated 5A)", "MISSING_PSU_CURRENT"),
+            # NEON-R10-1: OR|NOR continuations never strip live positive 12V rails
+            ("5V 5A PSU (NOT 24V or 12V 5A dual-rail)", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A PSU (NOT 24V or 12V 5A output)", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A PSU (NOT 24V or 12V 5A charger)", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A PSU (NOT 24V or 12V 5A barrel)", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A PSU (NOT 24V or 12V selectable)", "WRONG_PSU_VOLTAGE"),
+        )
+    ):
+        rows = _load_repo_bom_rows()
+        rows[4][2] = item
+        rows[4][3] = "PSU-GENERIC"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r11_psu_bad_{idx}.csv", rows))
+        assert not rep.ok, (item, rep.issues)
+        assert exp_code in {i.code for i in rep.issues}, (item, exp_code, rep.issues)
+
+    # OPUS-R10-1 CLI-level --bom test asserting exit code 1 on "12,5V 5A" and "5V 2,5A"
+    for idx, bad_cli_item in enumerate(
+        ("12,5V 5A DC Power Supply", "5V 2,5A DC Power Supply")
+    ):
+        rows = _load_repo_bom_rows()
+        rows[4][2] = bad_cli_item
+        rows[4][3] = "PSU-GENERIC"
+        bom_file = _write_bom_csv(tmp_path / f"r11_cli_bad_{idx}.csv", rows)
+        proc = subprocess.run(
+            [sys.executable, str(VERIFY_SERVOS_PATH), "--bom", str(bom_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1, (bad_cli_item, proc.returncode, proc.stdout, proc.stderr)
+
+    # NEON-R10-2 / CARBON-R10-3 / OPUS-R10-1: legitimate 5V >=5A supplies & comma-separated specs pass
+    for idx, (ok_item, pn) in enumerate(
+        (
+            ("5V, 5A DC Power Supply", "PSU-GENERIC"),
+            ("5V,5A DC Power Supply", "PSU-GENERIC"),
+            ("5V 5,0A DC Power Supply", "PSU-GENERIC"),
+            ("5V 5,000mA DC Power Supply", "PSU-GENERIC"),
+            ("Mean Well LRS-50-5 5V 10A Power Supply (100-240VAC 50-60Hz 0.95A)", "LRS-50-5"),
+            ("5V 5A DC Power Supply (AC 100-240V 50-60Hz 1.5A)", "PSU-5V5A"),
+            ("5V 5A DC Power Supply (input current: 1.5A)", "PSU-5V5A"),
+            ("5V 5A DC Power Supply (fuse rating: 2A)", "PSU-5V5A"),
+            ("5V 5A DC Power Supply (3.15A T-fuse)", "PSU-5V5A"),
+            ("5V 5A DC Power Supply (Input: 100-240V~ 50/60Hz 1.2A)", "PSU-5V"),
+            ("5V 5A DC Power Supply (100-240VAC, 50-60Hz, 1.2A)", "PSU-5V"),
+            ("5V 5A DC Power Supply (AC 100-240V 50/60Hz 0.8A-1.5A)", "PSU-5V"),
+            ("5V 5A DC Power Supply (AC 100-240V 50-60Hz 0.8-1.5A)", "PSU-5V"),
+        )
+    ):
+        rows = _load_repo_bom_rows()
+        rows[4][2] = ok_item
+        rows[4][3] = pn
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r11_psu_ok_{idx}.csv", rows))
+        assert rep.ok, (ok_item, pn, rep.issues)
+
+
+def test_r11_usbc_pd_chip_leading_dot_lengths_vendor_skus_and_ws25514_kits(
+    tmp_path: Path,
+) -> None:
+    # NEON-R10-1 / CARBON-R10-1: active PD chip cables, leading-dot/comma stubs, and trigger SKUs fail
+    for idx, (bad_item, pn) in enumerate(
+        (
+            ("USB-C Data Cable 20V 5A 1m (PD Chip)", "USBC-20V-1M"),
+            ("USB-C Data Cable 20V 5A 1m (PD Fast Charge Chip)", "USBC-20V-1M"),
+            ("USB-C to USB-C Data Cable 20V 5A 1m PD Chip", "USBC-PD-20V"),
+            ("USB-C Data Cable 20V (.55cm)", "USBC-20V"),
+            ("USB-C Data Cable 20V (,55cm)", "USBC-20V"),
+            ("USB-C Data Cable 20V (.5mm)", "USBC-20V"),
+            ("USB-C Data Cable 20V (.04m)", "USBC-20V"),
+            ("USB-C Data Cable 20V (.0055m)", "USBC-20V"),
+            ("USB-C Data Cable 20V (.2in)", "USBC-20V"),
+            ("USB-C Data Cable 20V (.05ft)", "USBC-20V"),
+            ("USB-C Data Cable 20V 5A 1m", "PD-TRIG-20V"),
+            ("USB-C Data Cable 20V 5A 1m", "USBC-5521-20V"),
+            ("USB-C Data Cable 20V 5A 1m", "CH340-USBC"),
+            ("USB-C Data Cable 20V 5A 1m", "ZY12PDN"),
+        )
+    ):
+        assert not vs._is_passive_usb_data_cable(bad_item, pn), (bad_item, pn)
+        rows = _load_repo_bom_rows()
+        for row in rows:
+            if row[0] == "SO101-WIR-01":
+                row[2] = bad_item
+                row[3] = pn
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r11_usbc_bad_{idx}.csv", rows))
+        assert not rep.ok, (bad_item, pn, rep.issues)
+        assert "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (bad_item, pn, rep.issues)
+
+    # NEON-R10-2 / CARBON-R10-1 / OPUS-R10-3: valid branded/SKU passive USB-C data cables & EU lengths pass
+    for idx, (good_item, pn) in enumerate(
+        (
+            ("USB-C to USB-C Data Cable 100W 20V 5A 1m", "ANKER-A8553"),
+            ("USB-C to USB-C Data Cable 100W 20V 5A 1m", "UGREEN-US316"),
+            ("USB-C Right-Angle Data Cable 20V 5A 1m", "USBC-RA-1M"),
+            ("USB-C Data Cable 20V 5A 1m (gold plated connectors)", "USBC-20V-1M"),
+            ("USB-C Data Cable 20V 5A 1m (E-Marker Chip)", "USBC-20V-1M"),
+            ("USB-C Data Cable 20V (0,5m)", "USBC-20V"),
+            ("USB-C to USB-C Data Cable (20V 3A, 1 m)", "ANKER-A8432"),
+            ("USB-C to USB-C 2.0 Data Cable 60W 20V 3A 1m", "UGREEN-US287"),
+            ("USB4 240W 48V 5A Data Cable 1m", "UGREEN-90440"),
+            ("Anker USB-C to USB-C Data Cable 100W 20V 1 m", "A8552"),
+            ("UGREEN USB-C 2.0 Data Cable 60W 20V 1 m", "UGREEN-10306"),
+            ("Anker USB-C Data Cable 5V 3A 1 m", "A8552"),
+            ("USB-C 2.0 Data Cable 20V right angle 1 m", "USBC-RA-1M"),
+        )
+    ):
+        assert vs._is_passive_usb_data_cable(good_item, pn), (good_item, pn)
+        rows = _load_repo_bom_rows()
+        for row in rows:
+            if row[0] == "SO101-WIR-01":
+                row[2] = good_item
+                row[3] = pn
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r11_usbc_ok_{idx}.csv", rows))
+        assert rep.ok, (good_item, pn, rep.issues)
+
+    # CARBON-R10-2: WS-25514 + servo kits joined by ;, -, (...), [...], or 'and' enter actuator validation
+    for idx, kit_item in enumerate(
+        (
+            "Waveshare Bus Servo Adapter (A); STS3215-C013 Servo Kit",
+            "Waveshare Bus Servo Adapter (A) - 6x STS3215 Servo Kit",
+            "Waveshare Bus Servo Adapter (A) (6x STS3215-C001 Servo Kit)",
+            "Waveshare Bus Servo Adapter (A) [6x STS3215-C001 Servo Kit]",
+            "Waveshare Bus Servo Adapter (A) and 6x SCS0009 Servo Kit",
+        )
+    ):
+        assert not vs._is_driver_board_row(kit_item, "WS-25514"), kit_item
+        assert vs._is_servo_row(kit_item, "WS-25514"), kit_item
+        rows = _load_repo_bom_rows() + [
+            [
+                f"SO101-R11-KIT-{idx}",
+                "electronics",
+                kit_item,
+                "WS-25514",
+                "1",
+                "89.99",
+                "89.99",
+                "Shop",
+                "https://example.com/kit",
+                "5",
+                "not_ordered",
+                "",
+                "R11 WS-25514 bundle regression",
+            ]
+        ]
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r11_kit_{idx}.csv", rows))
+        assert not rep.ok, (kit_item, rep.issues)
+        assert "MISCATEGORIZED_ROW" in {i.code for i in rep.issues}, (kit_item, rep.issues)
+
+    # Negative controls: pure compatibility phrases stay non-actuator accessories
+    for compat_item, pn in (
+        ("Aluminum Horn (for STS3215-C001)", "HORN-C001"),
+        ("Metal Bracket - for STS3215", "BRK-3215"),
+        ("Bracket (compatible with STS3215)", "BRK-3215"),
+        ("Bracket (fits STS3215)", "BRK-3215"),
+        ("Metal Bracket for STS3215 and SCS0009", "BRK-DUAL"),
+    ):
+        assert not vs._is_servo_row(compat_item, pn), (compat_item, pn)
+
+
+
 
 
 

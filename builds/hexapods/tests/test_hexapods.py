@@ -2023,6 +2023,56 @@ def test_r10_extreme_scale_convex_hull_stability_margin_clip_and_torque_overflow
         hs.static_joint_torques(leg0, hs.JointAngles(0.0, -0.2, -1.0), 1.5e308)
 
 
+def test_r11_stability_margin_far_edge_overflow_scale_gap_and_badstr_gait() -> None:
+    from unittest.mock import Mock
+
+    # NEON-R10-5 & CARBON-R10-5: positive ldexp overflow on far non-binding edges never returns NaN
+    tri_n = [(-1.5e308, 1.5e308), (1.5e308, 1.5e308), (0.0, -1.5e308)]
+    m_int = hs.stability_margin(tri_n, (0.0, -1.4e308))
+    assert math.isfinite(m_int) and m_int == pytest.approx(1e307 / math.sqrt(5.0), rel=1e-9)
+
+    m_ext = hs.stability_margin(tri_n, (0.0, -1.55e308))
+    assert math.isfinite(m_ext) and m_ext == pytest.approx(-5e306 / math.sqrt(5.0), rel=1e-9)
+
+    m_far = hs.stability_margin(
+        [(1e308, 1e308), (1e308, 0.9e308), (0.9e308, 1e308)], (-1e308, -1e308)
+    )
+    assert m_far == -math.inf
+
+    m_c_int = hs.stability_margin(
+        [(-1.5e308, -1.5e308), (1.5e308, -1.5e308), (-1.5e308, 1.5e308)],
+        (-1.4e308, -1.4e308),
+    )
+    assert math.isfinite(m_c_int) and m_c_int == pytest.approx(1e307, rel=1e-9)
+
+    # CARBON-R10-5: tiny/subnormal hull with huge CoM returns exact finite negative distance (not NaN)
+    m_tiny = hs.stability_margin([(0.0, 0.0), (1e-20, 0.0), (0.0, 1e-20)], (1e308, 0.0))
+    assert math.isfinite(m_tiny) and m_tiny == pytest.approx(-1e308 / math.sqrt(2.0), rel=1e-9)
+
+    m_sub = hs.stability_margin([(0.0, 0.0), (1e-320, 0.0), (0.0, 1e-320)], (-1e308, 0.0))
+    assert math.isfinite(m_sub) and m_sub == pytest.approx(-1e308, rel=1e-9)
+
+    # NEON-R10-6: raising str subclass & Mock(spec=str) never escape simulate_gait via raw KeyError
+    class _BadStr(str):
+        def __str__(self) -> str:
+            raise RuntimeError("boom badstr str")
+
+        def __repr__(self) -> str:
+            raise RuntimeError("boom badstr repr")
+
+    with pytest.raises(ValueError, match="<_BadStr>"):
+        hs.simulate_gait(hs.default_hexapod(), _BadStr("gallop"))
+    with pytest.raises(ValueError, match="<Mock"):
+        hs.simulate_gait(hs.default_hexapod(), Mock(spec=str))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="gait must be"):
+        hs.simulate_gait(hs.default_hexapod(), 123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        hs.Rail(_BadStr("bad_rail"), "src", 6.0, continuous_a=10.0, burst_a=5.0)
+    with pytest.raises(ValueError):
+        hs.GpioLoad(_BadStr("D2"), "led")
+
+
+
 
 
 

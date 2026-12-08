@@ -1254,4 +1254,102 @@ def test_r10_em_dash_degree_spatial_modifiers_and_contrast_angle_isolation(
     assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
 
 
+@pytest.mark.parametrize(
+    ("cmd", "expected_intent", "expected_angle", "expected_pan", "expected_tilt"),
+    [
+        # NEON-R10-3 & CARBON-R10-4: preserved ° angles, "by" angles, bare angle-dir, em-dash, contrasts
+        ("look 20\u00b0 left", rocky_brain.Intent.LOOK_LEFT, 20.0, -20.0, 0.0),
+        ("Look 30\u00b0 left", rocky_brain.Intent.LOOK_LEFT, 30.0, -30.0, 0.0),
+        ("turn 30\u00b0 right", rocky_brain.Intent.LOOK_RIGHT, 30.0, 30.0, 0.0),
+        ("Turn 20\u00b0 right", rocky_brain.Intent.LOOK_RIGHT, 20.0, 20.0, 0.0),
+        ("tilt 15\u00b0 up", rocky_brain.Intent.LOOK_UP, 15.0, 0.0, 15.0),
+        ("look left by 20\u00b0", rocky_brain.Intent.LOOK_LEFT, 20.0, -20.0, 0.0),
+        ("look left by 20", rocky_brain.Intent.LOOK_LEFT, 20.0, -20.0, 0.0),
+        ("look-left by 20\u00b0", rocky_brain.Intent.LOOK_LEFT, 20.0, -20.0, 0.0),
+        ("20\u00b0 left", rocky_brain.Intent.LOOK_LEFT, 20.0, -20.0, 0.0),
+        ("Look\u2014right now, down", rocky_brain.Intent.LOOK_DOWN, None, 0.0, -20.0),
+        ("Glance\u2014right now, up", rocky_brain.Intent.LOOK_UP, None, 0.0, 25.0),
+        ("Rocky\u2014right now, look left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("Look not at the right, look left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("Look left, not toward the right 15", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        # OPUS-R10-5: malformed multi-dot angle ignored & explicit self-corrections take final direction
+        ("look left 15.5.5 degrees", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("look left \u2014 no, right", rocky_brain.Intent.LOOK_RIGHT, None, 45.0, 0.0),
+        ("look left, no wait, right", rocky_brain.Intent.LOOK_RIGHT, None, 45.0, 0.0),
+    ],
+)
+def test_r11_degree_by_em_dash_contrast_and_self_correction_commands(
+    cmd: str,
+    expected_intent: Any,
+    expected_angle: float | None,
+    expected_pan: float,
+    expected_tilt: float,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(cmd)
+    assert parsed.intent == expected_intent, (cmd, parsed)
+    assert parsed.requested_angle_deg == expected_angle, (cmd, parsed)
+    frame = rocky_brain.RockyBrain().handle_command(cmd)
+    assert frame.intent == expected_intent.value, (cmd, frame)
+    assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (cmd, frame)
+    assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        # NEON-R10-3 & OPUS-R10-4: ambient/conversational speech never wakes or sleeps Rocky
+        "I need to wake up early tomorrow",
+        "In the wake of the storm",
+        "I have to get up early on Mondays",
+        "Did you sleep well last night?",
+        "The data center went down",
+        "I hurt my left side at the gym",
+        "The pain is on my right side",
+        "I'll wake you at noon",
+        "the baby might wake",
+        "good morning everyone, welcome to the podcast",
+        "time to get up and go to work",
+        "I had a good sleep",
+        "my laptop keeps going to sleep mode",
+        "the stock market will center on tech",
+        "we need to reset pose estimation in the paper",
+        "my morning wake up time",
+        "the wake up song was loud",
+        "system power down button",
+        "wake up now, the meeting started",
+        "the sleep button is broken",
+        "did you sleep well",
+        # OPUS-R10-5 & CARBON-R10-4: narrative directional clauses & hyphenated right-now stay UNKNOWN
+        "Look at the left menu to export the PDF",
+        "Turn the left knob",
+        "look, I left my keys at home",
+        "face it, you were right",
+        "look who's up",
+        "look what I picked up",
+        "look left, it's 90 degrees outside",
+        "look right-now",
+    ],
+)
+def test_r11_anchored_wake_sleep_and_directional_discourse_reject_ambient_speech(
+    phrase: str,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(phrase)
+    assert parsed.intent == rocky_brain.Intent.UNKNOWN, (phrase, parsed)
+
+    awake = rocky_brain.RockyBrain()
+    af = awake.handle_command(phrase)
+    assert af.intent == rocky_brain.Intent.UNKNOWN.value, (phrase, af)
+    assert af.state == rocky_brain.EyeState.THINKING.value, (phrase, af)
+    assert af.pan_deg == 0.0 and af.tilt_deg == 0.0, (phrase, af)
+
+    for allow_wake in (False, True):
+        sleeper = rocky_brain.RockyBrain(allow_wake_on_command=allow_wake)
+        sleeper.handle_command("go to sleep")
+        sf = sleeper.handle_command(phrase)
+        assert sf.state == rocky_brain.EyeState.SLEEPING.value, (phrase, allow_wake, sf)
+        assert sf.sleeping_gated is True, (phrase, allow_wake, sf)
+        assert sf.tilt_deg == -20.0 and sf.pan_deg == 0.0, (phrase, allow_wake, sf)
+
+
+
 
