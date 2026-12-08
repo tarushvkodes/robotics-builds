@@ -30,6 +30,8 @@ import validate_repo as vr
 USERS = "/" + "Users" + "/"
 HOME = "/" + "home" + "/"
 FOLDERS = "/" + "var" + "/" + "folders" + "/"
+WIN_USERS_BS = "C:" + "\\" + "Users" + "\\"
+WIN_USERS_FS = "C:" + "/" + "Users" + "/"
 FILE_URL = "file" + ":" + "///"
 
 TODAY = date(2026, 12, 8)
@@ -546,7 +548,7 @@ def test_markdown_anchors_number_duplicates_and_skip_code() -> None:
 
 
 def test_leak_needles() -> None:
-    assert vr.LEAK_NEEDLES == (USERS, HOME, FOLDERS)
+    assert vr.LEAK_NEEDLES == (WIN_USERS_BS, WIN_USERS_FS, USERS, HOME, FOLDERS)
     assert vr.FILE_URL == FILE_URL
 
 
@@ -557,6 +559,9 @@ def test_leak_needles() -> None:
         ("cd " + HOME + "pi/robot", HOME),
         ("temp dir /private" + FOLDERS + "xy/T/", FOLDERS),
         ("open " + FILE_URL + "tmp/page.html", FILE_URL),
+        ("path " + WIN_USERS_BS + "alice\\robot", WIN_USERS_BS),
+        ("path " + WIN_USERS_FS + "alice/robot", WIN_USERS_FS),
+        ("[link](https://example.com) and " + USERS + "alice/file.txt", USERS),
     ],
 )
 def test_leak_in_flags_local_paths(line: str, needle: str) -> None:
@@ -1179,3 +1184,118 @@ def test_live_license_and_ci_workflow() -> None:
     assert actions
     for action in actions:
         assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", action), action
+
+
+def test_hardened_schema_refs_prices_planner_and_dashboard(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # qty == 0 rejected in parse_bom
+    rows, issues = parse(tmp_path, bom_text(make_row(qty="0", unit_usd="4.50", line_usd="0.00")))
+    assert rows == []
+    assert any("qty must be positive" in i.message for i in issues)
+
+    # resolve_ref rejects bogus suffixes like so101-only and stringman_v2
+    assert bs.resolve_ref("so101", ["so-101"]) == "so-101"
+    assert bs.resolve_ref("rocky", ["rocky-desk"]) == "rocky-desk"
+    assert bs.resolve_ref("so101-only", ["so-101"]) is None
+    assert bs.resolve_ref("stringman_v2", ["stringman"]) is None
+    assert bs.resolve_ref("amazinghand_pair", ["amazinghand"]) is None
+
+    # Validator errors on self-ref shared_with, carry-over PN mismatch, and cross-BOM price conflict
+    write_bom(
+        tmp_path,
+        "alpha",
+        make_row(id="A01", part_number="SHARED-1", qty="1", unit_usd="10.00", line_usd="10.00"),
+        make_row(
+            id="A02",
+            part_number="SELF-1",
+            qty="1",
+            unit_usd="5.00",
+            line_usd="5.00",
+            shared_with="alpha",
+        ),
+    )
+    write_bom(
+        tmp_path,
+        "beta",
+        make_row(id="B01", part_number="SHARED-1", qty="1", unit_usd="12.00", line_usd="12.00"),
+        make_row(
+            **(
+                CARRY
+                | {
+                    "id": "B02",
+                    "item": "Different part on same URL",
+                    "part_number": "WRONG-PN",
+                    "url": "https://example.com/cable",
+                }
+            )
+        ),
+    )
+    report = relaxed(tmp_path)
+    assert not report.ok
+    assert "shared_with references its own build 'alpha'" in messages(report, "refs")
+    assert "cross-BOM unit_usd conflict on SHARED1" in messages(report, "price")
+
+    # MG996R voltage range (4.8-7.2 V) merges with spare MG996R row
+    r1, _ = parse(
+        tmp_path,
+        bom_text(
+            make_row(
+                id="H01",
+                category="actuators",
+                item="MG996R Servo (180 deg, 4.8-7.2 V)",
+                part_number="MG996R",
+                qty="18",
+                unit_usd="6.50",
+                line_usd="117.00",
+                trap_warning="Check stall current",
+            ),
+            make_row(
+                id="H02",
+                category="actuators",
+                item="MG996R Spare Servos",
+                part_number="MG996R",
+                qty="2",
+                unit_usd="6.50",
+                line_usd="13.00",
+                trap_warning="Same batch",
+            ),
+        ),
+    )
+    assert op.cart_key(r1[0]) == "MG996R"
+    assert op.cart_key(r1[1]) == "MG996R"
+
+    # order_planner exits 2 on inverted dates and 1 on broken BOM (0 with --allow-partial)
+    assert (
+        op.main(
+            [
+                "--root",
+                str(tmp_path),
+                "--deadline",
+                "2027-01-15",
+                "--window-end",
+                "2027-01-11",
+            ]
+        )
+        == 2
+    )
+    write_bom(tmp_path, "broken", make_row(qty="3", unit_usd="4.50", line_usd="9.00"))
+    assert op.main(["--root", str(tmp_path)]) == 1
+    assert op.main(["--root", str(tmp_path), "--allow-partial"]) == 0
+    capsys.readouterr()
+
+    # Live repo order plan: 20x MG996R merged, 0 price conflicts, 0 prorated lines
+    assert op.main(["--today", "2026-12-08", "--json"]) == 0
+    live = json.loads(capsys.readouterr().out)
+    all_items = {item["key"]: item for w in live["waves"] for item in w["items"]}
+    assert all_items["MG996R"]["qty"] == "20"
+    assert all_items["STS3215-C001"]["qty"] == "14"
+    assert not any("Price conflict" in n for n in live["notes"])
+    assert not any("Prorated lines" in n for n in live["notes"])
+    assert any("Carry-over contention on so-101" in n for n in live["notes"])
+
+    # Live dashboard static fallback totals populated (no "Needs JavaScript")
+    dash = (ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+    assert "Needs JavaScript" not in dash
+    assert f'<dd id="fact-together">${Decimal(live["totals"]["cash_out_usd"]):,.2f}</dd>' in dash
+    assert f'<dd id="fact-alone">${Decimal(live["totals"]["standalone_usd"]):,.2f}</dd>' in dash

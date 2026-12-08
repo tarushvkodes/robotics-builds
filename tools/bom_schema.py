@@ -333,7 +333,7 @@ def split_refs(raw: str) -> tuple[str, ...]:
 
 
 def resolve_ref(token: str, slugs: Iterable[str]) -> str | None:
-    """Map a loose build reference ('so101', 'rocky', 'amazinghand_pair') to a slug."""
+    """Map a build reference or unambiguous prefix ('so101', 'rocky') to a slug."""
     key = slug_key(token)
     if not key:
         return None
@@ -342,7 +342,7 @@ def resolve_ref(token: str, slugs: Iterable[str]) -> str | None:
         return keyed[key]
     if len(key) < 4:
         return None
-    hits = {slug for k, slug in keyed.items() if k.startswith(key) or key.startswith(k)}
+    hits = {slug for k, slug in keyed.items() if k.startswith(key)}
     return hits.pop() if len(hits) == 1 else None
 
 
@@ -491,6 +491,9 @@ def _parse_row(
             usable = False
         elif value < 0:
             report(f"{row_id}: negative {column} {raw}", "price")
+            usable = False
+        elif column == "qty" and value <= 0:
+            report(f"{row_id}: qty must be positive, got {raw}", "schema")
             usable = False
         else:
             numbers[column] = value

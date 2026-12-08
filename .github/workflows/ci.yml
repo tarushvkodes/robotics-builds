@@ -19,10 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # LeRobot needs Python 3.12 or newer, and the SO-101 setup check enforces it.
-        # 3.14 waits on the SO-101 test that expects 60,000-deep JSON to be rejected:
-        # 3.14 parses it.
-        python-version: ["3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,7 +37,17 @@ jobs:
         run: ruff check .
 
       - name: Validate BOMs, links, pages, leaked paths and generated docs
-        run: python3 tools/validate_repo.py
+        run: |
+          python3 tools/validate_repo.py
+          python3 tools/sync_docs.py --check
+
+      - name: Check C++17 firmware header, shell script syntax and dashboard JS
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -Wpedantic -fsyntax-only -x c++-header builds/rocky-desk/firmware/rocky_eyes.h
+          bash -n builds/so-101/scripts/setup_lerobot_mac.sh
+          node -e 'const fs=require("fs"),vm=require("vm");const h=fs.readFileSync("docs/dashboard.html","utf8");const m=h.match(/<script>([\s\S]*?)<\/script>/);if(!m)process.exit(1);new vm.Script(m[1]);'
 
       - name: Test
+        env:
+          ROCKY_REQUIRE_CPP: "1"
         run: pytest

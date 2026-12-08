@@ -1,6 +1,6 @@
 # AmazingHand Bill of Materials & Sourcing Analysis
 
-> **Build Status (Honest Hardware Snapshot):** Fully priced Dec 5, 2026. **Nothing has been ordered, purchased, or physically assembled yet.** This is **Build #2** — queued directly behind the SO-101 leader/follower arms, since the hand mounts onto the SO-101 wrist and reuses its Waveshare driver board and 5 V power supply. No vendor stock guarantees are implied; verify live availability and shipping windows before checkout.
+> **Build Status (Honest Hardware Snapshot):** Fully priced Dec 5, 2026 (unified to whole-spool vendor checkout pricing). **Nothing has been ordered, purchased, or physically assembled yet.** This is **Build #3** — queued behind the SO-101 leader/follower arms (Build #1) and Stringman (Build #2), since the hand mounts onto the SO-101 wrist and sequentially reuses its Waveshare driver board and 5 V power supply. No vendor stock guarantees are implied; verify live availability and shipping windows before checkout.
 
 ---
 
@@ -14,9 +14,9 @@
 | **Actuators** | 8× Feetech `SCS0009` single-axis (`C001`) micro serial-bus servos inside palm |
 | **Target Mass** | ~400 g (no motors inside the fingers) |
 | **Arm Interface** | Community SO-ARM wrist interface onto SO-101 follower wrist (replaces stock Reachy 2 wrist) |
-| **1-Hand Self-Sourced (Carry-over)** | **$134.39** exact ([`bom.csv`](bom.csv)) |
-| **Pair Self-Sourced (Parts Basis)** | **$254.89** exact ([`bom_pair.csv`](bom_pair.csv)) |
-| **Pair Honest Cash-Out** | **$285–$305** (full TPE spool `$27.99` + 2nd PLA+ spool, +/- optional 3rd Waveshare board) |
+| **1-Hand Self-Sourced (Whole-Spool Checkout)** | **$171.82** exact ([`bom.csv`](bom.csv); **$133.49** mass-prorated parts basis) |
+| **Pair Self-Sourced (Whole-Spool Checkout)** | **$286.76** exact ([`bom_pair.csv`](bom_pair.csv); **$250.33** mass-prorated parts basis) |
+| **Pair with Simultaneous 3rd Driver Board** | **$297.36** (adds optional 3rd `WS-25514` board `$10.60`, sitting inside `$285–$305`) |
 | **Alternative Benchmark** | **$99.00** Seeed Studio complete right-hand kit (decision still open) |
 
 ---
@@ -37,9 +37,9 @@
 
 ---
 
-## 3. One-Hand Self-Sourced BOM — Exact `$134.39` (`bom.csv`)
+## 3. One-Hand Self-Sourced BOM — Exact `$171.82` Whole-Spool Checkout (`bom.csv`)
 
-Control electronics and power carry straight over from the SO-101 build (`status = reused_from_so101`, `$0.00` line items). Machine-readable RFC-4180 CSV lives in [`bom.csv`](bom.csv).
+Control electronics and power carry over sequentially from the SO-101 build (`status = reused_from_so101`, `$0.00` line items). Filament lines are budgeted as full 1 kg vendor spools (no fictional fractional checkout rows); the mass-prorated parts basis (~180 g PLA+ `$2.70` + ~70 g TPE `$1.96` = `$4.66` vs `$42.99` full spools) is **`$133.49`**. Machine-readable RFC-4180 CSV lives in [`bom.csv`](bom.csv).
 
 | ID | Category | Item | Part Number | Qty | Unit (USD) | Line (USD) | Vendor | Status |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- |
@@ -52,44 +52,41 @@ Control electronics and power carry straight over from the SO-101 build (`status
 | `ah-fasteners-m2-m3` | fasteners | M2 / M2.5 / M3 Socket-Head Screws, Locknuts & Washers Kit | `M2-M3-SHCS-KIT` | 1 | $6.95 | **$6.95** | Amazon | `not_ordered` |
 | `ah-bus-cables-3pin` | wiring | Feetech 3-Pin Micro Serial Bus Daisy-Chain & Wrist Harness | `FEETECH-3P-SCS-SET` | 1 | $4.96 | **$4.96** | Seeed Studio / AliExpress | `not_ordered` |
 | `ah-wrist-mount-hw` | fasteners | SO-ARM Wrist Flange Mounting Bolts, Locknuts & Spacers | `SOARM-WRIST-HW` | 1 | $2.00 | **$2.00** | Amazon | `not_ordered` |
-| `ah-filament-pla-prorated` | filament | PLA+ Rigid Filament (~180 g/hand prorated @ $20/kg) | `PLA-PLUS-1KG-PRORATED` | 0.18 | $20.00 | **$3.60** | eSUN / Bambu | `not_ordered` |
-| `ah-filament-tpe-prorated` | filament | Flexible TPE 83A / Filaflex 82A Soft Shells (~70 g/hand prorated) | `ESUN-TPE-83A-PRORATED` | 0.07 | $28.00 | **$1.96** | Amazon | `not_ordered` |
-| `ah-driver-waveshare-carryover` | electronics | Waveshare Serial Bus Servo Driver Board (SO-101 carry-over) | `WS-BUS-SERVO-ADAPTER-A` | 1 | $0.00 | **$0.00** | Waveshare (Carry-over) | `reused_from_so101` |
-| `ah-psu-5v-carryover` | power | 5 V Regulated DC Power Supply (SO-101 carry-over) | `PSU-5V-3A-DC` | 1 | $0.00 | **$0.00** | Amazon (Carry-over) | `reused_from_so101` |
-| **TOTAL (1-Hand Carry-Over)** | | | | | | **$134.39** | | |
+| `ah-filament-pla` | filament | PLA+ Filament 1.75 mm (1 kg spool; ~180 g/hand rigid shells) | `PLA-PLUS-1KG` | 1 | $15.00 | **$15.00** | US Retail (eSUN / Elegoo) | `not_ordered` |
+| `ah-filament-tpe` | filament | Flexible TPE 83A / Filaflex 82A (1 kg spool; ~70 g/hand shells) | `ESUN-TPE-83A-1KG` | 1 | $27.99 | **$27.99** | Amazon | `not_ordered` |
+| `ah-driver-waveshare-carryover` | electronics | Waveshare Serial Bus Servo Driver Board (SO-101 carry-over) | `WS-25514` | 1 | $0.00 | **$0.00** | Waveshare (Carry-over) | `reused_from_so101` |
+| `ah-psu-5v-carryover` | power | 5 V 5 A DC Power Supply (SO-101 carry-over) | `PSU-5V-5A-5521` | 1 | $0.00 | **$0.00** | Amazon (Carry-over) | `reused_from_so101` |
+| **TOTAL (1-Hand Whole-Spool Checkout)** | | | | | | **$171.82** | | |
 
-### Bucket Verification (Matches Dec 5 Priced Summary)
+### Bucket Verification
 
-- **Servos:** `$72.00` (`53.6%` ≈ `54%` of `$134.39`)
+- **Servos:** `$72.00` (`41.9%` of `$171.82` checkout; `53.9%` of `$133.49` parts basis)
 - **M2 L19 ball-joint rod ends:** `$26.38` (`2 × 10-pack` for 16 needed — pack-pricing tax)
 - **Threaded rod + pivot pins + igus bushings:** `$3.34 + $1.75 + $1.85 + $9.60 = $16.54`
 - **Screws & washers:** `$6.95` (`~$7`)
 - **Bus cables & SO-ARM wrist hardware:** `$4.96 + $2.00 = $6.96`
-- **Prorated filament (~180 g PLA+ + ~70 g TPE):** `$3.60 + $1.96 = $5.56`
-- **Carry-over control + 5 V power:** `$0.00`
+- **Whole-spool filament checkout (1 kg PLA+ + 1 kg TPE 83A):** `$15.00 + $27.99 = $42.99` *(mass actually consumed for 1 hand: ~180 g PLA+ + ~70 g TPE = `$4.66` prorated, leaving ~820 g PLA+ for Rocky and ~930 g TPE for a second hand / `hand1`)*
+- **Carry-over control + 5 V power (sequential reuse from SO-101):** `$0.00` (`+$20.60` standalone = `$192.42`)
 
-### Optional Simultaneous Dual-Bus Add-On (Not Included in `$134.39` Base)
+### Optional Simultaneous Dual-Bus Add-On (Not Included in `$171.82` Base)
 
 | Optional Item | Est. Cost | Purpose |
 | --- | ---: | --- |
-| 3rd Waveshare Serial Bus Servo Driver Board (`WS-BUS-SERVO-ADAPTER-A`) | ~$10.60–$11.00 | Run SO-101 STS bus and AmazingHand SCS bus concurrently over two USB ports without swapping cables |
-| Dedicated 5 V / 3 A DC Power Adapter (5.5 × 2.1 mm) | ~$10.00 | Independent 5 V rail for the hand bus during simultaneous dual-arm + dual-hand operation |
+| 3rd Waveshare Serial Bus Servo Driver Board (`WS-25514`) | $10.60 | Run SO-101 STS bus and AmazingHand SCS bus concurrently over two USB ports without swapping cables |
+| Dedicated 5 V / 5 A DC Power Adapter (`PSU-5V-5A-5521`) | $10.00 | Independent 5 V rail for the hand bus during simultaneous dual-arm + dual-hand operation |
 
 ---
 
-## 4. Pair Self-Sourced BOM (`$254.89` Parts / `$285–$305` Honest Cash-Out)
+## 4. Pair Self-Sourced BOM (`$286.76` Whole-Spool Checkout / `$250.33` Prorated Parts Basis)
 
-Building both left and right hands amortizes the multi-pack items (threaded rod pack `$3.34`, `D2×10` pin pack `$1.75`, `D2×16` pin pack `$1.85`, M2/M2.5/M3 screw/washer assortment `$6.95` — saving `$13.89` versus `2 × $134.39 = $268.78`). Full line-by-line CSV is in [`bom_pair.csv`](bom_pair.csv).
+Building both left and right hands amortizes both the multi-pack hardware items (threaded rod pack `$3.34`, `D2×10` pin pack `$1.75`, `D2×16` pin pack `$1.85`, M2/M2.5/M3 screw/washer assortment `$6.95` — saving `$13.89`) AND both 1 kg filament spools (`$42.99` covers both hands cleanly, saving `$42.99` versus two separate spool purchases). Full line-by-line CSV is in [`bom_pair.csv`](bom_pair.csv).
 
 | Cost Layer | Amount (USD) | Notes |
 | --- | ---: | --- |
-| **Pair Parts Basis (`bom_pair.csv`, prorated filament)** | **$254.89** | 16× SCS0009 (`$144.00`), 4× M2 L19 10-packs (`$52.76`), 16× igus (`$19.20`), shared rods/pins/fasteners (`$13.89`), 2× cables/wrist hw (`$13.92`), prorated filament (`$11.12`) |
-| Subtract prorated filament accounted above | `-$11.12` | Replace mass-prorated estimate with real full spools purchased at checkout |
-| Add 1× full 1 kg flexible TPE 83A spool (eSUN TPE 83A / Filaflex 82A) | `+$27.99` | Soft compliant finger shells (~140 g used for pair; ~860 g left for `hand1` / spares) |
-| Add 1× full 1 kg second PLA+ spool | `+$15.00–$20.00` | SO-101 leader + follower arms (~780–900 g) consume nearly all of spool #1 |
-| **Pair Honest Cash-Out (without 3rd driver board)** | **$286.76–$291.76** | Carry-over Waveshare board + 5 V PSU |
-| Add optional 3rd Waveshare driver board (simultaneous dual-bus) | `+$10.60–$11.00` | Eliminates USB cable swapping between LeRobot (STS) and AmazingHand (SCS) |
-| **Pair Honest Cash-Out (with 3rd driver board)** | **$297.36–$302.76** | Sits squarely in the **$285–$305** budget band |
+| **Pair Whole-Spool Checkout (`bom_pair.csv`)** | **$286.76** | 16× SCS0009 (`$144.00`), 4× M2 L19 10-packs (`$52.76`), 16× igus (`$19.20`), shared rods/pins/fasteners (`$13.89`), 2× cables/wrist hw (`$13.92`), 1 kg PLA+ (`$15.00`), 1 kg TPE 83A (`$27.99`) |
+| *For reference: mass-prorated parts basis (~360 g PLA+ + ~140 g TPE)* | *$250.33* | *Replaces `$42.99` full spools with `$9.32` consumed plastic mass (not a vendor checkout total)* |
+| Add optional 3rd Waveshare driver board (`WS-25514`) | `+$10.60` | Eliminates USB cable swapping between LeRobot (STS) and AmazingHand (SCS) |
+| **Pair Honest Cash-Out (with 3rd driver board)** | **$297.36** | Sits squarely in the **$285–$305** budget band |
 
 ---
 
@@ -97,11 +94,11 @@ Building both left and right hands amortizes the multi-pack items (threaded rod 
 
 > **Decision Status: OPEN.** Both paths are fully priced below; no order has been placed.
 
-| Dimension | Self-Sourced (1 Hand, Carry-Over) | Self-Sourced (Pair, Cash-Out) | Seeed Studio Complete Right-Hand Kit |
+| Dimension | Self-Sourced (1 Hand, Whole-Spool) | Self-Sourced (Pair, Whole-Spool) | Seeed Studio Complete Right-Hand Kit |
 | --- | --- | --- | --- |
-| **Cost (USD)** | **$134.39** (parts) | **$254.89** parts / **$285–$305** cash-out | **$99.00** (+ shipping/tax) |
+| **Cost (USD)** | **$171.82** checkout (`$133.49` parts) | **$286.76** checkout (`$297.36` w/ 3rd board) | **$99.00** (+ shipping/tax) |
 | **8× SCS0009-C001 Servos** | Included (`$72.00`, Seeed) | 16× Included (`$144.00`, Seeed) | Included |
-| **Driver Board & 5 V / 3 A PSU** | `$0` SO-101 carry-over (+`$11` opt.) | `$0` SO-101 carry-over (+`$11` opt.) | **Included** (driver PCBA + 5 V/3 A PSU) |
+| **Driver Board & 5 V PSU** | `$0` SO-101 carry-over (`+$10.60` opt.) | `$0` SO-101 carry-over (`+$10.60` opt.) | **Included** (driver PCBA + 5 V/3 A PSU) |
 | **Structure Material** | Self-printed PLA+ (custom colors) | Self-printed PLA+ (custom colors) | Pre-printed ABS structure included |
 | **Flexible Soft Finger Shells** | **Self-printed Filaflex 82A / eSUN TPE 83A** | **Self-printed Filaflex 82A / eSUN TPE 83A** | Standard kit shells (verify hardness/material per batch) |
 | **SO-ARM Wrist Interface** | Print community SO-ARM STL directly | Print L+R community SO-ARM STLs | Must still print SO-ARM wrist mount separately |
@@ -110,7 +107,7 @@ Building both left and right hands amortizes the multi-pack items (threaded rod 
 
 ### Honest Takeaway
 
-- **For 1 right hand purely on cost:** Seeed's **$99 complete kit undercuts self-sourcing ($134.39) by $35.39** AND includes its own servo driver board + 5 V / 3 A adapter — effectively eliminating both the M2 L19 pack-pricing tax and the need for a 3rd Waveshare board.
+- **For 1 right hand purely on cost:** Seeed's **$99 complete kit undercuts self-sourcing ($171.82 whole-spool / $133.49 parts basis) by $72.82 checkout ($34.49 parts basis)** AND includes its own servo driver board + 5 V / 3 A adapter — effectively eliminating the M2 L19 pack-pricing tax, the full-spool outlay, and the need for a 3rd Waveshare board.
 - **When self-sourcing still wins:** If you want self-printed flexible **Filaflex 82A / eSUN TPE 83A** shells, custom colorways matching your SO-101 arm prints, direct integration of the community **SO-ARM wrist mount**, or spare M2/pin/bushing stock shared with a left/right pair.
 - **Hybrid option worth noting:** Buying the `$99` Seeed right-hand kit and printing only the community SO-ARM wrist mount + custom TPE 83A soft shells locally gives the lowest single-hand cash outlay while keeping the compliant shells and wrist fit.
 

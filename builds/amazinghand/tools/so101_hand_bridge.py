@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -58,6 +60,41 @@ DEFAULT_LEFT_START_ID = 9  # IDs 9..16
 DEFAULT_SO101_STS_IDS: tuple[int, ...] = (1, 2, 3, 4, 5, 6)
 SERVOS_PER_FINGER = 2
 SERVOS_PER_HAND = len(FINGER_NAMES) * SERVOS_PER_FINGER  # 8
+
+_SCS0009_PREFIX_RE = re.compile(r"^SCS0009[-_\s]*")
+
+
+def _require_finite_float(
+    name: str,
+    value: object,
+    *,
+    error_cls: type[ValueError] = ValueError,
+) -> float:
+    """Validate that ``value`` is a finite real float (rejecting bool, NaN, and +/-Inf)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise error_cls(f"{name} must be a finite real number, got {value!r}.")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise error_cls(f"{name} must be a finite real number, got {value!r}.")
+    return fval
+
+
+def _require_int(name: str, value: object) -> int:
+    """Validate that ``value`` is an integer (rejecting bool)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {value!r}.")
+    return value
+
+
+def _finite_float_arg(raw: str) -> float:
+    """Argparse type validator enforcing finite real floating-point inputs."""
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val):
+        raise argparse.ArgumentTypeError(f"value must be finite (got {raw!r})")
+    return val
 
 
 class HardwareSafetyError(ValueError):
@@ -96,13 +133,21 @@ class DifferentialKinematicsParams:
     servo_max_deg: float = 105.0
 
     def __post_init__(self) -> None:
-        if self.k_flex <= 0.0 or self.k_abd <= 0.0:
+        k_flex = _require_finite_float("k_flex", self.k_flex)
+        k_abd = _require_finite_float("k_abd", self.k_abd)
+        flex_min = _require_finite_float("flex_min_deg", self.flex_min_deg)
+        flex_max = _require_finite_float("flex_max_deg", self.flex_max_deg)
+        abd_min = _require_finite_float("abd_min_deg", self.abd_min_deg)
+        abd_max = _require_finite_float("abd_max_deg", self.abd_max_deg)
+        servo_min = _require_finite_float("servo_min_deg", self.servo_min_deg)
+        servo_max = _require_finite_float("servo_max_deg", self.servo_max_deg)
+        if k_flex <= 0.0 or k_abd <= 0.0:
             raise ValueError("Kinematics transmission gains k_flex and k_abd must be positive.")
-        if self.flex_min_deg >= self.flex_max_deg:
+        if flex_min >= flex_max:
             raise ValueError("flex_min_deg must be strictly less than flex_max_deg.")
-        if self.abd_min_deg >= self.abd_max_deg:
+        if abd_min >= abd_max:
             raise ValueError("abd_min_deg must be strictly less than abd_max_deg.")
-        if self.servo_min_deg >= self.servo_max_deg:
+        if servo_min >= servo_max:
             raise ValueError("servo_min_deg must be strictly less than servo_max_deg.")
 
 
@@ -191,8 +236,15 @@ PRESET_POSES: dict[str, dict[FingerName, FingerPose]] = {
 
 
 def validate_servo_variant(variant: str) -> str:
-    """Enforce Trap #1: single-axis SCS0009-C001 only; reject dual-axis C013."""
-    normalized = variant.strip().upper()
+    """Enforce Trap #1: single-axis SCS0009-C001 only; reject dual-axis C013.
+
+    Accepts either bare variant codes (``C001``) or canonical BOM part numbers
+    (``SCS0009-C001``) while rejecting dual-axis ``C013`` / ``SCS0009-C013``.
+    """
+    if not isinstance(variant, str):
+        raise ServoVariantError(f"SCS0009 variant must be a string, got {variant!r}.")
+    raw_upper = variant.strip().upper()
+    normalized = _SCS0009_PREFIX_RE.sub("", raw_upper)
     if normalized in SCS0009_FORBIDDEN_VARIANTS:
         raise ServoVariantError(
             f"Forbidden SCS0009 variant '{normalized}' (dual-axis). "
@@ -200,26 +252,27 @@ def validate_servo_variant(variant: str) -> str:
         )
     if normalized != SCS0009_ALLOWED_VARIANT:
         raise ServoVariantError(
-            f"Unsupported SCS0009 variant '{normalized}'. "
-            f"Expected single-axis '{SCS0009_ALLOWED_VARIANT}'."
+            f"Unsupported SCS0009 variant '{raw_upper}'. "
+            f"Expected single-axis '{SCS0009_ALLOWED_VARIANT}' (or 'SCS0009-{SCS0009_ALLOWED_VARIANT}')."
         )
     return normalized
 
 
 def validate_supply_voltage(voltage_v: float) -> float:
     """Enforce Trap #2: 6 V-class servo (4.0-7.4 V, rated 5.0 V) — NEVER 12 V rail."""
-    if voltage_v >= 10.0:
+    v = _require_finite_float("supply_voltage_v", voltage_v, error_cls=RailVoltageError)
+    if v >= 10.0:
         raise RailVoltageError(
-            f"FATAL RAIL VOLTAGE ({voltage_v:.2f} V): SCS0009 is a 6 V-class servo "
+            f"FATAL RAIL VOLTAGE ({v:.2f} V): SCS0009 is a 6 V-class servo "
             f"({SCS0009_MIN_VOLTAGE_V:.1f}-{SCS0009_MAX_VOLTAGE_V:.1f} V, rated "
             f"{SCS0009_NOMINAL_VOLTAGE_V:.1f} V). NEVER connect a 12 V rail!"
         )
-    if voltage_v < SCS0009_MIN_VOLTAGE_V or voltage_v > SCS0009_MAX_VOLTAGE_V:
+    if v < SCS0009_MIN_VOLTAGE_V or v > SCS0009_MAX_VOLTAGE_V:
         raise RailVoltageError(
-            f"Supply voltage {voltage_v:.2f} V is outside safe SCS0009 range "
+            f"Supply voltage {v:.2f} V is outside safe SCS0009 range "
             f"[{SCS0009_MIN_VOLTAGE_V:.1f} V, {SCS0009_MAX_VOLTAGE_V:.1f} V]."
         )
-    return float(voltage_v)
+    return v
 
 
 def allocate_hand_ids(
@@ -319,11 +372,16 @@ def validate_bus_topology(
 
 
 def _clamp(value: float, low: float, high: float) -> tuple[float, bool]:
-    if value < low:
-        return low, True
-    if value > high:
-        return high, True
-    return value, False
+    val = _require_finite_float("value", value)
+    lo = _require_finite_float("low", low)
+    hi = _require_finite_float("high", high)
+    if lo > hi:
+        raise ValueError(f"Clamp bounds invalid: low ({lo}) > high ({hi}).")
+    if val < lo:
+        return lo, True
+    if val > hi:
+        return hi, True
+    return val, False
 
 
 def clamp_finger_pose(
@@ -353,6 +411,8 @@ def finger_to_servos(
         abd_deg consistently represents anatomical outward splay on both hands.
     """
     p = params or DifferentialKinematicsParams()
+    flex_deg = _require_finite_float("flex_deg", flex_deg)
+    abd_deg = _require_finite_float("abd_deg", abd_deg)
     clamped = False
     if clamp:
         clamped_pose, pose_clamped = clamp_finger_pose(FingerPose(flex_deg, abd_deg), p)
@@ -386,6 +446,8 @@ def servos_to_finger(
     (round-trip error < 1e-12 deg).
     """
     p = params or DifferentialKinematicsParams()
+    servo_a_deg = _require_finite_float("servo_a_deg", servo_a_deg)
+    servo_b_deg = _require_finite_float("servo_b_deg", servo_b_deg)
     lateral_sign = 1.0 if hand_side == "right" else -1.0
     flex_deg = (servo_a_deg - servo_b_deg) / (2.0 * p.k_flex)
     signed_abd = (servo_a_deg + servo_b_deg) / (2.0 * p.k_abd)
@@ -395,19 +457,23 @@ def servos_to_finger(
 
 def deg_to_scs_ticks(angle_deg: float, *, center_tick: int = SCS0009_CENTER_TICK) -> int:
     """Convert neutral-referenced angle (deg) to clamped 10-bit SCS0009 position ticks (0..1023)."""
+    angle = _require_finite_float("angle_deg", angle_deg)
+    center = _require_int("center_tick", center_tick)
     ticks_per_deg = SCS0009_MAX_TICK / SCS0009_TRAVEL_DEG
-    raw = round(center_tick + (angle_deg * ticks_per_deg))
+    raw = round(center + (angle * ticks_per_deg))
     return max(SCS0009_MIN_TICK, min(SCS0009_MAX_TICK, int(raw)))
 
 
 def scs_ticks_to_deg(ticks: int, *, center_tick: int = SCS0009_CENTER_TICK) -> float:
     """Convert 10-bit SCS0009 position ticks (0..1023) to neutral-referenced angle (deg)."""
-    if ticks < SCS0009_MIN_TICK or ticks > SCS0009_MAX_TICK:
+    tick_val = _require_int("ticks", ticks)
+    center = _require_int("center_tick", center_tick)
+    if tick_val < SCS0009_MIN_TICK or tick_val > SCS0009_MAX_TICK:
         raise ValueError(
-            f"SCS0009 ticks {ticks} out of 10-bit range [{SCS0009_MIN_TICK}, {SCS0009_MAX_TICK}]."
+            f"SCS0009 ticks {tick_val} out of 10-bit range [{SCS0009_MIN_TICK}, {SCS0009_MAX_TICK}]."
         )
     deg_per_tick = SCS0009_TRAVEL_DEG / SCS0009_MAX_TICK
-    return (ticks - center_tick) * deg_per_tick
+    return (tick_val - center) * deg_per_tick
 
 
 def compute_scs_checksum(body: bytes) -> int:
@@ -624,7 +690,8 @@ class SO101HandBridge:
             raise ValueError(
                 f"grip_preset must be 'power_grasp' or 'pinch', got '{grip_preset}'."
             )
-        alpha, _ = _clamp(float(normalized_closure), 0.0, 1.0)
+        closure = _require_finite_float("normalized_closure", normalized_closure)
+        alpha, _ = _clamp(closure, 0.0, 1.0)
         open_pose = PRESET_POSES["open"]
         closed_pose = PRESET_POSES[grip_preset]
 
@@ -735,7 +802,7 @@ def _run_demo(*, as_json: bool) -> dict[str, object]:
     }
 
     if as_json:
-        print(json.dumps(output, indent=2))
+        print(json.dumps(output, indent=2, allow_nan=False))
     else:
         print("AmazingHand <-> SO-101 Bridge Pre-Flight Demo (SimulatedSCSBus)")
         print(
@@ -779,14 +846,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--voltage",
-        type=float,
+        type=_finite_float_arg,
         default=SCS0009_NOMINAL_VOLTAGE_V,
         help="Supply rail voltage in Volts (valid: 4.0-7.4 V; NEVER 12.0 V).",
     )
     parser.add_argument(
         "--variant",
         default=SCS0009_ALLOWED_VARIANT,
-        help="SCS0009 hardware variant (must be C001; rejects dual-axis C013).",
+        help="SCS0009 hardware variant (must be C001 or SCS0009-C001; rejects dual-axis C013).",
     )
     parser.add_argument(
         "--right-start-id",
@@ -812,7 +879,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--lerobot-gripper",
-        type=float,
+        type=_finite_float_arg,
         help="Translate a normalized [0.0, 1.0] LeRobot gripper scalar to SCS0009 ticks.",
     )
     parser.add_argument(
@@ -856,7 +923,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "warnings": list(report.warnings),
             }
             if args.json:
-                print(json.dumps(payload, indent=2))
+                print(json.dumps(payload, indent=2, allow_nan=False))
             else:
                 print(f"VALID bus topology ({report.servo_count} SCS0009 servos):")
                 for side, fmap in report.allocations.items():
@@ -890,7 +957,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "any_clamped": res.any_clamped,
         }
         if args.json:
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(payload, indent=2, allow_nan=False))
         else:
             print(f"Commanded right hand (clamped={res.any_clamped}):")
             for sid in sorted(res.servo_ticks):
@@ -904,7 +971,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        return 2
 
 
 if __name__ == "__main__":

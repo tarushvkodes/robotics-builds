@@ -714,6 +714,60 @@ def test_cli_edge_cases_exit_2_without_traceback(tmp_path: Path) -> None:
     )
     assert res_mutex.returncode == 2
 
+    # Non-finite JSON manifest (NaN / Infinity) must exit 2 cleanly in text and --json modes
+    for token in ("NaN", "Infinity"):
+        nan_manifest = tmp_path / f"manifest_{token}.json"
+        nan_manifest.write_text(
+            json.dumps(_valid_manifest()).replace("5.0", token, 1), encoding="utf-8"
+        )
+        for extra_flags in ([], ["--json"]):
+            res_nan = subprocess.run(
+                [sys.executable, str(VERIFY_SERVOS_PATH), "--manifest", str(nan_manifest), *extra_flags],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert res_nan.returncode == 2, (token, extra_flags)
+            assert "Traceback" not in res_nan.stderr
+
+    # Non-finite --psu-voltage CLI argument exits 2 cleanly
+    res_bad_v = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFY_SERVOS_PATH),
+            "--counts",
+            "C001=7,C044=2,C046=3",
+            "--psu-voltage",
+            "nan",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_bad_v.returncode == 2
+    assert "Traceback" not in res_bad_v.stderr
+
+    # Expanded 12 V spellings (12VDC, 12-V, 12volt, 12 volts) caught on manifest & BOM
+    for spelling in ("12VDC", "12 VDC", "12-V", "12volt", "12 volts", "DC 12V"):
+        assert vs.normalize_variant(f"STS3215 {spelling}") == "C047", spelling
+    assert vs.normalize_variant("STS3215-C001 NOT 12VDC") == "C001"
+    assert vs.normalize_variant("STS3215-C001 NEVER 12 volts") == "C001"
+
+    rows_12vdc = _load_repo_bom_rows()
+    for row in rows_12vdc:
+        if row[1] == "power":
+            row[2] = "12VDC 5A Power Supply"
+            row[3] = "PSU-12VDC-5A"
+    bom_12vdc = _write_bom_csv(tmp_path / "bom_12vdc.csv", rows_12vdc)
+    res_12vdc = subprocess.run(
+        [sys.executable, str(VERIFY_SERVOS_PATH), "--bom", str(bom_12vdc)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_12vdc.returncode == 1
+    assert "WRONG_PSU_VOLTAGE" in res_12vdc.stdout
+
 
 # ---------------------------------------------------------------------------
 # Shell script syntax, CLT stub resilience, and Python 3.12 / Hub checks
@@ -730,15 +784,49 @@ def test_setup_lerobot_mac_script_syntax_and_readonly_modes(tmp_path: Path) -> N
     )
     assert res_syntax.returncode == 0, res_syntax.stderr
 
+    # Controlled Python 3.12+ shim so --check-env PASS works on Python 3.11-3.14 CI runners
+    py312_bin = tmp_path / "py312_bin"
+    py312_bin.mkdir()
+    py312_shim = py312_bin / "python3"
+    py312_shim.write_text(
+        '#!/usr/bin/env bash\nif [[ "$*" == *"SystemExit"* ]]; then exit 0; else echo "3.12.9"; fi\n',
+        encoding="utf-8",
+    )
+    py312_shim.chmod(py312_shim.stat().st_mode | stat.S_IXUSR)
+    env_312 = dict(os.environ)
+    env_312["PATH"] = f"{py312_bin}:{env_312.get('PATH', '')}"
     res_check = subprocess.run(
         ["bash", str(SETUP_SCRIPT_PATH), "--check-env"],
         check=False,
         capture_output=True,
         text=True,
+        env=env_312,
     )
-    assert res_check.returncode == 0, res_check.stderr
+    assert res_check.returncode == 0, res_check.stderr + res_check.stdout
     assert "Read-only check complete" in res_check.stdout
     assert "Python >= 3.12" in res_check.stdout
+
+    # Controlled Python 3.11 shim must warn and exit 1 cleanly
+    py311_bin = tmp_path / "py311_bin"
+    py311_bin.mkdir()
+    py311_shim = py311_bin / "python3"
+    py311_shim.write_text(
+        '#!/usr/bin/env bash\nif [[ "$*" == *"SystemExit"* ]]; then exit 1; else echo "3.11.15"; fi\n',
+        encoding="utf-8",
+    )
+    py311_shim.chmod(py311_shim.stat().st_mode | stat.S_IXUSR)
+    env_311 = dict(os.environ)
+    env_311["PATH"] = f"{py311_bin}:{env_311.get('PATH', '')}"
+    res_311 = subprocess.run(
+        ["bash", str(SETUP_SCRIPT_PATH), "--check-env"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env_311,
+    )
+    assert res_311.returncode == 1
+    assert "[WARN]" in res_311.stdout
+    assert "Read-only check complete" in res_311.stdout
 
     res_cmds = subprocess.run(
         ["bash", str(SETUP_SCRIPT_PATH), "--commands"],

@@ -174,12 +174,12 @@ $$w_i = \frac{1}{R}\Big(-\sin(\theta_i)\,v_x + \cos(\theta_i)\,v_y + L\,\omega\B
 
 | Duty Profile | Load Power (W) | Battery Draw (W / A) | Typical Peak Draw (A) | Est. Runtime (with Pi 5) | Est. Runtime (Laptop-on-Shelf) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `idle_standby` | `23.8 W` | `26.7 W` / `2.09 A` | `9.46 A` | `5.17 h` (`310 min`) | `6.71 h` (`403 min`) |
-| `chore_teleop` | `49.6 W` | `56.1 W` / `4.38 A` | `9.46 A` | `2.47 h` (`148 min`) | `2.93 h` (`176 min`) |
-| `heavy_navigation` | `71.9 W` | `81.3 W` / `6.35 A` | `9.46 A` | `1.70 h` (`102 min`) | `1.97 h` (`118 min`) |
-| *Hard-stall ref (6 arm + 3 wheel stalled @ ~2.7 A)* | *~199.8 W* | *~226.6 W / 17.70 A* | *`17.70 A` (24.3 A @ 7.4V)* | *Fault condition — cap via EEPROM* | *Fault condition (`16.66 A` batt)* |
+| `idle_standby` | `23.8 W` | `26.6 W` / `2.07 A` | `9.44 A` | `5.21 h` (`312.4 min`) | `6.95 h` (`416.7 min`) |
+| `chore_teleop` | `49.6 W` | `55.9 W` / `4.37 A` | `9.44 A` | `2.47 h` (`148.4 min`) | `2.98 h` (`178.5 min`) |
+| `heavy_navigation` | `71.9 W` | `81.1 W` / `6.34 A` | `9.44 A` | `1.70 h` (`102.2 min`) | `1.99 h` (`119.4 min`) |
+| *Hard-stall ref (6 arm + 3 wheel stalled @ ~2.7 A)* | *~199.8 W* | *~226.4 W / 17.68 A* | *`17.68 A` (24.3 A @ 7.4V)* | *Fault condition — cap via EEPROM* | *Fault condition (`16.59 A` batt)* |
 
-> **Engineering Note on Dual 7.4V Rails & Stall Protection:** Under **typical transient peak surges** (`4` loaded arm joints + `3` driving omni wheels + `1` active head joint = `11.75 A` combined across `7.4V`), the BOM's **two independent `7.4V/10A` buck rails** (`XLE-10A`) split the load cleanly: `5.60 A` peak on **Buck #1A** (dual arms, `4.40 A` headroom) and `6.15 A` peak on **Buck #1B** (omni base + head, `3.85 A` headroom), with `9.46 A` typical peak battery draw well under the `15 A` servo-branch fuse and `20 A` BMS. Because a simultaneous **hard stall** of 9 servos (`~24.3 A` @ 7.4V / `~17.7 A` battery-side) would exceed the `15 A` fuse and Buck #1A's `10 A` rating, configure STS3215 EEPROM protection-current / torque limits before floor trials.
+> **Engineering Note on Dual 7.4V Rails, Split Branch Fuses & Stall Protection:** Under **typical transient peak surges** (`4` loaded arm joints + `3` driving omni wheels + `1` active head joint = `11.75 A` combined across `7.4V`), the BOM's **two independent `7.4V/10A` buck rails** (`XLE-10A`) split the load cleanly: `5.60 A` peak on **Buck #1A** (dual arms, `4.40 A` headroom) and `6.15 A` peak on **Buck #1B** (omni base + head, `3.85 A` headroom), with `7.72 A` servo-branch peak battery draw (`< 15 A` servo fuse) and `1.72 A` logic-branch peak draw (`< 5 A` logic fuse; `9.44 A` combined `< 20 A` BMS). In Laptop-on-Shelf mode (`--no-sbc`), 5V Buck #2 is absent (`0.0 A`) and the UVC cameras run off the 12V powered USB hub. Because a simultaneous **hard stall** of 9 servos (`~24.3 A` @ 7.4V / `~17.7 A` battery-side) would exceed the `15 A` servo fuse and Buck #1A's `10 A` rating, configure STS3215 EEPROM protection-current / torque limits before floor trials.
 
 ---
 
@@ -218,7 +218,7 @@ Once the cart drives smoothly and teleop latency stays `< 50 ms` over 5 GHz Wi-F
 ### 3. Policy Selection & Training
 - **ACT (Action Chunking with Transformers):** Best first baseline for 50–80 episode single-chore policies; trains quickly on an Apple Silicon Mac (MPS) or single consumer GPU and handles bimanual + base coordination smoothly via `chunk_size = 50–100`. Pass `--policy.repo_id="${HF_USER}/xlerobot_act_chore"` (or `--policy.push_to_hub=false` for local-only training).
 - **SmolVLA / Vision-Language-Action Fine-Tuning:** Best Phase-2B step once you have multiple chores (`clear cup`, `fetch bottle`, `wipe spot`) and want natural-language task conditioning from the head camera.
-- Normalize base velocity commands separately from joint angles and clip predicted `(vx, vy, omega)` inside safe indoor limits (`|v| <= 0.24 m/s`, `|ω| <= 0.8 rad/s`, matching the `40 RPM` loaded wheel cap) before sending them to the servo bus.
+- Normalize base velocity commands separately from joint angles and clip predicted `(vx, vy, omega)` inside safe indoor limits (`|v| <= 0.209 m/s` omni-directional at `ω = 0` — up to `0.242 m/s` along pure `±x` — and `|ω| <= 0.8 rad/s`), always passing coupled commands through `omni_kinematics.py`'s direction-preserving `40 RPM` per-wheel saturation before sending them to the servo bus.
 
 ### 4. Closed-Loop Autonomous Evaluation & Safety Protocol
 - Clear floor cords, rugs, and chair legs inside the test corridor.

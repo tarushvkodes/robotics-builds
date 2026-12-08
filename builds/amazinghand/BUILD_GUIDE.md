@@ -101,7 +101,7 @@ This is the single biggest integration detail to understand before wiring everyt
 Because **LeRobot speaks STS (little-endian)** and **AmazingHand's `rustypot` stack speaks SCS (big-endian)** — and because factory IDs `1..6` collide between the SO-101 arm and a right-hand AmazingHand — running arm + hand simultaneously on a single shared UART bus is **a deliberate software integration step, not plug-and-play**:
 
 - **Option A — `$0` Carry-Over Development Mode:** Use one SO-101 Waveshare driver board + 5 V PSU and swap the USB cable between arm tests (LeRobot) and hand tests (`rustypot` / bridge). Zero extra spend while bringing up the hand.
-- **Option B — `~$11` Simultaneous Dual-Bus Mode (Recommended for Teleop / ACT):** Add a **3rd Waveshare Serial Bus Servo Driver Board (`~$10.60–$11.00`)** on its own USB port so:
+- **Option B — `$10.60` Simultaneous Dual-Bus Mode (Recommended for Teleop / ACT):** Add a **3rd Waveshare Serial Bus Servo Driver Board (`WS-25514`, `$10.60`)** on its own USB port so:
   - Port 1 (`/dev/tty.usbmodem_arm`) runs SO-101 follower `STS3215` servos (`1..6`) under LeRobot.
   - Port 2 (`/dev/tty.usbmodem_hand`) runs AmazingHand `SCS0009` servos (`1..8` right, `9..16` left) under the SCS bridge.
 
@@ -110,7 +110,7 @@ Because **LeRobot speaks STS (little-endian)** and **AmazingHand's `rustypot` st
 [`tools/so101_hand_bridge.py`](tools/so101_hand_bridge.py) provides the clean, stdlib-only Python control & safety layer between LeRobot and AmazingHand:
 
 1. **Safety-by-construction bus validator:** Rejects `C013` dual-axis servos, rejects rail voltages outside `4.0–7.4 V` (explicitly blocking `12 V`), and rejects overlapping IDs across dual hands or shared SO-101 buses.
-2. **Exact analytical differential kinematics:** Converts `(flex_deg, abd_deg) <-> (servo_a_deg, servo_b_deg)` with `< 1e-9 deg` round-trip accuracy, handling left-palm mirroring and clamping mechanical bounds before any command hits the bus.
+2. **Exact analytical differential kinematics:** Converts `(flex_deg, abd_deg) <-> (servo_a_deg, servo_b_deg)` with `< 1e-9 deg` round-trip accuracy, handling left-palm mirroring and clamping mechanical bounds before any command hits the bus. Default gains `k_flex = k_abd = 1.0` are nominal uncalibrated ratios and must be bench-calibrated against measured linkage travel once hardware is built.
 3. **LeRobot gripper adapter:** Maps a scalar normalized LeRobot gripper action `closure ∈ [0.0, 1.0]` directly into smooth 8-DOF soft-grip trajectories (`power_grasp` or `pinch`), or accepts full 8-DOF finger pose dictionaries and named presets (`open`, `pinch`, `power_grasp`, `point`).
 4. **Pluggable `SCSBusAdapter` protocol:** Runs offline right now via `SimulatedSCSBus` (emitting genuine big-endian Feetech SCS `0x2A` Goal Position UART packets with valid checksums). When hardware arrives, implement the two-method `SCSBusAdapter` protocol (`write_goal_positions`, `read_present_positions`) backed by `rustypot` without changing a single line of kinematics or safety code.
 

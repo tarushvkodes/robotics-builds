@@ -181,8 +181,16 @@ class OmniBaseGeometry:
     max_wheel_rad_s: float = rpm_to_rad_s(DEFAULT_MAX_WHEEL_RPM)
 
     def __post_init__(self) -> None:
-        _require_finite_positive("wheel_radius_m", self.wheel_radius_m)
-        _require_finite_positive("base_radius_m", self.base_radius_m)
+        wheel_r = _require_finite_positive("wheel_radius_m", self.wheel_radius_m)
+        base_r = _require_finite_positive("base_radius_m", self.base_radius_m)
+        if wheel_r < 1e-6:
+            raise ValueError(
+                f"wheel_radius_m={self.wheel_radius_m!r} m is below minimum physical radius 1e-6 m."
+            )
+        if base_r < 1e-6:
+            raise ValueError(
+                f"base_radius_m={self.base_radius_m!r} m is below minimum physical radius 1e-6 m."
+            )
         _require_finite_positive("max_wheel_rad_s", self.max_wheel_rad_s)
         if len(self.wheel_azimuths_rad) != 3:
             raise ValueError("wheel_azimuths_rad must contain exactly 3 angles.")
@@ -541,7 +549,8 @@ class BatterySpec:
     capacity_ah: float = 12.0
     usable_dod: float = 0.90  # Conservative usable depth-of-discharge
     bms_max_current_a: float = 20.0
-    fuse_rating_a: float = 15.0
+    fuse_rating_a: float = 15.0  # Servo branch blade fuse (Buck #1A + Buck #1B)
+    logic_fuse_rating_a: float = 5.0  # Unswitched logic branch blade fuse (Buck #2 + 12V USB hub)
     servo_rail_v: float = 7.4
     servo_buck_max_a: float = 10.0
     servo_buck_count: int = 2
@@ -555,6 +564,7 @@ class BatterySpec:
         _require_finite_positive("capacity_ah", self.capacity_ah)
         _require_finite_positive("bms_max_current_a", self.bms_max_current_a)
         _require_finite_positive("fuse_rating_a", self.fuse_rating_a)
+        _require_finite_positive("logic_fuse_rating_a", self.logic_fuse_rating_a)
         _require_finite_positive("servo_rail_v", self.servo_rail_v)
         _require_finite_positive("servo_buck_max_a", self.servo_buck_max_a)
         _require_int_min("servo_buck_count", self.servo_buck_count, 1)
@@ -594,6 +604,8 @@ class PowerBudgetReport:
     servo_rail_peak_current_a: float
     logic_rail_avg_current_a: float
     logic_rail_peak_current_a: float
+    servo_branch_peak_current_a: float
+    logic_branch_peak_current_a: float
     battery_peak_current_a: float
     stall_servo_current_a: float
     stall_battery_current_a: float
@@ -650,14 +662,22 @@ def estimate_power_budget(
 
     sbc_w = prof.sbc_load_w if use_sbc else 0.0
     cameras_w = prof.camera_count * 1.6  # ~320 mA @ 5V per 1080p UVC module
-    driver_boards_and_hub_w = 1.5  # 3x Waveshare boards + USB hub quiescent logic
+    driver_boards_and_hub_w = 1.5  # 3x Waveshare UART boards + 12V powered USB 3.0 hub quiescent
 
+    # Split-branch wiring (XLEROBOT-BUILD.md):
+    # - Servo branch (15 A fuse): Buck #1A (arms) + Buck #1B (base + head) at 7.4 V.
+    # - Logic branch (5 A fuse, unswitched):
+    #   * With onboard Pi 5 (use_sbc=True): 5V/5A Buck #2 feeds Pi 5 + UVC cameras,
+    #     while the powered USB 3.0 hub + Waveshare UART boards draw directly from 12 V.
+    #   * Laptop-on-shelf (use_sbc=False): Pi 5 and 5V Buck #2 are absent (0 A on 5V buck);
+    #     UVC cameras + UART boards run from the 12V powered USB 3.0 hub.
     servo_rail_w = arms_w + base_w + head_w
-    logic_rail_w = sbc_w + cameras_w + driver_boards_and_hub_w
-    total_load_w = servo_rail_w + logic_rail_w
+    logic_5v_avg_w = (sbc_w + cameras_w) if use_sbc else 0.0
+    hub_12v_avg_w = driver_boards_and_hub_w if use_sbc else (cameras_w + driver_boards_and_hub_w)
+    total_load_w = servo_rail_w + logic_5v_avg_w + hub_12v_avg_w
 
     battery_servo_w = servo_rail_w / bat.servo_buck_efficiency
-    battery_logic_w = logic_rail_w / bat.logic_buck_efficiency
+    battery_logic_w = logic_5v_avg_w / bat.logic_buck_efficiency + hub_12v_avg_w
     battery_avg_power_w = battery_servo_w + battery_logic_w
     battery_avg_current_a = battery_avg_power_w / bat.nominal_voltage_v
 
@@ -666,22 +686,23 @@ def estimate_power_budget(
     base_head_peak_a = (3 * 1.80) + (1 * 0.70 + 1 * 0.05)  # 6.15 A on Buck #1B (base + head)
     servo_rail_peak_a = arms_peak_a + base_head_peak_a  # 11.75 A combined typical transient peak
     servo_peak_w = servo_rail_peak_a * v_servo
-    logic_peak_w = (12.0 if use_sbc else 0.0) + prof.camera_count * 2.0 + 2.0
-    battery_peak_w = (
-        servo_peak_w / bat.servo_buck_efficiency + logic_peak_w / bat.logic_buck_efficiency
-    )
-    battery_peak_current_a = battery_peak_w / bat.nominal_voltage_v
+    logic_5v_peak_w = (12.0 + prof.camera_count * 2.0) if use_sbc else 0.0
+    hub_12v_peak_w = 2.0 if use_sbc else (prof.camera_count * 2.0 + 2.0)
+
+    servo_branch_peak_w = servo_peak_w / bat.servo_buck_efficiency
+    logic_branch_peak_w = logic_5v_peak_w / bat.logic_buck_efficiency + hub_12v_peak_w
+    servo_branch_peak_a = servo_branch_peak_w / bat.nominal_voltage_v
+    logic_branch_peak_a = logic_branch_peak_w / bat.nominal_voltage_v
+    battery_peak_current_a = servo_branch_peak_a + logic_branch_peak_a
 
     # Hard-stall reference: 6 gravity-loaded arm joints + 3 stalled omni wheels @ ~2.7 A each.
     stall_servo_a = 9 * _STS3215_STALL_CURRENT_7V4_A
-    stall_battery_w = (
-        stall_servo_a * v_servo
-    ) / bat.servo_buck_efficiency + logic_peak_w / bat.logic_buck_efficiency
+    stall_battery_w = (stall_servo_a * v_servo) / bat.servo_buck_efficiency + logic_branch_peak_w
     stall_battery_a = stall_battery_w / bat.nominal_voltage_v
 
     servo_rail_avg_a = servo_rail_w / v_servo
-    logic_rail_avg_a = logic_rail_w / bat.logic_rail_v
-    logic_rail_peak_a = logic_peak_w / bat.logic_rail_v
+    logic_rail_avg_a = logic_5v_avg_w / bat.logic_rail_v
+    logic_rail_peak_a = logic_5v_peak_w / bat.logic_rail_v
 
     runtime_hours = bat.usable_wh / battery_avg_power_w
     runtime_minutes = runtime_hours * 60.0
@@ -721,10 +742,15 @@ def estimate_power_budget(
             f"Peak 5V logic rail current ({logic_rail_peak_a:.2f} A) exceeds "
             f"{bat.logic_buck_max_a:.1f} A buck rating; power USB hub from its own 12V feed."
         )
-    if battery_peak_current_a > bat.fuse_rating_a:
+    if servo_branch_peak_a > bat.fuse_rating_a:
         warnings.append(
-            f"Typical peak battery draw ({battery_peak_current_a:.2f} A) exceeds "
-            f"{bat.fuse_rating_a:.1f} A fuse rating."
+            f"Typical peak servo-branch battery draw ({servo_branch_peak_a:.2f} A) exceeds "
+            f"{bat.fuse_rating_a:.1f} A servo-branch fuse rating."
+        )
+    if logic_branch_peak_a > bat.logic_fuse_rating_a:
+        warnings.append(
+            f"Typical peak logic-branch battery draw ({logic_branch_peak_a:.2f} A) exceeds "
+            f"{bat.logic_fuse_rating_a:.1f} A logic-branch fuse rating."
         )
     if battery_peak_current_a > bat.bms_max_current_a:
         warnings.append(
@@ -749,6 +775,8 @@ def estimate_power_budget(
         servo_rail_peak_current_a=round(servo_rail_peak_a, 3),
         logic_rail_avg_current_a=round(logic_rail_avg_a, 3),
         logic_rail_peak_current_a=round(logic_rail_peak_a, 3),
+        servo_branch_peak_current_a=round(servo_branch_peak_a, 3),
+        logic_branch_peak_current_a=round(logic_branch_peak_a, 3),
         battery_peak_current_a=round(battery_peak_current_a, 3),
         stall_servo_current_a=round(stall_servo_a, 3),
         stall_battery_current_a=round(stall_battery_a, 3),
@@ -910,7 +938,7 @@ def _format_demo_text(payload: dict[str, object]) -> str:
             f"batt={rep['battery_avg_power_w']:5.1f} W ({rep['battery_avg_current_a']:.2f} A avg, "
             f"{rep['battery_peak_current_a']:.2f} A typical peak, "
             f"{rep['stall_battery_current_a']:.2f} A hard-stall ref) -> "
-            f"{rep['estimated_runtime_hours']:.2f} h ({rep['estimated_runtime_minutes']:.0f} min)"
+            f"{rep['estimated_runtime_hours']:.2f} h ({rep['estimated_runtime_minutes']:.1f} min)"
         )
         for warning in rep["warnings"]:
             lines.append(f"      WARNING: {warning}")
@@ -1032,7 +1060,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"Power ({power.profile_name}): {power.battery_avg_power_w:.1f} W avg "
             f"({power.battery_avg_current_a:.2f} A), runtime={power.estimated_runtime_hours:.2f} h "
-            f"({power.estimated_runtime_minutes:.0f} min)"
+            f"({power.estimated_runtime_minutes:.1f} min)"
         )
         for warning in power.warnings:
             print(f"WARNING: {warning}")

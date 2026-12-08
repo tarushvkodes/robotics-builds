@@ -41,6 +41,7 @@ import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from xml.sax.saxutils import escape
 
 G = 9.80665  # standard gravity, m/s^2
@@ -102,7 +103,9 @@ class RoomSpec:
         )
         for name in positive:
             value = getattr(self, name)
-            if not (math.isfinite(value) and value > 0.0):
+            if isinstance(value, bool) or not (
+                isinstance(value, (int, float)) and math.isfinite(value) and value > 0.0
+            ):
                 raise ValueError(f"{name} must be a positive number, got {value!r}")
         for name in (
             "anchor_drop_m",
@@ -112,14 +115,19 @@ class RoomSpec:
             "tie_off_m",
         ):
             value = getattr(self, name)
-            if not (math.isfinite(value) and value >= 0.0):
+            if isinstance(value, bool) or not (
+                isinstance(value, (int, float)) and math.isfinite(value) and value >= 0.0
+            ):
                 raise ValueError(f"{name} must be zero or positive, got {value!r}")
         if self.min_tension_n >= self.tension_limit_n:
             raise ValueError("min_tension_n must be below tension_limit_n")
         if self.anchor_drop_m >= self.height_m:
             raise ValueError("anchor_drop_m must be smaller than the ceiling height")
         blade = self.ceiling_fan_blade_z_m
-        if blade is not None and not (math.isfinite(blade) and 0.0 < blade <= self.height_m):
+        if blade is not None and (
+            isinstance(blade, bool)
+            or not (isinstance(blade, (int, float)) and math.isfinite(blade) and 0.0 < blade <= self.height_m)
+        ):
             raise ValueError(
                 "ceiling_fan_blade_z_m must be above the floor and at or below the ceiling"
             )
@@ -465,6 +473,34 @@ def solve_statics(
     pull, never push), and over all real alpha only if even that set is empty,
     which happens only for a hub outside the footprint of the four exits.
     """
+    if isinstance(weight_n, bool) or not (
+        isinstance(weight_n, (int, float)) and math.isfinite(weight_n) and weight_n > 0.0
+    ):
+        raise ValueError(f"weight_n must be finite and > 0, got {weight_n!r}")
+    if isinstance(min_tension_n, bool) or not (
+        isinstance(min_tension_n, (int, float))
+        and math.isfinite(min_tension_n)
+        and min_tension_n >= 0.0
+    ):
+        raise ValueError(f"min_tension_n must be finite and >= 0, got {min_tension_n!r}")
+    if isinstance(tension_limit_n, bool) or not (
+        isinstance(tension_limit_n, (int, float))
+        and math.isfinite(tension_limit_n)
+        and tension_limit_n > min_tension_n
+    ):
+        raise ValueError(
+            f"tension_limit_n must be finite and > min_tension_n, got {tension_limit_n!r}"
+        )
+    if len(hub) != 3 or any(
+        isinstance(c, bool) or not (isinstance(c, (int, float)) and math.isfinite(c)) for c in hub
+    ):
+        raise ValueError(f"hub must be 3 finite coordinates, got {hub!r}")
+    for idx, exit_pt in enumerate(exits):
+        if len(exit_pt) != 3 or any(
+            isinstance(c, bool) or not (isinstance(c, (int, float)) and math.isfinite(c))
+            for c in exit_pt
+        ):
+            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {exit_pt!r}")
     columns = line_directions(hub, exits)
     n = nullspace_vector(columns)
     wrench = (0.0, 0.0, float(weight_n))
@@ -515,6 +551,30 @@ def max_supported_weight_n(
     a two-variable linear program in (W, alpha). Its optimum is a vertex where two
     constraints are active; every vertex is enumerated and checked exactly.
     """
+    if isinstance(min_tension_n, bool) or not (
+        isinstance(min_tension_n, (int, float))
+        and math.isfinite(min_tension_n)
+        and min_tension_n >= 0.0
+    ):
+        raise ValueError(f"min_tension_n must be finite and >= 0, got {min_tension_n!r}")
+    if isinstance(tension_limit_n, bool) or not (
+        isinstance(tension_limit_n, (int, float))
+        and math.isfinite(tension_limit_n)
+        and tension_limit_n > min_tension_n
+    ):
+        raise ValueError(
+            f"tension_limit_n must be finite and > min_tension_n, got {tension_limit_n!r}"
+        )
+    if len(hub) != 3 or any(
+        isinstance(c, bool) or not (isinstance(c, (int, float)) and math.isfinite(c)) for c in hub
+    ):
+        raise ValueError(f"hub must be 3 finite coordinates, got {hub!r}")
+    for idx, exit_pt in enumerate(exits):
+        if len(exit_pt) != 3 or any(
+            isinstance(c, bool) or not (isinstance(c, (int, float)) and math.isfinite(c))
+            for c in exit_pt
+        ):
+            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {exit_pt!r}")
     columns = line_directions(hub, exits)
     n = nullspace_vector(columns)
     unit = min_norm_solution(columns, (0.0, 0.0, 1.0))
@@ -605,6 +665,7 @@ class CenterColumn:
     max_hub_z_m: float | None
     clearance_below_anchor_m: float | None
     gripper_tip_z_m: float | None
+    min_hub_z_m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -711,14 +772,23 @@ def center_column(spec: RoomSpec) -> CenterColumn:
     floor_tension = spec.weight_n / (4.0 * s_floor)
     capacity = 4.0 * spec.tension_limit_n * s_floor / G - spec.gripper_mass_kg
     s_star = spec.weight_n / (4.0 * spec.tension_limit_n)
-    max_z = clearance = tip = None
+    max_z = clearance = tip = min_z = None
     if s_star < 1.0:
         gap = half * s_star / math.sqrt(1.0 - s_star * s_star)
         if spec.anchor_z_m - gap >= spec.floor_reach_z_m:
             clearance = gap
             max_z = spec.anchor_z_m - gap
             tip = max_z - spec.gripper_rod_m
-    return CenterColumn(half, floor_tension, capacity, max_z, clearance, tip)
+            if floor_tension >= spec.min_tension_n:
+                min_z = spec.floor_reach_z_m
+            elif spec.min_tension_n > 0.0:
+                s_min = spec.weight_n / (4.0 * spec.min_tension_n)
+                if s_min < 1.0:
+                    gap_min = half * s_min / math.sqrt(1.0 - s_min * s_min)
+                    candidate_min = spec.anchor_z_m - gap_min
+                    if candidate_min <= max_z:
+                        min_z = max(spec.floor_reach_z_m, candidate_min)
+    return CenterColumn(half, floor_tension, capacity, max_z, clearance, tip, min_z)
 
 
 def floor_capacity(spec: RoomSpec, nx: int = 24, ny: int = 24) -> FloorCapacity:
@@ -758,9 +828,24 @@ def power_line_budget(
     conductors: int = POWER_LINE_CONDUCTORS,
 ) -> PowerLineBudget:
     """Voltage at the gripper for constant-power loads: V (Vs - V) / R = P."""
+    for name, val in (
+        ("length_m", length_m),
+        ("supply_v", supply_v),
+        ("ohm_per_m", ohm_per_m),
+    ):
+        if isinstance(val, bool) or not (
+            isinstance(val, (int, float)) and math.isfinite(val) and val > 0.0
+        ):
+            raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+    if isinstance(conductors, bool) or not isinstance(conductors, int) or conductors < 1:
+        raise ValueError(f"conductors must be an integer >= 1, got {conductors!r}")
     resistance = ohm_per_m * length_m * conductors
     rows: list[tuple[float, float | None, float | None]] = []
     for load in loads_w:
+        if isinstance(load, bool) or not (
+            isinstance(load, (int, float)) and math.isfinite(load) and load >= 0.0
+        ):
+            raise ValueError(f"load must be finite and >= 0, got {load!r}")
         disc = supply_v * supply_v - 4.0 * load * resistance
         if disc < 0.0:
             rows.append((load, None, None))
@@ -917,6 +1002,14 @@ def report_text(analysis: RoomAnalysis) -> str:
     if center.max_hub_z_m is None:
         add("  the configured load cannot leave floor reach at the room center under the brake")
     else:
+        if (
+            center.min_hub_z_m is not None
+            and center.min_hub_z_m > spec.floor_reach_z_m + 1e-9
+        ):
+            add(
+                f"  lowest taut hub: z {center.min_hub_z_m:.3f} m "
+                f"(below this, floor tension {center.floor_line_tension_n:.2f} N < {spec.min_tension_n:g} N)"
+            )
         add(
             f"  highest safe hub: z {center.max_hub_z_m:.3f} m, {center.clearance_below_anchor_m:.3f} m "
             f"below the anchor plane (gripper tip at {center.gripper_tip_z_m:.3f} m)"
@@ -1078,6 +1171,7 @@ def analysis_to_dict(analysis: RoomAnalysis) -> dict:
             "half_diagonal_m": center.half_diagonal_m,
             "floor_line_tension_n": center.floor_line_tension_n,
             "floor_payload_capacity_kg": center.floor_payload_capacity_kg,
+            "min_hub_z_m": center.min_hub_z_m,
             "max_hub_z_m": center.max_hub_z_m,
             "clearance_below_anchor_m": center.clearance_below_anchor_m,
             "gripper_tip_z_m": center.gripper_tip_z_m,
@@ -1629,9 +1723,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+MAX_CLI_GRID = 200
+MAX_CLI_LEVELS = 100
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if not (2 <= args.grid <= MAX_CLI_GRID):
+            raise ValueError(f"--grid must be between 2 and {MAX_CLI_GRID}, got {args.grid}")
+        if not (2 <= args.levels <= MAX_CLI_LEVELS):
+            raise ValueError(f"--levels must be between 2 and {MAX_CLI_LEVELS}, got {args.levels}")
         spec = RoomSpec(
             length_m=args.length,
             width_m=args.width,
@@ -1651,14 +1753,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     if args.svg:
-        with open(args.svg, "w", encoding="utf-8") as handle:
-            handle.write(render_svg(analysis))
+        svg_path = Path(args.svg)
+        try:
+            svg_path.parent.mkdir(parents=True, exist_ok=True)
+            svg_path.write_text(render_svg(analysis), encoding="utf-8")
+        except OSError as exc:
+            print(f"error: cannot write SVG {args.svg}: {exc}", file=sys.stderr)
+            return 2
         print(f"wrote {args.svg}", file=sys.stderr)
     if args.json:
-        print(json.dumps(analysis_to_dict(analysis), indent=2))
+        print(json.dumps(analysis_to_dict(analysis), indent=2, allow_nan=False))
     elif args.report or not args.svg:
         print(report_text(analysis))
-    return 0
+    return 0 if analysis.workspace.fraction(STATUS_OK) > 0.0 else 1
 
 
 if __name__ == "__main__":

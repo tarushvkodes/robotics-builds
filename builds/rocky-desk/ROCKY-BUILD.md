@@ -2,17 +2,17 @@
 
 > **Hardware Status (Honest):** **Planned / Design-Ready.** Nothing in `bom.csv` has been ordered, physically assembled, or bench-tested yet. Vendor prices and lead times are reference estimates, not stock guarantees. All firmware kinematics (`firmware/rocky_eyes.h`) and host voice/cost tooling (`host/rocky_brain.py`) are verified in software on the host first.
 
-Inspired by Casey G's AI desk robot (`@casey.aicreates`), Rocky is the **lowest-cost (~$75.52 prorated / ~$89.92 standalone)** and **fastest-to-finish (3-day breadboard-to-enclosure)** build in the robotics portfolio.
+Inspired by Casey G's AI desk robot (`@casey.aicreates`), Rocky is the **lowest-cost ($86.92 whole-spool standalone / $71.92 hardware-only if sharing PLA+)** and **fastest-to-finish (3-day breadboard-to-enclosure)** build in the robotics portfolio.
 
 ---
 
 ## 1. Design Philosophy: The "Raven R" Expressiveness Lesson
 
-Across the broader portfolio (`SO-101` arms ~$290–300, `AmazingHand` ~$134, `Stringman` ~$634), Rocky sits in a different category on purpose. As Peter Pongó's *"Raven R"* Blender animation and Casey G's breadboard demo both show:
+Across the broader portfolio (`SO-101` arms `$348.18`, `AmazingHand` `$171.82` whole-spool / `$99` Seeed kit, `Stringman` `$631.05`), Rocky sits in a different category on purpose. As Peter Pongó's *"Raven R"* Blender animation and Casey G's breadboard demo both show:
 
 - **A screen face plus intentional head language is the cheapest expressiveness in robotics.** You do not need a 12-servo actuator budget to make a desktop robot feel alive; you need readable eyes, responsive head motion, and a voice loop.
-- **Eye saccades lead head motion.** In `firmware/rocky_eyes.h`, normalized pupils snap quickly (`18 rad/s`) toward a look target while the 2-DOF pan/tilt neck settles smoothly behind them using an exact critically-damped (`zeta = 1.0`) slew-clamped controller — zero overshoot, zero servo jitter.
-- **Transferable voice/personality brain.** The host brain (`host/rocky_brain.py`) talks to hardware over a crisp, stateless JSON protocol (`rocky.head.v1`). The exact same voice stack (cloud or fully local) can later sit on top of `XLeRobot`, `SO-101`, or a hexapod without rewriting the intent layer.
+- **Eye saccades lead head motion.** In `firmware/rocky_eyes.h`, normalized pupils snap quickly (`18 rad/s`) toward a look target while the 2-DOF pan/tilt neck settles smoothly behind them using an exact critically-damped (`zeta = 1.0`) slew-clamped controller — zero overshoot on step commands from rest, zero servo jitter (mid-slew target reversals with non-zero initial velocity stay smoothly bounded within the configured angle limits).
+- **Transferable voice/personality brain.** The host brain (`host/rocky_brain.py`) serializes a crisp, stateless JSON protocol (`rocky.head.v1`) to stdout today, with USB serial / WebSocket transport and the ESP32-S3 consumer sketch planned for Day 3 hardware integration. The exact same voice stack (cloud or fully local) can later sit on top of `XLeRobot`, `SO-101`, or a hexapod without rewriting the intent layer.
 
 ---
 
@@ -23,9 +23,10 @@ Across the broader portfolio (`SO-101` arms ~$290–300, `AmazingHand` ~$134, `S
 | Host PC / Mac (Python 3.11+ stdlib: host/rocky_brain.py)      |
 |  - Wake word + STT -> Intent Router + LLM -> TTS              |
 |  - Camera MJPEG viewer (from ESP32-CAM over local Wi-Fi)      |
-|  - Emits `rocky.head.v1` JSON frames over USB Serial / WS     |
+|  - Serializes `rocky.head.v1` JSON frames (stdout today;      |
+|    USB Serial / WS transport planned for Day 3 bring-up)      |
 +------------------------------+--------------------------------+
-                               | USB-C Serial (115200+ baud) or Wi-Fi WS
+                               | Planned Day 3: USB-C Serial (115200+) or WS
                                v
 +---------------------------------------------------------------+
 | ESP32-S3-DevKitC-1 N16R8 (16 MB Flash, 8 MB Octal PSRAM)      |
@@ -61,10 +62,10 @@ Full RFC-4180 BOM lives in [`bom.csv`](bom.csv) (every part currently `status=no
 | Pan / Tilt Neck | 2x MG90S metal-gear micro servos + 2-DOF pan/tilt bracket + M2 kit | $13.99 |
 | Vision | ESP32-CAM (OV2640) + ESP32-CAM-MB CH340 USB programmer base | $9.99 |
 | Power & Proto | 830-pt breadboard + Dupont jumpers + 5V 3A USB-C PSU + 470 uF cap | $16.98 |
-| Printed Shell | PLA+ filament (~200 g prorated from shared 1 kg spool; ~$18 full spool) | $3.60 |
-| **Total** | **11 BOM lines (exact penny sum of `bom.csv`)** | **$75.52** |
+| Printed Shell | PLA+ filament (1 kg full spool checkout; ~200 g used for head shell + base) | $15.00 |
+| **Total** | **11 BOM lines (exact penny sum of `bom.csv`, whole-spool standalone)** | **$86.92** |
 
-*Standalone cash-out note:* If you do not share a 1 kg PLA+ spool with the SO-101 / AmazingHand builds, add ~$14.40 for a dedicated spool (~**$89.92** standalone cash-out).
+*Shared-spool note:* Hardware-only parts total **$71.92** if you share an existing 1 kg PLA+ spool from the SO-101 or AmazingHand builds (~200 g used ≈ $3.00 of filament).
 
 ---
 
@@ -87,10 +88,23 @@ Avoids boot strapping pins (`GPIO0`, `GPIO3`, `GPIO45`, `GPIO46`), native USB (`
 
 1. **INMP441 5V Kill Trap:** The INMP441 MEMS microphone is strictly **3.3V**. Touching it to the 5V servo/amp rail kills the IC permanently. Also never leave `L/R` floating — tie it to `GND`.
 2. **ESP32-S3 Octal PSRAM Pin Trap:** On N16R8 modules, `GPIO35`, `GPIO36`, and `GPIO37` are internally bonded to Octal PSRAM. Never assign SPI, I2S, or servo PWM to them.
-3. **Servo Brownout Reset Trap:** Never power `MG90S` servos or `MAX98357A` from the ESP32's 3.3V pin or a 500 mA laptop USB port. Feed servos, amp, and ESP32-CAM from the external **5V 3A rail**, tie all **GNDs together**, and place a **470 uF–1000 uF (16V+) electrolytic capacitor** across 5V/GND right next to the servos (observe polarity!).
+3. **Servo Brownout Reset & 5V Rail Peak Budget Trap:** Never power `MG90S` servos or `MAX98357A` from the ESP32's 3.3V pin or a 500 mA laptop USB port. Feed servos, amp, and ESP32-CAM from the external **5V rail**, tie all **GNDs together**, and place a **470 uF–1000 uF (16V+) electrolytic capacitor** across 5V/GND right next to the servos (observe polarity!). Note the itemized 5V peak budget below: while typical active operation draws `~1.5–2.2 A` (within the BOM's `5V 3A` brick), a worst-case simultaneous surge (both `MG90S` servos stalling during full-volume audio + Wi-Fi TX) can reach **`~3.1–3.8 A`**, so upgrade to a `5V 4–5A` supply (or give the servos a dedicated 5V feed) if you expect sustained loud simultaneous slews.
 4. **Servo Pre-Centering Trap:** Command both `MG90S` servos to `0°` (`1500 us` PWM) **before** screwing the servo horns into the pan/tilt bracket. Bolting horns off-center drives the servo into mechanical hard stops and strips gears.
 5. **ESP32-CAM Programmer Trap:** A bare AI-Thinker ESP32-CAM has no USB-to-serial chip. Buy the bundle with the **ESP32-CAM-MB** CH340 USB programmer base, and confirm the board gets clean 5V >=2A power during Wi-Fi streaming.
 6. **MAX98357A Bridge-Tied Load Trap:** Neither speaker terminal (`SPK+`, `SPK-`) is ground. Never short either speaker wire to `GND`.
+
+### Itemized 5V Rail Current Budget (Planning Estimate)
+
+| Load on 5V Rail | Typical Active | Worst-Case Simultaneous Peak |
+|---|---:|---:|
+| ESP32-S3-DevKitC-1 (Wi-Fi active) | ~0.25 A | ~0.40 A |
+| ST7789V2 1.69" IPS display + backlight | ~0.06 A | ~0.10 A |
+| ESP32-CAM OV2640 (Wi-Fi MJPEG stream) | ~0.25 A | ~0.45 A |
+| MAX98357A + 4-ohm 3W speaker | ~0.30 A | ~0.70 A |
+| 2× MG90S micro servos (slewing vs locked stall) | ~0.60–1.30 A | ~1.50–2.10 A |
+| **Total 5V Rail** | **~1.5–2.2 A** | **~3.1–3.8 A** |
+
+`ROCKY-10`'s `5V 3A` adapter covers normal interleaved speech + gentle slews with the `470–1000 uF` bulk capacitor, while a `5V 4–5A` adapter (or separate 5V servo feed) gives full stall margin.
 
 ---
 
@@ -113,12 +127,12 @@ Avoids boot strapping pins (`GPIO0`, `GPIO3`, `GPIO45`, `GPIO46`), native USB (`
 3. Flash `ESP32-CAM` using the `-MB` USB programmer base with standard MJPEG camera-server firmware, connect to local Wi-Fi, and open the live feed alongside the host control panel.
 
 ### Day 3 — End-to-End Voice Loop & Printed Desk Enclosure
-1. Connect `host/rocky_brain.py` over USB serial (or WebSocket) to stream `rocky.head.v1` JSON frames in response to live voice transcripts.
+1. Implement the Day 3 USB serial (or WebSocket) transport bridge + ESP32-S3 consumer sketch so `host/rocky_brain.py`'s `rocky.head.v1` JSON frames drive `rocky::RockyHeadController` live in response to voice transcripts.
 2. Verify all 7 documented voice commands (`look left`, `look right`, `look up`, `look down`, `center`, `go to sleep`, `wake up`) plus safe unknown-command handling.
 3. **Print the desk enclosure (PLA+):**
    - **Head shell:** Keep total moving head mass **under 85 g** (2 perimeters, 10–15% gyroid infill, 0.2 mm layers, 0.4 mm nozzle) so the `MG90S` tilt servo runs cool and jitter-free. Include a front bezel window for the 1.69" IPS display, a pinhole port for the OV2640 lens, and a rear grille for the 40x28 mm speaker + INMP441 mic port.
    - **Weighted desk base:** Print with 3–4 walls and optional M6 nuts/washers or pennies glued in the base cavity so pan slews (`180 deg/s` max) never rock the enclosure on the desk.
-4. **Next phase (Full Body):** Because the head consumes clean `rocky.head.v1` JSON frames, mounting Rocky's head on a printed desktop torso or an `XLeRobot` mobile cart requires zero changes to the voice brain.
+4. **Next phase (Full Body):** Once the Day 3 `rocky.head.v1` firmware consumer is wired, mounting Rocky's head on a printed desktop torso or an `XLeRobot` mobile cart requires zero changes to the host voice brain.
 
 ---
 

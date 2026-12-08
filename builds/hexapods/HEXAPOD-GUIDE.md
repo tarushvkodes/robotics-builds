@@ -1,6 +1,6 @@
 # Hexapods: sim-first engineering guide
 
-Three hexapods from the robotics context file (Part 3, section 8), one workflow: simulate the
+Three hexapod tracks, one workflow: simulate the
 walk and the wiring before buying anything, so the expensive mistakes happen on screen instead
 of in a shopping cart.
 
@@ -26,7 +26,7 @@ of in a shopping cart.
 
 | Path | Contents |
 |---|---|
-| [bom.csv](bom.csv) | Track 1 parts list in the shared 13-column schema: 26 lines, $544.26 estimated |
+| [bom.csv](bom.csv) | Track 1 parts list in the shared 13-column schema: 26 lines, $534.28 estimated |
 | [tools/hexapod_sim.py](tools/hexapod_sim.py) | Stdlib-only simulator: FK/IK with joint limits and singularity guards, tripod/wave/ripple gaits, exact support-polygon stability margin, static servo load, BenchTwin-style electrical pre-flight, SVG output |
 | [tests/test_hexapods.py](tests/test_hexapods.py) | pytest suite for the simulator, the pre-flight, the BOM arithmetic and the numbers quoted in this guide |
 | [docs/](docs/) | Generated top-down gait figures for tripod, wave and ripple |
@@ -71,7 +71,7 @@ flowchart LR
    end, listen for skipped teeth, and read the current on the inline meter. Return any that
    skip, buzz at center, or will not hold.
 6. **Print and test one leg** before printing six.
-7. **First power-up:** attach servos three at a time (the pre-flight's start-up model), then
+7. **First power-up:** attach servos three at a time per servo rail (up to six across both rails in the conservative simultaneous pack-surge model), then
    measure idle, standing and walking current and feed the numbers back into the model (see
    "Custom designs" below).
 8. **Walk in order of safety:** wave (5 feet down), then ripple (4), then tripod (3).
@@ -214,8 +214,8 @@ How the columns are built, per MG996R at 6 V:
 - **Walking:** 0.70 A per servo, the middle of the 0.5-0.9 A running range.
 - **Burst:** legs that lift off together draw near-stall 2.5 A per servo while the rest run at
   0.9 A. In the tripod, two of a side's three legs lift at once: 6 × 2.5 + 3 × 0.9 = 17.70 A.
-- **Start-up:** servos jump to their first command when attached. Three at a time gives
-  3 × 2.5 + 6 × 0.25 = 9.00 A.
+- **Start-up:** servos jump to their first command when attached. Three at a time per rail gives
+  3 × 2.5 + 6 × 0.25 = 9.00 A per side (16.33 A pack-side if both rails step simultaneously).
 - **All-stall:** every servo on the rail stalled, 9 × 2.5 = 22.50 A. A fault case, not an
   operating point.
 - **Battery:** rail power ÷ (90% regulator efficiency × 7.4 V nominal).
@@ -263,8 +263,8 @@ not the servos.
 and check it:
 
 ```bash
-python builds/hexapods/tools/hexapod_sim.py --dump-design --design recommended > my-design.json
-python builds/hexapods/tools/hexapod_sim.py --preflight --design-file my-design.json
+python3 builds/hexapods/tools/hexapod_sim.py --dump-design --design recommended > my-design.json
+python3 builds/hexapods/tools/hexapod_sim.py --preflight --design-file my-design.json
 ```
 
 The loader rejects unknown keys, so a typo fails loudly instead of being ignored.
@@ -332,9 +332,8 @@ channel draws from that side's servo rail, so rerun the pre-flight first.
 
 > [!NOTE]
 > Two different robots are called Rocky. This track is @_deadpohl_'s talking hexapod. Casey
-> G's Rocky (context file, section 9) is an ESP32 desk robot with a screen face, a speaker, a
-> camera and a voice loop. Its build lives in `builds/rocky-desk/` on main and is not part of
-> this branch.
+> G's Rocky is an ESP32 desk robot with a screen face, a speaker, a camera and a voice loop;
+> its build guide lives in `builds/rocky-desk/` ([ROCKY-BUILD.md](../rocky-desk/ROCKY-BUILD.md)).
 
 ### Architecture
 
@@ -378,7 +377,7 @@ A camera frame costs Gemma 3 256 image tokens.
 
 By default macOS lets the GPU use about two-thirds of unified memory, roughly 16 GiB of
 24 GiB. The `iogpu.wired_limit_mb` setting can raise that, at the expense of everything else.
-The context does not say which Gemma size the reel uses; 4B is the largest that plausibly fits
+The reel does not say which Gemma size it uses; 4B is the largest that plausibly fits
 beside Whisper and XTTS-v2 in 12 GB.
 
 ### Latency (planning estimates)
@@ -458,16 +457,16 @@ not files from the project.
 | electronics | 4 | $71.48 |
 | power | 6 | $150.93 |
 | wiring | 7 | $75.93 |
-| filament | 1 | $39.98 |
+| filament | 1 | $30.00 |
 | hardware | 2 | $25.98 |
 | bearings | 1 | $8.99 |
 | tools | 2 | $16.99 |
 
-**BOM total (estimate, not ordered): $544.26**
+**BOM total (estimate, not ordered): $534.28**
 
 That is 25 lines to buy plus one $0.00 carry-over: the SO-101 precision screwdriver set
 (`reused_from_so101`), which has not been bought on the SO-101 side either. The PETG line is
-shared with Stringman, TK1, hand1 and dog1. A Bambu Lab sponsorship application that includes
+shared with Stringman, XLeRobot, TK1, hand1 and dog1. A Bambu Lab sponsorship application that includes
 PETG Basic spools was submitted Dec 5; under Bambu's rule, no reply by about Dec 19 means they
 cannot proceed, so the line stays budgeted. The two required traps are on `HEX-PWR-01`
 (18-servo stall current against a single BEC) and `HEX-ACT-01` (clone MG996R gear strip).
@@ -477,13 +476,13 @@ cannot proceed, so the line stays budgeted. The two required traps are on `HEX-P
 From the repository root (Python 3.11+, no third-party packages):
 
 ```bash
-python builds/hexapods/tools/hexapod_sim.py --gait tripod                # one gait report
-python builds/hexapods/tools/hexapod_sim.py --gait all --preflight       # three gaits + pre-flight
-python builds/hexapods/tools/hexapod_sim.py --preflight --design naive   # 9 FAIL, exit code 1
-python builds/hexapods/tools/hexapod_sim.py --gait all --svg builds/hexapods/docs/hexapod.svg
-python builds/hexapods/tools/hexapod_sim.py --ik LF 200 160 -90          # one foot target
-python builds/hexapods/tools/hexapod_sim.py --gait tripod --com 0 20 --mass 2.3
-python builds/hexapods/tools/hexapod_sim.py --gait all --json            # machine-readable
+python3 builds/hexapods/tools/hexapod_sim.py --gait tripod                # one gait report
+python3 builds/hexapods/tools/hexapod_sim.py --gait all --preflight       # three gaits + pre-flight
+python3 builds/hexapods/tools/hexapod_sim.py --preflight --design naive   # 9 FAIL, exit code 1
+python3 builds/hexapods/tools/hexapod_sim.py --gait all --svg builds/hexapods/docs/hexapod.svg
+python3 builds/hexapods/tools/hexapod_sim.py --ik LF 200 160 -90          # one foot target
+python3 builds/hexapods/tools/hexapod_sim.py --gait tripod --com 0 20 --mass 2.3
+python3 builds/hexapods/tools/hexapod_sim.py --gait all --json            # machine-readable
 pytest builds/hexapods/tests/test_hexapods.py
 ```
 

@@ -62,6 +62,8 @@ ROW_CHECKS = frozenset({"schema", "price"})
 
 # Built by concatenation so that this file does not trip its own scan.
 LEAK_NEEDLES: tuple[str, ...] = (
+    "C:" + "\\" + "Users" + "\\",
+    "C:" + "/" + "Users" + "/",
     "/" + "Users" + "/",
     "/" + "home" + "/",
     "/" + "var" + "/" + "folders" + "/",
@@ -69,7 +71,7 @@ LEAK_NEEDLES: tuple[str, ...] = (
 FILE_URL = "file" + ":" + "///"
 MAX_LEAKS_PER_FILE = 20
 
-WEB_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+WEB_URL_RE = re.compile(r"""https?://[^\s)\]>'"`]+""", re.IGNORECASE)
 SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 NETWORK_SCHEME_RE = re.compile(r"^(?:https?|ftp|wss?):", re.IGNORECASE)
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
@@ -577,13 +579,21 @@ class Validator:
                 for token in row.shared_with:
                     if token in bs.PORTFOLIO_IDS or token in IGNORED_REFS:
                         continue
-                    if bs.resolve_ref(token, known) is None:
+                    resolved = bs.resolve_ref(token, known)
+                    if resolved is None:
                         self.warn(
                             "refs",
                             row.source,
                             row.line,
                             f"{row.id}: shared_with names {token!r}, which is neither a build "
                             f"nor a portfolio project ({', '.join(sorted(bs.PORTFOLIO_IDS))})",
+                        )
+                    elif resolved == build.slug:
+                        self.error(
+                            "refs",
+                            row.source,
+                            row.line,
+                            f"{row.id}: shared_with references its own build {build.slug!r}",
                         )
                 if not row.is_carryover:
                     continue
@@ -629,6 +639,34 @@ class Validator:
                     carry.row.line,
                     f"{carry.row.id}: no line in {carry.source}/bom.csv matches this carry-over "
                     "(by part number, URL, category or name); standalone cost counts it as $0",
+                )
+            elif (
+                carry.source is not None
+                and carry.method != "whole build"
+                and carry.match is not None
+            ):
+                carry_pn = op._part_key(carry.row.part_number)
+                match_pn = op._part_key(carry.match.part_number)
+                if carry_pn and match_pn and carry_pn != match_pn:
+                    self.error(
+                        "refs",
+                        carry.row.source,
+                        carry.row.line,
+                        f"{carry.row.id}: carry-over part_number {carry.row.part_number!r} "
+                        f"does not match {carry.source} {carry.match.id} "
+                        f"({carry.match.part_number!r})",
+                    )
+        for line in plan.cart:
+            if len(set(line.units.values())) > 1:
+                listed = ", ".join(
+                    f"${bs.money(unit)} in {slug}" for slug, unit in line.units.items()
+                )
+                first_slug = next(iter(line.units))
+                self.error(
+                    "price",
+                    f"builds/{first_slug}/bom.csv",
+                    None,
+                    f"cross-BOM unit_usd conflict on {line.key}: {listed}",
                 )
 
     # links ------------------------------------------------------------------------------
@@ -800,6 +838,40 @@ class Validator:
                     if value.startswith("//") or SCHEME_RE.match(value):
                         continue
                     self.check_target(path, value, line, "html", from_root=True)
+                if ident and ident.group(1) == "portfolio-data" and isinstance(data, dict):
+                    portfolio_doc = self.root / "study" / "TOTAL_KINEMATICS_PORTFOLIO.md"
+                    if portfolio_doc.is_file():
+                        doc_text = bs.read_text(portfolio_doc) or ""
+                        for design in data.get("designs", ()):
+                            if not isinstance(design, dict):
+                                continue
+                            design_slug = design.get("slug")
+                            if isinstance(design_slug, str) and design_slug.upper() not in doc_text.upper():
+                                self.error(
+                                    "html",
+                                    rel,
+                                    line,
+                                    f"#portfolio-data lists {design_slug!r}, which is absent "
+                                    "from study/TOTAL_KINEMATICS_PORTFOLIO.md",
+                                )
+                            cost_raw = design.get("cost_usd")
+                            if isinstance(cost_raw, str):
+                                cost_dec = bs._decimal(cost_raw)
+                                if cost_dec is not None:
+                                    full_fmt = bs.usd(cost_dec)
+                                    whole_fmt = (
+                                        f"${int(cost_dec):,}"
+                                        if cost_dec == cost_dec.to_integral_value()
+                                        else full_fmt
+                                    )
+                                    if full_fmt not in doc_text and whole_fmt not in doc_text:
+                                        self.error(
+                                            "html",
+                                            rel,
+                                            line,
+                                            f"#portfolio-data cost {full_fmt} for {design_slug!r} "
+                                            "does not match study/TOTAL_KINEMATICS_PORTFOLIO.md",
+                                        )
             elif kind in ("", "module", "text/javascript", "application/javascript"):
                 starts = _line_index(body)
                 for match in NETWORK_CALL_RE.finditer(body):
@@ -895,7 +967,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
     report = validate(args.root, allow_empty_builds=args.allow_empty_builds)
-    print(json.dumps(report.as_dict(), indent=2) if args.json else report.render())
+    print(
+        json.dumps(report.as_dict(), indent=2, allow_nan=False) if args.json else report.render()
+    )
     return 0 if report.ok else 1
 
 

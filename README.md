@@ -14,14 +14,14 @@ Build guides, priced bills of materials and pre-purchase tools for six open-sour
 | Build | Tier | BOM total | Standalone | Reference prices | Longest lead | Status | Key trap | Tool |
 | --- | --- | ---: | ---: | --- | ---: | --- | --- | --- |
 | [SO-101 leader + follower arms](builds/so-101/SO101-BUILD.md) | Committed | $348.18 | $348.18 | Official BOM $229.88; WowRobo kit $259.00 | 10 days | not yet ordered | STS3215 variants: 7x C001, 2x C044, 3x C046, all 7.4 V; never the 12 V C047 | [`verify_servos.py`](builds/so-101/tools/verify_servos.py) |
-| [Stringman cable robot](builds/stringman/STRINGMAN-BUILD.md) | Committed | $634.05 | $640.04 | DIY kit (out of stock) $655.00; Assembled $965.00 | 21 days | not yet ordered | Buy the 4x DM-H6215 through the BOM's Foxtech link (~$61, not ~$91 each); anchors need wall studs | [`room_calculator.py`](builds/stringman/tools/room_calculator.py) |
-| [AmazingHand](builds/amazinghand/BUILD_GUIDE.md) | Committed | $134.39 | $154.99 | Seeed right-hand kit $99.00 | 14 days | not yet ordered | SCS0009 single-axis C001 only (not C013); 5 V class, never a 12 V rail; unique IDs per hand | [`so101_hand_bridge.py`](builds/amazinghand/tools/so101_hand_bridge.py) |
+| [Stringman cable robot](builds/stringman/STRINGMAN-BUILD.md) | Committed | $631.05 | $637.04 | DIY kit (out of stock) $655.00; Assembled $965.00 | 21 days | not yet ordered | Buy the 4x DM-H6215 through the BOM's Foxtech link (~$61, not ~$91 each); anchors need wall studs | [`room_calculator.py`](builds/stringman/tools/room_calculator.py) |
+| [AmazingHand](builds/amazinghand/BUILD_GUIDE.md) | Committed | $171.82 | $192.42 | Seeed right-hand kit $99.00 | 14 days | not yet ordered | SCS0009 single-axis C001 only (not C013); 5 V class, never a 12 V rail; unique IDs per hand | [`so101_hand_bridge.py`](builds/amazinghand/tools/so101_hand_bridge.py) |
 | [XLeRobot mobile manipulator](builds/xlerobot/XLEROBOT-BUILD.md) | Next tier | $523.55 | $871.73 | Upstream headline $660.00 | 10 days | not yet ordered | 12 V LiFePO4 reaches the servos only through the 15 A fuse, the E-stop and two locked 7.4 V bucks; never straight to a servo board | [`omni_kinematics.py`](builds/xlerobot/tools/omni_kinematics.py) |
-| [Rocky desk companion](builds/rocky-desk/ROCKY-BUILD.md) | Next tier | $75.52 | $75.52 | — | 5 days | not yet ordered | ESP32-S3 N16R8: GPIO35-37 belong to the PSRAM; the INMP441 mic is 3.3 V only | [`rocky_brain.py`](builds/rocky-desk/host/rocky_brain.py) |
-| [Hexapods](builds/hexapods/HEXAPOD-GUIDE.md) | Next tier | $544.26 | $550.25 | — | 7 days | not yet ordered | 18x MG996R can stall-draw about 45 A: one 10 A 6 V UBEC per side, never straight off the 2S pack | [`hexapod_sim.py`](builds/hexapods/tools/hexapod_sim.py) |
-| **All builds** | | **$2,259.95** | $2,640.71 | | 21 days | | | |
+| [Rocky desk companion](builds/rocky-desk/ROCKY-BUILD.md) | Next tier | $86.92 | $86.92 | — | 5 days | not yet ordered | ESP32-S3 N16R8: GPIO35-37 belong to the PSRAM; the INMP441 mic is 3.3 V only | [`rocky_brain.py`](builds/rocky-desk/host/rocky_brain.py) |
+| [Hexapods](builds/hexapods/HEXAPOD-GUIDE.md) | Next tier | $534.28 | $540.27 | — | 7 days | not yet ordered | 18x MG996R can stall-draw about 45 A: one 10 A 6 V UBEC per side, never straight off the 2S pack | [`hexapod_sim.py`](builds/hexapods/tools/hexapod_sim.py) |
+| **All builds** | | **$2,295.80** | $2,676.56 | | 21 days | | | |
 
-Ordered together, the 6 builds cost **$2,259.95**. Bought one at a time they would cost $2,640.71, because Stringman, AmazingHand, XLeRobot and Hexapods reuse parts from SO-101; sharing saves $380.76.
+Ordered together, the 6 builds cost **$2,295.80**. Bought one at a time they would cost $2,676.56, because Stringman, AmazingHand, XLeRobot and Hexapods reuse parts from SO-101; sharing saves $380.76.
 
 <!-- bom-matrix:end -->
 
@@ -50,7 +50,7 @@ These four parts are easy to order wrong, so a BOM line naming one fails validat
 
 | Part | Used in | What goes wrong |
 | --- | --- | --- |
-| Feetech STS3215 | SO-101, XLeRobot, Stringman | One name covers several gear ratios and voltages. The SO-101 pair needs 7× C001, 2× C044 and 3× C046, all 7.4 V; the 12 V C047 does not belong on these buses. |
+| Feetech STS3215 | SO-101, XLeRobot, Stringman | One name covers several gear ratios and voltages. SO-101 needs 7× C001, 2× C044 and 3× C046 (7.4 V); XLeRobot adds 5× C001 (7.4 V); Stringman uses 2× C001 (7.4 V, 7.5 V gripper rail); the 12 V C047 does not belong on any of these buses. |
 | Feetech SCS0009 | AmazingHand | Buy the single-axis C001, not the dual-axis C013. It is a 5 V-class servo, so never put it on a 12 V rail, and two hands on one bus need distinct IDs. |
 | DM-H6215 | Stringman | About $61 each through the BOM's Foxtech link against about $91 bought singly elsewhere. |
 | MG996R | Hexapods | Eighteen of them can stall-draw about 45 A. Feed each side from its own 10 A 6 V UBEC, never straight from the 2S pack. |
@@ -70,7 +70,7 @@ These are designed in their own repositories and are not built from this one; th
 
 ## Quickstart
 
-Python 3.12 or newer, because LeRobot needs it and the SO-101 tests check for it; the root tools also run on 3.11. The tools and tests use only the standard library; pytest and ruff are the only development dependencies.
+Python 3.11 through 3.14 are tested in CI for all tools and test suites (LeRobot itself requires Python 3.12+ at hardware setup time). The tools and tests use only the standard library; pytest and ruff are the only development dependencies.
 
 ```sh
 python3 -m venv .venv

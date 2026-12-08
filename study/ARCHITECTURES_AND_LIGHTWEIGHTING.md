@@ -51,7 +51,7 @@
 |---|---|---|
 | **7th-DOF Redundancy (Swivel Angle / Null Space)** | End-effector pose in 3D space uses `6` constraints (`x, y, z, roll, pitch, yaw`). A `7`-DOF arm leaves a **1-DOF self-motion manifold**—the elbow can orbit around the shoulder-to-wrist line without moving the hand. | `TK1` v1 uses `5`-DOF arms (`shoulder pitch/roll`, `arm yaw`, `elbow`, `wrist roll`)—forcing top-down side grasps at a `0.5–0.6 m` table. Moving to `7`-DOF in a future `TK2` arm allows **elbow placement** to clear torso/table obstacles, dodge joint singularities, and minimize gravity-holding torque on `RS02`/`RS00`/`EL05` joints. |
 | **Backdrivability (Low Reflected Inertia)** | Low gear ratios or transparent drives (planetary/capstan/quasi-direct-drive) let external forces spin the motor backward smoothly without stripping gears. | Enables **compliant contact** during table/drawer manipulation, safer human proximity, and **direct kinesthetic teaching** (grab the arm itself to record demos—removing the need for a separate leader arm like `SO-101`'s 2-arm rig!). |
-| **Cost Anchor (`~$2,000` per arm)** | `~$2,000` scratch-built printed 7-DOF arm vs `~$290–300` for an entire `SO-101` leader+follower pair. | Confirms the right sequencing: learn imitation learning and manipulation on `SO-101` (`$300`) and `TK1`'s `5`-DOF arms first, then study Kevin Wood's build once unlocked as the blueprint for a `TK2` 7-DOF compliant arm. |
+| **Cost Anchor (`~$2,000` per arm)** | `~$2,000` scratch-built printed 7-DOF arm vs `$348.18` US-retail all-in (`$229.88` official Alibaba) for an entire `SO-101` leader+follower pair. | Confirms the right sequencing: learn imitation learning and manipulation on `SO-101` (`$348.18` all-in) and `TK1`'s `5`-DOF arms first, then study Kevin Wood's build once unlocked as the blueprint for a `TK2` 7-DOF compliant arm. |
 
 ---
 
@@ -68,7 +68,7 @@
 | **Axis Count** | **Unresolved discrepancy:** `@coco_.labs` bio says **5-axis**; the video says **6-axis** | **Do not order parts** until the exact kinematic chain and DOF count are verified directly from the STLs/guide |
 | **Part Count & CAD** | **`332` total parts**, **`97` free STLs** | Substantially higher mechanical assembly complexity than `SO-101` |
 | **Actuation & Mechanics** | **`7` motors**, **`18` bearings**, **capstan drives** | Bearing-supported capstan drums eliminate gear backlash and give smooth mechanical transmission |
-| **Estimated Cost & Docs** | **`~€490`** with a **`128`-step build guide** | Higher capital and assembly commitment than an all-in `SO-101` pair (`$290–300`) before shipping |
+| **Estimated Cost & Docs** | **`~€490`** with a **`128`-step build guide** | Higher capital and assembly commitment than an all-in `SO-101` pair (`$348.18` US retail / `$229.88` Alibaba) before shipping |
 | **Access Status** | **Gated behind commenting `"COCO"` — offered, not yet posted** | Links and free STLs are not yet pulled locally |
 
 ### Why Capstan Drives Matter — And When to Trigger the Backup

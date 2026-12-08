@@ -4,8 +4,10 @@
 
 // Self-contained C++17 expressive eye animator and critically-damped,
 // slew-clamped pan/tilt head controller for the Rocky desk companion.
-// Zero Arduino-only dependencies: compiles cleanly on ESP32 toolchains and
-// host C++17 compilers (`clang++ -std=c++17 -Wall -Wextra -Werror`).
+// Zero Arduino-only dependencies (requires C++17 for `inline constexpr`):
+// verified on host compilers (`clang++`/`g++ -std=c++17 -Wall -Wextra -Werror -Wpedantic`).
+// Target board: ESP32-S3-DevKitC-1 N16R8 (OPI PSRAM, arduino-esp32 3.x / ESP-IDF 5.x
+// with C++17 enabled; not yet compiled or flashed on physical ESP32 hardware).
 
 #include <algorithm>
 #include <cmath>
@@ -57,27 +59,62 @@ inline const char* eye_state_name(EyeState state) noexcept {
     return "IDLE";
 }
 
-inline float clamp_float(float value, float min_val, float max_val) noexcept {
-    if (!std::isfinite(value)) {
-        return std::max(min_val, std::min(0.0f, max_val));
+inline float clamp_float(
+    float value,
+    float min_val,
+    float max_val,
+    float neutral_val = 0.0f
+) noexcept {
+    if (!std::isfinite(min_val) || !std::isfinite(max_val)) {
+        return std::isfinite(neutral_val) ? neutral_val : 0.0f;
     }
-    return std::max(min_val, std::min(value, max_val));
+    const float lo = std::min(min_val, max_val);
+    const float hi = std::max(min_val, max_val);
+    if (std::isnan(value)) {
+        const float safe_neutral = std::isfinite(neutral_val) ? neutral_val : 0.0f;
+        return std::max(lo, std::min(safe_neutral, hi));
+    }
+    if (std::isinf(value)) {
+        return (value > 0.0f) ? hi : lo;
+    }
+    return std::max(lo, std::min(value, hi));
 }
 
 // Convert a signed joint angle (degrees from center) to an analog hobby-servo
 // PWM pulse width in microseconds, safely clamped to [500, 2500] us.
 // Standard 180-deg MG90S mapping: 1500 us = 0 deg, ~11.111 us/deg (+/-90 deg -> 500..2500 us).
+// Safety semantics:
+//   - NaN angle or invalid center/scale parameters -> safe neutral center (1500 us).
+//   - +Inf angle (uninverted) -> 2500 us; -Inf angle (uninverted) -> 500 us.
 inline std::uint16_t angle_to_pwm_us(
     float angle_deg,
     float center_us = static_cast<float>(kServoPwmCenterUs),
     float us_per_deg = 1000.0f / 90.0f,
     bool invert = false
 ) noexcept {
+    if (!std::isfinite(center_us) || !std::isfinite(us_per_deg) || us_per_deg <= 0.0f) {
+        return kServoPwmCenterUs;
+    }
+    const float min_us = static_cast<float>(kServoPwmMinUs);
+    const float max_us = static_cast<float>(kServoPwmMaxUs);
+    const float safe_center = clamp_float(
+        center_us,
+        min_us,
+        max_us,
+        static_cast<float>(kServoPwmCenterUs)
+    );
+    if (std::isnan(angle_deg)) {
+        return static_cast<std::uint16_t>(std::lround(safe_center));
+    }
     const float signed_deg = invert ? -angle_deg : angle_deg;
+    if (std::isinf(signed_deg)) {
+        return (signed_deg > 0.0f) ? kServoPwmMaxUs : kServoPwmMinUs;
+    }
     const float pulse = clamp_float(
-        center_us + (signed_deg * us_per_deg),
-        static_cast<float>(kServoPwmMinUs),
-        static_cast<float>(kServoPwmMaxUs)
+        safe_center + (signed_deg * us_per_deg),
+        min_us,
+        max_us,
+        safe_center
     );
     return static_cast<std::uint16_t>(std::lround(pulse));
 }
@@ -85,7 +122,9 @@ inline std::uint16_t angle_to_pwm_us(
 // Single-axis critically-damped (zeta = 1.0) position controller with hard
 // velocity/slew clamping and angle-range enforcement.
 // Uses the exact analytical critically-damped step so any positive dt is
-// unconditionally stable without overshoot from rest.
+// unconditionally stable without overshoot on step commands from rest
+// (mid-slew retargeting with nonzero initial velocity smoothly brakes to target
+// within mechanical travel limits).
 class SmoothServoAxis {
 public:
     SmoothServoAxis(
@@ -95,20 +134,20 @@ public:
         float max_slew_deg_per_sec,
         float initial_deg = 0.0f
     ) noexcept
-        : min_deg_(min_deg),
-          max_deg_(std::max(min_deg, max_deg)),
-          omega_(std::max(0.1f, natural_freq_rad_s)),
-          max_slew_(std::max(1.0f, max_slew_deg_per_sec)),
-          pos_(clamp_float(initial_deg, min_deg_, max_deg_)),
+        : min_deg_(sanitize_min_deg(min_deg, max_deg)),
+          max_deg_(sanitize_max_deg(min_deg, max_deg)),
+          omega_(sanitize_positive(natural_freq_rad_s, 0.1f, 1000.0f, kDefaultPanNaturalFreqRadS)),
+          max_slew_(sanitize_positive(max_slew_deg_per_sec, 1.0f, 10000.0f, kDefaultPanMaxSlewDegPerSec)),
+          pos_(clamp_float(initial_deg, min_deg_, max_deg_, 0.0f)),
           vel_(0.0f),
           target_(pos_) {}
 
     void set_target(float target_deg) noexcept {
-        target_ = clamp_float(target_deg, min_deg_, max_deg_);
+        target_ = clamp_float(target_deg, min_deg_, max_deg_, target_);
     }
 
     void reset(float position_deg) noexcept {
-        pos_ = clamp_float(position_deg, min_deg_, max_deg_);
+        pos_ = clamp_float(position_deg, min_deg_, max_deg_, 0.0f);
         target_ = pos_;
         vel_ = 0.0f;
     }
@@ -119,31 +158,43 @@ public:
         }
 
         const float prev_pos = pos_;
-        const float error = prev_pos - target_;
+        const double w = static_cast<double>(omega_);
+        const double dt = static_cast<double>(dt_sec);
+        const double w_dt = w * dt;
 
-        // Exact critically-damped solution:
-        // e(t) = (e0 + (v0 + w*e0)*t) * exp(-w*t)
-        // v(t) = (v0 - (v0 + w*e0)*w*t) * exp(-w*t)
-        const float exp_term = std::exp(-omega_ * dt_sec);
-        const float c2 = vel_ + (omega_ * error);
-        const float ideal_error = (error + (c2 * dt_sec)) * exp_term;
-        const float ideal_pos = target_ + ideal_error;
-        float next_vel = (vel_ - (c2 * omega_ * dt_sec)) * exp_term;
+        float ideal_pos = target_;
+        float next_vel = 0.0f;
+        if (w_dt < 30.0) {
+            // Exact critically-damped solution:
+            // e(t) = (e0 + (v0 + w*e0)*t) * exp(-w*t)
+            // v(t) = (v0 - (v0 + w*e0)*w*t) * exp(-w*t)
+            const double error = static_cast<double>(prev_pos) - static_cast<double>(target_);
+            const double v0 = static_cast<double>(vel_);
+            const double exp_term = std::exp(-w_dt);
+            const double c2 = v0 + (w * error);
+            const double ideal_error = (error + (c2 * dt)) * exp_term;
+            ideal_pos = static_cast<float>(static_cast<double>(target_) + ideal_error);
+            next_vel = static_cast<float>((v0 - (c2 * w_dt)) * exp_term);
+        }
 
         // Enforce hard slew-rate limit per step to protect micro-servo gears
         // and limit current spikes on the 5V desk rail.
-        const float max_step = max_slew_ * dt_sec;
+        const float span = max_deg_ - min_deg_;
+        const double max_step_d = static_cast<double>(max_slew_) * dt;
+        const float max_step = (max_step_d > static_cast<double>(span))
+                                   ? span
+                                   : static_cast<float>(max_step_d);
         const float raw_delta = ideal_pos - prev_pos;
-        float clamped_delta = raw_delta;
-        if (raw_delta > max_step) {
+        float clamped_delta = std::isfinite(raw_delta) ? raw_delta : 0.0f;
+        if (clamped_delta > max_step) {
             clamped_delta = max_step;
             next_vel = max_slew_;
-        } else if (raw_delta < -max_step) {
+        } else if (clamped_delta < -max_step) {
             clamped_delta = -max_step;
             next_vel = -max_slew_;
         }
 
-        float next_pos = prev_pos + clamped_delta;
+        float next_pos = clamp_float(prev_pos + clamped_delta, min_deg_, max_deg_, prev_pos);
 
         // Enforce hard mechanical travel limits.
         if (next_pos <= min_deg_) {
@@ -164,8 +215,8 @@ public:
             next_vel = 0.0f;
         }
 
-        pos_ = next_pos;
-        vel_ = clamp_float(next_vel, -max_slew_, max_slew_);
+        pos_ = clamp_float(next_pos, min_deg_, max_deg_, prev_pos);
+        vel_ = clamp_float(next_vel, -max_slew_, max_slew_, 0.0f);
         return pos_;
     }
 
@@ -177,6 +228,39 @@ public:
     float max_slew_deg_per_sec() const noexcept { return max_slew_; }
 
 private:
+    static float sanitize_min_deg(float min_deg, float max_deg) noexcept {
+        if (std::isfinite(min_deg) && std::isfinite(max_deg)) {
+            return std::min(min_deg, max_deg);
+        }
+        if (std::isfinite(min_deg)) {
+            return std::min(min_deg, 0.0f);
+        }
+        if (std::isfinite(max_deg)) {
+            return std::min(0.0f, max_deg);
+        }
+        return 0.0f;
+    }
+
+    static float sanitize_max_deg(float min_deg, float max_deg) noexcept {
+        if (std::isfinite(min_deg) && std::isfinite(max_deg)) {
+            return std::max(min_deg, max_deg);
+        }
+        if (std::isfinite(max_deg)) {
+            return std::max(0.0f, max_deg);
+        }
+        if (std::isfinite(min_deg)) {
+            return std::max(min_deg, 0.0f);
+        }
+        return 0.0f;
+    }
+
+    static float sanitize_positive(float value, float lo, float hi, float fallback) noexcept {
+        if (!std::isfinite(value)) {
+            return fallback;
+        }
+        return std::max(lo, std::min(value, hi));
+    }
+
     float min_deg_;
     float max_deg_;
     float omega_;
@@ -252,7 +336,7 @@ public:
     void set_state(EyeState new_state) noexcept {
         if (state_ != new_state) {
             state_ = new_state;
-            state_elapsed_sec_ = 0.0f;
+            state_elapsed_sec_ = 0.0;
             if (state_ == EyeState::SLEEPING) {
                 blinking_ = false;
                 blink_elapsed_sec_ = 0.0f;
@@ -289,7 +373,7 @@ public:
             return snapshot();
         }
 
-        state_elapsed_sec_ += dt_sec;
+        state_elapsed_sec_ += static_cast<double>(dt_sec);
 
         // 1. State-driven target facial parameters.
         float target_base_openness = 1.0f;
@@ -321,12 +405,12 @@ public:
                 target_brow_tilt = -6.0f;
                 // Gentle contemplative upward-sideways eye drift.
                 gaze_x = clamp_float(
-                    pupil_target_x_ + (0.28f * std::sin(state_elapsed_sec_ * 1.4f)),
+                    pupil_target_x_ + (0.28f * static_cast<float>(std::sin(state_elapsed_sec_ * 1.4))),
                     -1.0f,
                     1.0f
                 );
                 gaze_y = clamp_float(
-                    pupil_target_y_ + 0.30f + (0.08f * std::cos(state_elapsed_sec_ * 2.1f)),
+                    pupil_target_y_ + 0.30f + (0.08f * static_cast<float>(std::cos(state_elapsed_sec_ * 2.1))),
                     -1.0f,
                     1.0f
                 );
@@ -335,9 +419,10 @@ public:
             case EyeState::SPEAKING:
                 target_base_openness = 0.96f;
                 // Subtle animated cheek-lift cadence synced to speech energy.
-                target_lower_lid = 0.14f + (0.08f * (0.5f + (0.5f * std::sin(state_elapsed_sec_ * 9.0f))));
+                target_lower_lid =
+                    0.14f + (0.08f * (0.5f + (0.5f * static_cast<float>(std::sin(state_elapsed_sec_ * 9.0)))));
                 target_pupil_scale = 1.06f;
-                target_brow_tilt = 3.0f * std::sin(state_elapsed_sec_ * 4.0f);
+                target_brow_tilt = 3.0f * static_cast<float>(std::sin(state_elapsed_sec_ * 4.0));
                 break;
 
             case EyeState::SLEEPING:
@@ -453,7 +538,7 @@ private:
 
     std::uint32_t rng_state_;
     EyeState state_ = EyeState::IDLE;
-    float state_elapsed_sec_ = 0.0f;
+    double state_elapsed_sec_ = 0.0;
 
     float base_openness_ = 1.0f;
     float lower_lid_ratio_ = 0.0f;
@@ -498,30 +583,45 @@ public:
     }
 
     void look_left(float angle_deg = -45.0f) noexcept {
-        const float target = -std::fabs(angle_deg);
+        if (eyes_.state() == EyeState::SLEEPING) {
+            return;
+        }
+        const float target = std::isfinite(angle_deg) ? -std::fabs(angle_deg) : 0.0f;
         set_state(EyeState::CURIOUS);
         set_pose_target(target, 0.0f);
     }
 
     void look_right(float angle_deg = 45.0f) noexcept {
-        const float target = std::fabs(angle_deg);
+        if (eyes_.state() == EyeState::SLEEPING) {
+            return;
+        }
+        const float target = std::isfinite(angle_deg) ? std::fabs(angle_deg) : 0.0f;
         set_state(EyeState::CURIOUS);
         set_pose_target(target, 0.0f);
     }
 
     void look_up(float angle_deg = 25.0f) noexcept {
-        const float target = std::fabs(angle_deg);
+        if (eyes_.state() == EyeState::SLEEPING) {
+            return;
+        }
+        const float target = std::isfinite(angle_deg) ? std::fabs(angle_deg) : 0.0f;
         set_state(EyeState::CURIOUS);
         set_pose_target(0.0f, target);
     }
 
     void look_down(float angle_deg = -20.0f) noexcept {
-        const float target = -std::fabs(angle_deg);
+        if (eyes_.state() == EyeState::SLEEPING) {
+            return;
+        }
+        const float target = std::isfinite(angle_deg) ? -std::fabs(angle_deg) : 0.0f;
         set_state(EyeState::CURIOUS);
         set_pose_target(0.0f, target);
     }
 
     void center() noexcept {
+        if (eyes_.state() == EyeState::SLEEPING) {
+            return;
+        }
         set_state(EyeState::IDLE);
         set_pose_target(0.0f, 0.0f);
     }

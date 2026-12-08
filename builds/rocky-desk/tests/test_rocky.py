@@ -15,6 +15,7 @@ import csv
 import importlib.util
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -271,8 +272,68 @@ def test_bom_csv_schema_and_exact_penny_sum() -> None:
         assert int(row["lead_time_days"]) > 0
         total_usd += expected_line
 
-    # Verify Rocky stays the lowest-cost build (<$100) and matches ROCKY-BUILD.md ($75.52).
-    assert round(total_usd, 2) == 75.52
+    # Verify Rocky stays the lowest-cost build (<$100) and matches ROCKY-BUILD.md ($86.92).
+    assert round(total_usd, 2) == 86.92
+
+
+def test_python_non_finite_sleep_gating_cost_cli_and_nlp_hardening() -> None:
+    # NaN and bool pan/tilt inputs fail safe to 0.0 (center), while +/-Inf clamp to limits
+    assert rocky_brain.clamp_pan(math.nan) == 0.0
+    assert rocky_brain.clamp_tilt(math.nan) == 0.0
+    assert rocky_brain.clamp_pan(True) == 0.0  # type: ignore[arg-type]
+    assert rocky_brain.clamp_tilt(False) == 0.0  # type: ignore[arg-type]
+    assert rocky_brain.clamp_pan(math.inf) == rocky_brain.PAN_MAX_DEG
+    assert rocky_brain.clamp_pan(-math.inf) == rocky_brain.PAN_MIN_DEG
+    assert rocky_brain.clamp_tilt(math.inf) == rocky_brain.TILT_MAX_DEG
+    assert rocky_brain.clamp_tilt(-math.inf) == rocky_brain.TILT_MIN_DEG
+
+    # on_thinking must stay gated while SLEEPING
+    brain = rocky_brain.RockyBrain()
+    brain.handle_command("go to sleep")
+    thinking = brain.on_thinking()
+    assert thinking.state == rocky_brain.EyeState.SLEEPING.value
+    assert thinking.eyelid_openness == 0.0
+    assert thinking.sleeping_gated is True
+    assert thinking.spoken_reply == ""
+
+    # Cost model & CLI reject NaN / Inf / negative inputs cleanly
+    for bad_val in (math.nan, math.inf, -math.inf, True):
+        with pytest.raises((TypeError, ValueError)):
+            rocky_brain.estimate_monthly_cost(interactions_per_day=bad_val)  # type: ignore[arg-type]
+    for bad_cli in ("nan", "inf", "-5"):
+        with pytest.raises(SystemExit) as exc:
+            rocky_brain.main(["--cost", "--interactions-per-day", bad_cli, "--json"])
+        assert exc.value.code == 2
+
+    # Unrelated numbers, negative signs, negations, and non-spatial phrasal verbs
+    for phrase, expected_pan in (
+        ("In 5 minutes look left", -45.0),
+        ("look left at the 2 monitors", -45.0),
+        ("look left -30", -45.0),
+        ("look left 30 degrees", -30.0),
+        ("look left 30", -30.0),
+    ):
+        b = rocky_brain.RockyBrain()
+        frame = b.handle_command(phrase)
+        assert frame.intent == rocky_brain.Intent.LOOK_LEFT.value, phrase
+        assert frame.pan_deg == expected_pan, phrase
+
+    b_up = rocky_brain.RockyBrain()
+    up_frame = b_up.handle_command("look up 3 times")
+    assert up_frame.intent == rocky_brain.Intent.LOOK_UP.value
+    assert up_frame.tilt_deg == 25.0
+
+    for negated_or_idiom in (
+        "don't look left",
+        "do not go to sleep",
+        "never wake up",
+        "stop looking right",
+        "look up the weather",
+        "look up a recipe for pasta",
+        "check what is left on my list",
+    ):
+        parsed = rocky_brain.parse_voice_intent(negated_or_idiom)
+        assert parsed.intent == rocky_brain.Intent.UNKNOWN, negated_or_idiom
 
 
 def test_no_personal_local_paths_committed() -> None:
@@ -295,6 +356,7 @@ CPP_HARNESS = r"""
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 namespace {
 
@@ -314,10 +376,39 @@ bool approx(float a, float b, float tol = 0.05f) {
 int main() {
     using namespace rocky;
 
-    // 1. Angle clamping & PWM helper sanity.
+    // 1. Angle clamping & PWM helper sanity (including NaN / +/-Inf fail-safe).
     require(angle_to_pwm_us(0.0f) == 1500U, "0 deg must map to 1500 us");
     require(angle_to_pwm_us(180.0f) == 2500U, "PWM must clamp at 2500 us");
     require(angle_to_pwm_us(-180.0f) == 500U, "PWM must clamp at 500 us");
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    require(angle_to_pwm_us(kNan) == 1500U, "NaN angle must fail-safe to 1500 us center");
+    require(angle_to_pwm_us(kNan, 1500.0f, 1000.0f / 90.0f, true) == 1500U,
+            "inverted NaN angle must fail-safe to 1500 us center");
+    require(angle_to_pwm_us(kInf) == 2500U, "+Inf angle must saturate to 2500 us");
+    require(angle_to_pwm_us(-kInf) == 500U, "-Inf angle must saturate to 500 us");
+    require(angle_to_pwm_us(kInf, 1500.0f, 1000.0f / 90.0f, true) == 500U,
+            "inverted +Inf angle must saturate to 500 us");
+    require(angle_to_pwm_us(10.0f, kNan) == 1500U, "NaN center_us must fail-safe to 1500 us");
+    require(angle_to_pwm_us(10.0f, 1500.0f, kNan) == 1500U, "NaN scale must fail-safe to 1500 us");
+
+    // 1b. SmoothServoAxis non-finite ctor/target and huge-dt overflow protection.
+    SmoothServoAxis bad_axis(kNan, kInf, kNan, kInf, kNan);
+    bad_axis.set_target(kNan);
+    float pos_bad = bad_axis.update(0.02f);
+    require(std::isfinite(pos_bad), "SmoothServoAxis with bad ctor args must stay finite");
+
+    SmoothServoAxis huge_dt_axis(-60.0f, 60.0f, 0.0f, 10.0f, 180.0f);
+    huge_dt_axis.set_target(45.0f);
+    float pos_huge = huge_dt_axis.update(1e37f);
+    require(std::isfinite(pos_huge) && approx(pos_huge, 45.0f, 1e-3f),
+            "update(1e37f) must snap cleanly to target without NaN latch");
+    require(std::isfinite(huge_dt_axis.velocity_deg_per_sec()),
+            "velocity after update(1e37f) must stay finite");
+    huge_dt_axis.set_target(-30.0f);
+    float pos_after = huge_dt_axis.update(0.02f);
+    require(std::isfinite(pos_after) && pos_after >= -60.0f && pos_after <= 60.0f,
+            "subsequent update after huge dt must remain finite and bounded");
 
     RockyHeadController ctrl(0x12345678U);
 
@@ -420,6 +511,19 @@ int main() {
     require(approx(frame.pan_deg, 0.0f, 0.05f), "sleep pan 0");
     require(approx(frame.tilt_deg, -20.0f, 0.05f), "sleep tilt -20");
 
+    // 5b. Look commands must remain gated while SLEEPING (matches RockyBrain).
+    ctrl.look_left();
+    frame = ctrl.update(dt);
+    require(frame.eyes.state == EyeState::SLEEPING, "look_left while SLEEPING stays SLEEPING");
+    require(approx(ctrl.motion().pan_target_deg(), 0.0f, 1e-3f), "sleep pan target unchanged");
+    ctrl.look_right();
+    ctrl.look_up();
+    ctrl.look_down();
+    ctrl.center();
+    frame = ctrl.update(dt);
+    require(frame.eyes.state == EyeState::SLEEPING, "all look commands gated while SLEEPING");
+    require(approx(ctrl.motion().tilt_target_deg(), -20.0f, 1e-3f), "sleep tilt target unchanged");
+
     // 6. Wake up restores open eyes and centered pose.
     ctrl.wake_up();
     for (int i = 0; i < 150; ++i) {
@@ -429,6 +533,32 @@ int main() {
     require(frame.eyes.eyelid_openness > 0.95f, "wake eyelids must reopen");
     require(approx(frame.pan_deg, 0.0f, 0.05f), "wake pan 0");
     require(approx(frame.tilt_deg, 0.0f, 0.05f), "wake tilt 0");
+
+    // 6b. Non-finite look_left(NAN) fails safe to 0 deg and mid-slew retarget stays bounded.
+    ctrl.look_left(kNan);
+    require(approx(ctrl.motion().pan_target_deg(), 0.0f, 1e-3f), "look_left(NAN) defaults to 0");
+    ctrl.set_pose_target(60.0f, 35.0f);
+    for (int i = 0; i < 10; ++i) frame = ctrl.update(dt);
+    ctrl.set_pose_target(-60.0f, -25.0f);
+    for (int i = 0; i < 150; ++i) {
+        frame = ctrl.update(dt);
+        require(std::isfinite(frame.pan_deg) && frame.pan_deg >= kPanMinDeg && frame.pan_deg <= kPanMaxDeg,
+                "mid-slew reversal pan stays finite and within bounds");
+        require(std::isfinite(frame.tilt_deg) && frame.tilt_deg >= kTiltMinDeg && frame.tilt_deg <= kTiltMaxDeg,
+                "mid-slew reversal tilt stays finite and within bounds");
+    }
+
+    // 6c. Long-uptime EyeAnimator timer (double precision) does not stall at 100,000+ s.
+    EyeAnimator uptime_eyes(0xCAFEBABEU);
+    uptime_eyes.set_state(EyeState::THINKING);
+    for (int i = 0; i < 200; ++i) {
+        (void)uptime_eyes.update(1000.0f);  // 200,000 s elapsed
+    }
+    auto e_a = uptime_eyes.update(0.02f);
+    auto e_b = uptime_eyes.update(0.25f);
+    require(std::isfinite(e_a.pupil_x) && std::isfinite(e_b.pupil_x), "uptime pupil finite");
+    require(std::fabs(e_b.pupil_x - e_a.pupil_x) > 1e-4f,
+            "EyeAnimator must keep animating past float32 ULP stall threshold");
 
     // 7. Cycle remaining expressive states (LISTENING, THINKING, SPEAKING, CURIOUS).
     const EyeState states[] = {
@@ -459,6 +589,8 @@ int main() {
 def test_firmware_rocky_eyes_compiles_and_passes_host_cpp17(tmp_path: Path) -> None:
     assert FIRMWARE_HEADER.exists()
     compiler = shutil.which("clang++") or shutil.which("g++")
+    if compiler is None and os.environ.get("ROCKY_REQUIRE_CPP") != "1":
+        pytest.skip("C++17 host compiler not installed")
     assert compiler is not None, "C++17 host compiler (clang++ or g++) is required"
 
     src_file = tmp_path / "test_rocky_eyes.cpp"

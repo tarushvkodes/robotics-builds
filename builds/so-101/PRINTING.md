@@ -29,7 +29,7 @@ This guide governs every printed structural part for the **SO-101 (April 2025)**
 3. Test-fit an actual STS3215 servo body (and cross-check pocket width against your measured servo width `W_servo`, nominal `24.7 mm`):
    - **PASS:** Servo slides into `Gauge_0.STL` (`24.700 mm` nominal pocket, i.e., `W_servo + 0.00` to `+0.10 mm`) with firm thumb pressure, sits flush with zero wobble, and does not bow or crack the side walls. (Use `Gauge_tight_1.STL` as a tighter reference check.)
    - **FAIL (too tight / interference fit, `< W_servo`):** Do NOT force with pliers or a mallet. Tune slicer parameters below and reprint the gauge until it passes.
-   - **FAIL (too loose / rattles, `> W_servo + 0.15 mm`):** Servo will shift under load and ruin LeRobot joint calibration. Tune flow/XY compensation and reprint the gauge.
+   - **FAIL (too loose / wobbles, `> W_servo + 0.10 mm`):** Servo will shift under load and ruin LeRobot joint calibration (noticeable play starts above `+0.10 mm`, and `> +0.15 mm` rattles freely). Tune flow/XY compensation and reprint the gauge.
 
 ### Slicer Calibration Fixes (If Gauge Fails)
 
@@ -37,7 +37,7 @@ This guide governs every printed structural part for the **SO-101 (April 2025)**
 |---|---|---|
 | Pocket tight only at first 2–3 layers | Increase **Elephant's Foot Compensation** to `0.15–0.20 mm` | Slightly lower bed temp (`55–60 °C` for PLA+) |
 | Pocket uniformly tight (`< W_servo`, binds on `Gauge_0.STL`) | Set **XY Hole Compensation** `+0.05` to `+0.15 mm` (or **XY Contour Compensation** `-0.05` to `-0.10 mm`) | Run flow-rate calibration (typically `0.95–0.98` for PLA+) |
-| Pocket loose (`> W_servo + 0.15 mm`, servo wobbles in `Gauge_0.STL`) | Check flow rate isn't under-extruding (`< 0.94`); set **XY Hole Compensation** `-0.05 mm` | Verify belt tension and stepper calibration |
+| Pocket loose (`> W_servo + 0.10 mm`, servo wobbles in `Gauge_0.STL`) | Check flow rate isn't under-extruding (`< 0.94`); set **XY Hole Compensation** `-0.05 mm` | Verify belt tension and stepper calibration |
 | Oval / skewed pocket | Check X/Y belt tension and frame squareness | Slow outer wall speed to `60–100 mm/s` |
 
 ---
@@ -66,7 +66,7 @@ This guide governs every printed structural part for the **SO-101 (April 2025)**
 | Leader arm plate (`STL/SO101/`) | ~390–450 g | ~16–20 hr | Includes ergonomic handle/trigger grip |
 | **Total pair** | **~780–900 g** | **~32–40 hr** | **Plan 2 full days of printing.** A single 1 kg spool leaves only ~100–220 g spare, which cannot absorb a failed 390–450 g arm plate. |
 
-> **Spool recommendation:** **Buy 2× 1 kg PLA+ spools up front (+$15)** so a mid-print failure never blocks the build; any unused filament rolls directly into Build #2 (AmazingHand).
+> **Spool recommendation:** **Buy 2× 1 kg PLA+ spools up front (+$15)** so a mid-print failure never blocks the build; any unused filament rolls directly into Build #3 (AmazingHand) or Rocky.
 
 ---
 

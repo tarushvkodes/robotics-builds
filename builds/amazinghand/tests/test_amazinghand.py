@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import subprocess
 import sys
 from decimal import Decimal
@@ -99,8 +100,8 @@ def _assert_valid_bom_csv(csv_path: Path, expected_total: Decimal) -> list[dict[
 # ---------------------------------------------------------------------------
 
 
-def test_single_hand_bom_exact_134_39() -> None:
-    rows = _assert_valid_bom_csv(BOM_SINGLE_PATH, Decimal("134.39"))
+def test_single_hand_bom_exact_171_82() -> None:
+    rows = _assert_valid_bom_csv(BOM_SINGLE_PATH, Decimal("171.82"))
     by_id = {row["id"]: row for row in rows}
 
     # Servos: 8 x $9.00 = $72.00
@@ -120,21 +121,25 @@ def test_single_hand_bom_exact_134_39() -> None:
     )
     assert mechanical_sub == Decimal("16.54")
 
-    # Prorated filament (~180g PLA+ + ~70g TPE) = $5.56
-    filament_sub = Decimal(by_id["ah-filament-pla-prorated"]["line_usd"]) + Decimal(
-        by_id["ah-filament-tpe-prorated"]["line_usd"]
+    # Whole-spool checkout filament (1 kg PLA+ $15.00 + 1 kg TPE 83A $27.99) = $42.99
+    filament_sub = Decimal(by_id["ah-filament-pla"]["line_usd"]) + Decimal(
+        by_id["ah-filament-tpe"]["line_usd"]
     )
-    assert filament_sub == Decimal("5.56")
+    assert filament_sub == Decimal("42.99")
+    assert Decimal(by_id["ah-filament-pla"]["qty"]) == Decimal(1)
+    assert Decimal(by_id["ah-filament-tpe"]["qty"]) == Decimal(1)
 
-    # Carry-over SO-101 driver board & 5V PSU must be $0.00 reused_from_so101
+    # Carry-over SO-101 driver board & 5V PSU must match SO-101 part numbers at $0.00
+    assert by_id["ah-driver-waveshare-carryover"]["part_number"] == "WS-25514"
+    assert by_id["ah-psu-5v-carryover"]["part_number"] == "PSU-5V-5A-5521"
     for carry_id in ("ah-driver-waveshare-carryover", "ah-psu-5v-carryover"):
         assert by_id[carry_id]["status"] == "reused_from_so101"
         assert Decimal(by_id[carry_id]["line_usd"]) == Decimal("0.00")
-        assert by_id[carry_id]["shared_with"] == "so101"
+        assert by_id[carry_id]["shared_with"] == "so-101"
 
 
-def test_pair_bom_exact_254_89_and_cashout_band() -> None:
-    rows = _assert_valid_bom_csv(BOM_PAIR_PATH, Decimal("254.89"))
+def test_pair_bom_exact_286_76_and_cashout_band() -> None:
+    rows = _assert_valid_bom_csv(BOM_PAIR_PATH, Decimal("286.76"))
     by_id = {row["id"]: row for row in rows}
 
     assert Decimal(by_id["ah-servo-scs0009"]["qty"]) == Decimal(16)
@@ -142,23 +147,16 @@ def test_pair_bom_exact_254_89_and_cashout_band() -> None:
     assert Decimal(by_id["ah-balljoint-m2-l19"]["qty"]) == Decimal(4)
     assert Decimal(by_id["ah-balljoint-m2-l19"]["line_usd"]) == Decimal("52.76")
 
-    prorated_pair_filament = Decimal(by_id["ah-filament-pla-prorated"]["line_usd"]) + Decimal(
-        by_id["ah-filament-tpe-prorated"]["line_usd"]
+    whole_spool_filament = Decimal(by_id["ah-filament-pla"]["line_usd"]) + Decimal(
+        by_id["ah-filament-tpe"]["line_usd"]
     )
-    assert prorated_pair_filament == Decimal("11.12")
+    assert whole_spool_filament == Decimal("42.99")
 
-    # Honest cash-out replaces prorated filament with full TPE spool ($27.99) + 2nd PLA+ ($15-$20)
-    tpe_spool = Decimal("27.99")
-    cashout_low = Decimal("254.89") - prorated_pair_filament + tpe_spool + Decimal("15.00")
-    cashout_high_with_3rd_board = (
-        Decimal("254.89")
-        - prorated_pair_filament
-        + tpe_spool
-        + Decimal("20.00")
-        + Decimal("11.00")
-    )
-    assert Decimal("285.00") <= cashout_low <= Decimal("305.00")
-    assert Decimal("285.00") <= cashout_high_with_3rd_board <= Decimal("305.00")
+    # Whole-spool checkout sits squarely in the honest $285-$305 band with or without 3rd board
+    cashout_base = Decimal("286.76")
+    cashout_with_3rd_board = cashout_base + Decimal("10.60")
+    assert Decimal("285.00") <= cashout_base <= Decimal("305.00")
+    assert Decimal("285.00") <= cashout_with_3rd_board <= Decimal("305.00")
 
 
 def test_all_four_hardware_traps_documented_in_bom_and_docs() -> None:
@@ -175,10 +173,11 @@ def test_all_four_hardware_traps_documented_in_bom_and_docs() -> None:
     assert "RS Online" in igus_trap
     assert "igus" in igus_trap.lower()
     assert "AliExpress" in igus_trap
+    assert "artnr=GFM-0608-04" in by_id["ah-bushing-igus-gfm0608"]["url"]
 
     bom_md = (BUILD_DIR / "AMAZINGHAND-BOM.md").read_text(encoding="utf-8")
-    assert "$134.39" in bom_md
-    assert "$254.89" in bom_md
+    assert "$171.82" in bom_md
+    assert "$286.76" in bom_md
     assert "$99" in bom_md
     assert "C013" in bom_md
     assert "RS Online" in bom_md
@@ -473,3 +472,59 @@ def test_cli_demo_and_validate_bus_guardrails() -> None:
     )
     assert bad_ids.returncode == 2
     assert "collision" in bad_ids.stderr.lower()
+
+
+def test_bom_part_number_variant_and_non_finite_hardening() -> None:
+    # Full BOM part numbers with SCS0009 prefix must normalize cleanly
+    assert validate_servo_variant("SCS0009-C001") == "C001"
+    assert validate_servo_variant("scs0009 c001") == "C001"
+    with pytest.raises(ServoVariantError, match="C013"):
+        validate_servo_variant("SCS0009-C013")
+
+    # Non-finite and boolean supply voltages must raise RailVoltageError (fail-closed)
+    for bad_v in (math.nan, math.inf, -math.inf, True, False):
+        with pytest.raises(RailVoltageError):
+            validate_supply_voltage(bad_v)  # type: ignore[arg-type]
+
+    # Non-finite kinematics parameters and inputs must raise ValueError
+    with pytest.raises(ValueError):
+        DifferentialKinematicsParams(k_flex=math.nan)
+    with pytest.raises(ValueError):
+        DifferentialKinematicsParams(servo_min_deg=math.inf)
+    with pytest.raises(ValueError):
+        finger_to_servos(math.nan, 0.0)
+    with pytest.raises(ValueError):
+        servos_to_finger(math.inf, 0.0)
+    with pytest.raises(ValueError):
+        deg_to_scs_ticks(math.nan)
+    with pytest.raises((TypeError, ValueError)):
+        scs_ticks_to_deg(True)  # type: ignore[arg-type]
+
+    bus = SimulatedSCSBus(supply_voltage_v=5.0)
+    bridge = SO101HandBridge([HandConfig(side="right", start_id=1)], bus)
+    with pytest.raises(ValueError):
+        bridge.command_lerobot_gripper(math.nan)
+
+    # CLI accepts SCS0009-C001 and exits 2 (no traceback) on NaN/Inf flags
+    ok_bom_pn = subprocess.run(
+        [sys.executable, str(BRIDGE_CLI_PATH), "--validate-bus", "--variant", "SCS0009-C001"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_bom_pn.returncode == 0, ok_bom_pn.stderr
+
+    for bad_argv in (
+        ["--validate-bus", "--voltage", "nan"],
+        ["--validate-bus", "--voltage", "inf"],
+        ["--lerobot-gripper", "nan"],
+        ["--lerobot-gripper", "inf"],
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE_CLI_PATH), *bad_argv],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, bad_argv
+        assert "Traceback" not in proc.stderr, bad_argv

@@ -66,12 +66,79 @@ EXPECTED_BOM_HEADERS: tuple[str, ...] = (
 )
 
 _NEGATED_VOLT_RE = re.compile(
-    r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+\d+(?:\.\d+)?\s*V\b",
+    r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+(?:DC\s*)?\d+(?:\.\d+)?\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])",
     re.IGNORECASE,
 )
-_TWELVE_V_RE = re.compile(r"(?<![.\d])12(?:\.0+)?\s*V\b", re.IGNORECASE)
-_VOLT_RE = re.compile(r"(?<![.\d])(\d+(?:\.\d+)?)\s*V\b", re.IGNORECASE)
+_TWELVE_V_RE = re.compile(
+    r"(?<![.\d])12(?:\.0+)?\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])",
+    re.IGNORECASE,
+)
+_VOLT_RE = re.compile(
+    r"(?<![.\d])(\d+(?:\.\d+)?)\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])",
+    re.IGNORECASE,
+)
 _C_CODE_RE = re.compile(r"(?:(?<![A-Z0-9])|STS?3215[-_ ]?)(C\d{3})(?![A-Z0-9])")
+
+_MAX_MANIFEST_BYTES = 10_000_000
+_MAX_JSON_DEPTH = 64
+
+
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-standard JSON tokens (NaN, Infinity, -Infinity) at parse time."""
+    raise ValueError(f"Non-standard JSON constant {token!r} is not allowed in manifests.")
+
+
+def _check_json_depth_and_size(
+    raw_text: str,
+    *,
+    max_depth: int = _MAX_JSON_DEPTH,
+    max_bytes: int = _MAX_MANIFEST_BYTES,
+) -> None:
+    """Enforce deterministic JSON size and nesting depth limits independent of Python version."""
+    encoded_len = len(raw_text.encode("utf-8"))
+    if encoded_len > max_bytes:
+        raise ValueError(
+            f"Manifest size ({encoded_len} bytes) exceeds maximum allowed ({max_bytes} bytes)."
+        )
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw_text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(
+                    f"JSON nesting depth exceeds maximum allowed ({max_depth})."
+                )
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _finite_float_arg(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val):
+        raise argparse.ArgumentTypeError(f"value must be finite (got {raw!r})")
+    return val
+
+
+def _sanitize_summary_value(value: Any) -> Any:
+    """Ensure manifest summary fields never leak NaN/Inf into strict RFC-8259 JSON."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return repr(value)
+    return value
 
 
 @dataclass(frozen=True)
@@ -847,12 +914,12 @@ def validate_manifest(
     ok = not any(issue.severity == "ERROR" for issue in issues)
     summary = {
         "mode": effective_mode,
-        "revision": manifest.get("revision", "SO-101"),
+        "revision": _sanitize_summary_value(manifest.get("revision", "SO-101")),
         "required_counts": dict(REQUIRED_VARIANT_COUNTS),
         "observed_counts": dict(observed_counts),
         "total_servos_observed": sum(observed_counts.values()),
-        "driver_boards": manifest.get("driver_boards", 0),
-        "power_supplies_5v": manifest.get("power_supplies_5v", 0),
+        "driver_boards": _sanitize_summary_value(manifest.get("driver_boards", 0)),
+        "power_supplies_5v": _sanitize_summary_value(manifest.get("power_supplies_5v", 0)),
         "usb_camera": _parse_has_camera(manifest.get("usb_camera", False)),
     }
     return ValidationReport(ok=ok, issues=issues, summary=summary)
@@ -1153,7 +1220,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--psu-voltage",
-        type=float,
+        type=_finite_float_arg,
         default=5.0,
         help="Power supply voltage when using --counts (default: 5.0).",
     )
@@ -1191,7 +1258,9 @@ def main(argv: list[str] | None = None) -> int:
     report: ValidationReport | None = None
     if args.manifest is not None:
         try:
-            data = json.loads(args.manifest.read_text(encoding="utf-8"))
+            raw_text = args.manifest.read_text(encoding="utf-8")
+            _check_json_depth_and_size(raw_text)
+            data = json.loads(raw_text, parse_constant=_reject_json_constant)
         except (OSError, ValueError, UnicodeDecodeError, RecursionError, OverflowError) as exc:
             print(f"Error reading manifest {args.manifest}: {exc}", file=sys.stderr)
             return 2

@@ -4,8 +4,8 @@
 Purchase lines are grouped into order waves for the Virginia winter break
 (parts in hand by Dec 17, build window through Jan 11):
 
-  wave 1  lead time of 14+ days (AliExpress, Foxtech, Neufangled): order first
-  wave 2  US retail, Amazon, Seeed US
+  wave 1  lead time of 14+ days (AliExpress, Foxtech): order first
+  wave 2  US retail, Amazon, Seeed US, Neufangled PCBs (short lead)
   wave 3  zero-lead local pickup, plus carry-overs another selected build already buys
 
 The same part bought by several builds becomes one cart line. Carry-over rows
@@ -54,7 +54,8 @@ FAMILY_NAMES = {
     "MG996": "MG996R",
     "MG996R": "MG996R",
 }
-VOLT_RE = re.compile(r"(?<![\d.])(\d{1,2}(?:\.\d)?)\s?V\b", re.IGNORECASE)
+VOLT_RE = re.compile(r"(?<![\d.-])(\d{1,2}(?:\.\d)?)\s?V\b", re.IGNORECASE)
+VOLTAGE_SPLIT_FAMILIES = frozenset({"STS3215", "SCS0009"})
 ACTUATOR_RE = re.compile(r"actuat|servo|motor", re.IGNORECASE)
 # Product URLs that identify a listing rather than a single product.
 GENERIC_URL_RE = re.compile(r"/s\?|[?&]q=|[?&]k=|search|/w/wholesale|github\.com", re.IGNORECASE)
@@ -103,8 +104,11 @@ def cart_key(row: bs.BomRow) -> str:
         family = FAMILY_NAMES[bs.compact(match.group(1))]
         if match.group(2):
             return f"{family}-{match.group(2).upper()}"
-        volt = VOLT_RE.search(f"{row.part_number} {row.item}")
-        return f"{family}@{volt.group(1)}V" if volt else family
+        if family in VOLTAGE_SPLIT_FAMILIES:
+            volt = VOLT_RE.search(f"{row.part_number} {row.item}")
+            if volt:
+                return f"{family}@{volt.group(1)}V"
+        return family
     part = _part_key(row.part_number)
     return part if part else "ITEM:" + bs.compact(row.item)
 
@@ -484,6 +488,23 @@ def _notes(plan: Plan) -> list[str]:
                 f"{c.build} {c.row.id}: no line in {c.source} matches this carry-over; "
                 "its standalone cost leaves it at $0."
             )
+    by_source: dict[str, list[CarryOver]] = {}
+    for c in plan.carryovers:
+        if c.source is not None:
+            by_source.setdefault(c.source, []).append(c)
+    for source, items in sorted(by_source.items()):
+        whole_consumers = sorted({c.build for c in items if c.method == "whole build"})
+        part_consumers = sorted(
+            {c.build for c in items if c.method != "whole build" and c.build not in whole_consumers}
+        )
+        if whole_consumers and part_consumers:
+            w_verb = "reuses" if len(whole_consumers) == 1 else "reuse"
+            p_verb = "reuses" if len(part_consumers) == 1 else "reuse"
+            notes.append(
+                f"Carry-over contention on {source}: {bs.join_names(whole_consumers)} {w_verb} "
+                f"the whole build while {bs.join_names(part_consumers)} {p_verb} individual "
+                "parts; zero-cost carry-over assumes sequential reuse, not simultaneous operation."
+            )
     missing = [line for line in plan.cart if plan.arrival(line.lead) == "misses break"]
     if missing:
         notes.append(
@@ -805,7 +826,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--builds", nargs="+", metavar="BUILD", help="only these builds (default: all)"
     )
     parser.add_argument("--json", action="store_true", help="print the plan as JSON")
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="exit 0 even when BOM parse errors cause rows to be omitted from the plan",
+    )
     args = parser.parse_args(argv)
+
+    if args.window_end < args.deadline:
+        print(
+            f"error: --window-end ({args.window_end.isoformat()}) cannot be earlier than "
+            f"--deadline ({args.deadline.isoformat()})",
+            file=sys.stderr,
+        )
+        return 2
 
     root = args.root.resolve()
     builds, issues = bs.load_builds(root)
@@ -830,7 +864,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json:
         data = plan_json(plan)
         data["bom_errors"] = [str(issue) for issue in errors]
-        print(json.dumps(data, indent=2))
+        print(json.dumps(data, indent=2, allow_nan=False))
     else:
         print(render_plan(plan))
         if errors:
@@ -839,7 +873,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "them); rows that failed to parse are left out.",
                 file=sys.stderr,
             )
-    return 0
+    return 1 if (errors and not args.allow_partial) else 0
 
 
 if __name__ == "__main__":

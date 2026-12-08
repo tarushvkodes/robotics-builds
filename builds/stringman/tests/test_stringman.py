@@ -45,13 +45,13 @@ BOM_HEADERS = [
     "shared_with",
     "trap_warning",
 ]
-BOM_TOTAL = Decimal("634.05")
+BOM_TOTAL = Decimal("631.05")
 VERIFIED_MAJOR_LINES = {
     "4x DM-H6215 motors via the BOM's Foxtech link": (("SM-01",), Decimal("244.00")),
     "cameras (2x Camera Module 3 + 1x Wide)": (("SM-05",), Decimal("97.00")),
     "Pi boards (2x 3A+ + 1x Zero 2 W)": (("SM-03", "SM-04"), Decimal("65.00")),
     "Neufangled custom PCBs and wires set": (("SM-02",), Decimal("55.00")),
-    "STS3215 gripper servos": (("SM-06",), Decimal("43.00")),
+    "STS3215 gripper servos": (("SM-06",), Decimal("40.00")),
     "two 24 V 5 A supplies": (("SM-07",), Decimal("39.40")),
     "microSD cards": (("SM-08",), Decimal("32.40")),
 }
@@ -159,7 +159,7 @@ def test_bom_round_trips_as_strict_rfc4180_csv() -> None:
     assert any('"' in line for line in text.splitlines()), "fields with commas must be quoted"
 
 
-def test_bom_line_totals_are_exact_and_sum_to_634_05(bom_rows: list[dict[str, str]]) -> None:
+def test_bom_line_totals_are_exact_and_sum_to_631_05(bom_rows: list[dict[str, str]]) -> None:
     total = Decimal(0)
     for row in bom_rows:
         assert re.fullmatch(r"\d+\.\d{2}", row["unit_usd"]), row["id"]
@@ -258,6 +258,7 @@ def test_arpeggio_bom_has_no_bno085_imu(bom_rows: list[dict[str, str]]) -> None:
 
 def test_manual_records_route_sensing_correction_and_site_rules(manual: str) -> None:
     for needle in (
+        "$631.05",
         "$634.05",
         "$965",
         "$795",
@@ -334,7 +335,7 @@ def test_order_schedule_waves_cover_the_bom(
     assert not assigned & carried
     for rid in carried:
         assert rid in schedule
-    for needle in ("$634.05", "Dec 17", "Jan 11", "Owen Hall", "estimate"):
+    for needle in ("$631.05", "$634.05", "Dec 17", "Jan 11", "Owen Hall", "estimate"):
         assert needle in schedule, needle
 
 
@@ -708,3 +709,39 @@ def test_cli_json_report_svg_and_errors(tmp_path: Path, capsys: pytest.CaptureFi
     capsys.readouterr()
     assert rc.main(["--length", "-1", "--width", "3", "--height", "2.4"]) == 2
     assert "error:" in capsys.readouterr().err
+
+
+def test_hardened_validators_center_min_tension_and_cli_edges(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    # power_line_budget and solve_statics reject zero/negative/non-finite inputs
+    for bad_len in (0.0, -2.0, math.nan, math.inf):
+        with pytest.raises(ValueError):
+            rc.power_line_budget(bad_len)
+    spec = rc.RoomSpec(**EXAMPLE_ROOM)
+    exits = rc.line_exits(spec)
+    for bad_w in (0.0, -5.0, math.nan, math.inf):
+        with pytest.raises(ValueError):
+            rc.solve_statics((2.0, 1.8, 1.0), exits, bad_w)
+
+    # center_column computes min_hub_z_m when floor_line_tension < min_tension_n
+    taut_spec = rc.RoomSpec(**EXAMPLE_ROOM, min_tension_n=3.5)
+    center = rc.center_column(taut_spec)
+    assert center.floor_line_tension_n < taut_spec.min_tension_n
+    assert center.min_hub_z_m is not None
+    assert center.min_hub_z_m > taut_spec.floor_reach_z_m
+    sol = rc.solve_hub(
+        taut_spec, taut_spec.length_m / 2, taut_spec.width_m / 2, center.min_hub_z_m
+    )
+    assert sol.peak_tension_n == pytest.approx(taut_spec.min_tension_n, rel=1e-6)
+
+    # CLI grid/level bounds, nested --svg parent creation, unwritable path, and infeasible exit 1
+    base = ["--length", "4.27", "--width", "3.66", "--height", "2.44"]
+    assert rc.main([*base, "--grid", "500"]) == 2
+    assert rc.main([*base, "--levels", "500"]) == 2
+    nested_svg = tmp_path / "nested" / "sub" / "room.svg"
+    assert rc.main([*base, "--grid", "4", "--levels", "3", "--svg", str(nested_svg)]) == 0
+    assert nested_svg.is_file()
+    assert rc.main([*base, "--grid", "4", "--levels", "3", "--svg", str(tmp_path)]) == 2
+    assert rc.main([*base, "--grid", "4", "--levels", "3", "--payload", "50", "--json"]) == 1
+    capsys.readouterr()

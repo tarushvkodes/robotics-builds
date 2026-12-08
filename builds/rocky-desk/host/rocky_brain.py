@@ -2,15 +2,17 @@
 """Host-side voice intent router, expressive head simulator, and cost model for Rocky.
 
 Zero external runtime dependencies (Python 3.11+ stdlib only).
-Emits `rocky.head.v1` JSON frames for the ESP32-S3 head firmware (`firmware/rocky_eyes.h`)
-and models monthly operating costs for Casey G's ~$2.25/month cloud voice loop versus
-a $0.00/month fully local Whisper + Gemma + XTTS stack.
+Serializes `rocky.head.v1` JSON frames to stdout (wire schema targeted for a planned
+Day 3 ESP32-S3 transport/sketch wrapping `firmware/rocky_eyes.h`) and models monthly
+operating costs for Casey G's ~$2.25/month cloud voice loop versus a $0.00/month
+fully local Whisper + Gemma + XTTS stack.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from dataclasses import asdict, dataclass
@@ -86,8 +88,8 @@ class HeadFrame:
         return asdict(self)
 
     def to_esp32_json(self, *, indent: int | None = None) -> str:
-        """Serialize frame as compact or pretty JSON for serial/WebSocket transport."""
-        return json.dumps(self.to_dict(), indent=indent, sort_keys=False)
+        """Serialize frame as compact or pretty RFC-8259 JSON for serial/WebSocket transport."""
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=False, allow_nan=False)
 
 
 @dataclass(frozen=True)
@@ -144,32 +146,104 @@ class MonthlyCostEstimate:
         return asdict(self)
 
 
+def _require_finite_number(name: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite real number (got {value!r})")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be a finite real number (got {value!r})")
+    return fval
+
+
+def _require_int_value(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer (got {value!r})")
+    return value
+
+
+def _non_negative_finite_float_arg(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val):
+        raise argparse.ArgumentTypeError(f"value must be finite (got {raw!r})")
+    if val < 0.0:
+        raise argparse.ArgumentTypeError(f"value must be non-negative (got {raw!r})")
+    return val
+
+
 def clamp_pan(pan_deg: float) -> float:
-    """Clamp pan angle strictly to [-60, +60] degrees."""
-    return max(PAN_MIN_DEG, min(PAN_MAX_DEG, float(pan_deg)))
+    """Clamp pan angle strictly to [-60, +60] degrees; NaN/non-numeric falls back to 0.0."""
+    if isinstance(pan_deg, bool) or not isinstance(pan_deg, (int, float)):
+        return 0.0
+    val = float(pan_deg)
+    if math.isnan(val):
+        return 0.0
+    if math.isinf(val):
+        return PAN_MAX_DEG if val > 0.0 else PAN_MIN_DEG
+    return max(PAN_MIN_DEG, min(PAN_MAX_DEG, val))
 
 
 def clamp_tilt(tilt_deg: float) -> float:
-    """Clamp tilt angle strictly to [-25, +35] degrees."""
-    return max(TILT_MIN_DEG, min(TILT_MAX_DEG, float(tilt_deg)))
+    """Clamp tilt angle strictly to [-25, +35] degrees; NaN/non-numeric falls back to 0.0."""
+    if isinstance(tilt_deg, bool) or not isinstance(tilt_deg, (int, float)):
+        return 0.0
+    val = float(tilt_deg)
+    if math.isnan(val):
+        return 0.0
+    if math.isinf(val):
+        return TILT_MAX_DEG if val > 0.0 else TILT_MIN_DEG
+    return max(TILT_MIN_DEG, min(TILT_MAX_DEG, val))
 
 
 def _normalize_text(text: str) -> str:
     lowered = text.strip().lower()
-    # Replace punctuation with spaces while preserving decimal numbers.
-    cleaned = re.sub(r"[^a-z0-9.\s]+", " ", lowered)
+    # Keep contractions intact for negation checks, preserve unary minus before digits,
+    # and replace remaining punctuation with spaces.
+    lowered = lowered.replace("\u2019", "'")
+    lowered = re.sub(r"([a-z])'([a-z])", r"\1'\2", lowered)
+    cleaned = re.sub(r"(?<!\w)-(\d)", r" -\1", lowered)
+    cleaned = re.sub(r"[^a-z0-9.'\-\s]+", " ", cleaned)
+    # Remove hyphens that are not unary minus signs attached to digits.
+    cleaned = re.sub(r"-(?!\d)", " ", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+_NEGATION_RE = re.compile(
+    r"\b(?:don't|do\s+not|never|stop|cannot|can't|no\s+longer)\b",
+    re.IGNORECASE,
+)
+_NON_SPATIAL_PHRASAL_RE = re.compile(
+    r"\b(?:look\s+up\s+(?:the|a|an|my|this|that|some|what|how|why|who|where)\b"
+    r"|what(?:'s|\s+is)\s+left\b"
+    r"|(?:nothing|anything|something|time|days?|minutes?)\s+left\b)",
+    re.IGNORECASE,
+)
+_ANGLE_WITH_UNIT_RE = re.compile(
+    r"(?<!\w)(-?\d+(?:\.\d+)?)\s*(?:deg|degs|degree|degrees)\b",
+    re.IGNORECASE,
+)
+_ANGLE_AFTER_DIR_RE = re.compile(
+    r"\b(?:left|right|up|upward|upwards|down|downward|downwards)\s+"
+    r"(-?\d+(?:\.\d+)?)"
+    r"(?!\s*(?:times?|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|"
+    r"monitors?|screens?|feet|ft|inches?|in|cm|mm|m)\b)\b",
+    re.IGNORECASE,
+)
+
+
 def _extract_angle_deg(normalized: str) -> float | None:
-    match = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:deg|degs|degree|degrees)?\b", normalized)
+    match = _ANGLE_WITH_UNIT_RE.search(normalized) or _ANGLE_AFTER_DIR_RE.search(normalized)
     if not match:
         return None
     try:
         value = float(match.group(1))
     except ValueError:
         return None
-    return value if value >= 0.0 else None
+    if not math.isfinite(value) or value < 0.0:
+        return None
+    return value
 
 
 # Ordered intent patterns: explicit wake/sleep first so phrases like
@@ -213,31 +287,33 @@ _INTENT_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
     (
         Intent.LOOK_LEFT,
         (
-            r"\b(?:look|turn|glance|pan|face|check)\b.*\bleft\b",
+            r"\b(?:look|turn|glance|pan|face)\b.*\bleft\b",
+            r"\bcheck\s+(?:to\s+(?:the|your)\s+|on\s+(?:the|your)\s+)?left\b",
             r"\bleft\s+(?:side|please|now)\b",
-            r"^left$",
+            r"^left(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
         ),
     ),
     (
         Intent.LOOK_RIGHT,
         (
-            r"\b(?:look|turn|glance|pan|face|check)\b.*\bright\b",
+            r"\b(?:look|turn|glance|pan|face)\b.*\bright\b",
+            r"\bcheck\s+(?:to\s+(?:the|your)\s+|on\s+(?:the|your)\s+)?right\b",
             r"\bright\s+(?:side|please|now)\b",
-            r"^right$",
+            r"^right(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
         ),
     ),
     (
         Intent.LOOK_UP,
         (
             r"\b(?:look|tilt|glance|point|face)\b.*\b(?:up|upward|upwards|ceiling|sky)\b",
-            r"^up$",
+            r"^up(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
         ),
     ),
     (
         Intent.LOOK_DOWN,
         (
             r"\b(?:look|tilt|glance|point|face)\b.*\b(?:down|downward|downwards|desk|floor)\b",
-            r"^down$",
+            r"^down(?:\s+-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?$",
         ),
     ),
 )
@@ -252,6 +328,15 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
             intent=Intent.UNKNOWN,
             raw_text=raw,
             normalized_text="",
+            requested_angle_deg=None,
+            confidence=0.0,
+        )
+
+    if _NEGATION_RE.search(normalized) or _NON_SPATIAL_PHRASAL_RE.search(normalized):
+        return ParsedIntent(
+            intent=Intent.UNKNOWN,
+            raw_text=raw,
+            normalized_text=normalized,
             requested_angle_deg=None,
             confidence=0.0,
         )
@@ -311,10 +396,17 @@ class RockyBrain:
         return self._build_frame(Intent.UNKNOWN, spoken_reply="Listening.", blink=False)
 
     def on_thinking(self) -> HeadFrame:
-        """Transition into `THINKING` state while STT/LLM runs."""
-        if self.state != EyeState.SLEEPING:
-            self.state = EyeState.THINKING
-            self.eyelid_openness = 0.78
+        """Transition into `THINKING` state while STT/LLM runs (gated while SLEEPING)."""
+        if self.state == EyeState.SLEEPING:
+            self.eyelid_openness = 0.0
+            return self._build_frame(
+                Intent.UNKNOWN,
+                spoken_reply="",
+                blink=False,
+                sleeping_gated=True,
+            )
+        self.state = EyeState.THINKING
+        self.eyelid_openness = 0.78
         return self._build_frame(Intent.UNKNOWN, spoken_reply="Thinking...", blink=False)
 
     def _build_frame(
@@ -518,35 +610,44 @@ def estimate_monthly_cost(
     ~$2.26/mo audio-only), while `LOCAL_DEFAULT_PROFILE` (Whisper+Gemma+XTTS)
     evaluates to $0.00/month API spend.
     """
-    if interactions_per_day < 0:
+    interactions = _require_finite_number("interactions_per_day", interactions_per_day)
+    days = _require_int_value("days_per_month", days_per_month)
+    audio_sec = _require_finite_number("avg_user_audio_sec", avg_user_audio_sec)
+    in_tok = _require_int_value("avg_input_tokens", avg_input_tokens)
+    out_tok = _require_int_value("avg_output_tokens", avg_output_tokens)
+    vis_frac = _require_finite_number("vision_fraction", vision_fraction)
+    vis_tok = _require_int_value("vision_tokens_per_frame", vision_tokens_per_frame)
+    reply_chars = _require_int_value("avg_reply_chars", avg_reply_chars)
+
+    if interactions < 0.0:
         raise ValueError("interactions_per_day must be non-negative")
-    if days_per_month <= 0:
+    if days <= 0:
         raise ValueError("days_per_month must be positive")
-    if avg_user_audio_sec < 0:
+    if audio_sec < 0.0:
         raise ValueError("avg_user_audio_sec must be non-negative")
-    if avg_input_tokens < 0 or avg_output_tokens < 0 or avg_reply_chars < 0:
+    if in_tok < 0 or out_tok < 0 or reply_chars < 0:
         raise ValueError("token and character counts must be non-negative")
-    if not (0.0 <= vision_fraction <= 1.0):
+    if not (0.0 <= vis_frac <= 1.0):
         raise ValueError("vision_fraction must be between 0.0 and 1.0")
-    if vision_tokens_per_frame < 0:
+    if vis_tok < 0:
         raise ValueError("vision_tokens_per_frame must be non-negative")
 
-    monthly_interactions = float(interactions_per_day) * float(days_per_month)
-    stt_minutes = monthly_interactions * (avg_user_audio_sec / 60.0)
+    monthly_interactions = interactions * float(days)
+    stt_minutes = monthly_interactions * (audio_sec / 60.0)
     stt_usd = stt_minutes * profile.stt_usd_per_min
 
-    llm_in_usd = (monthly_interactions * avg_input_tokens / 1_000_000.0) * (
+    llm_in_usd = (monthly_interactions * in_tok / 1_000_000.0) * (
         profile.llm_input_usd_per_1m
     )
-    llm_out_usd = (monthly_interactions * avg_output_tokens / 1_000_000.0) * (
+    llm_out_usd = (monthly_interactions * out_tok / 1_000_000.0) * (
         profile.llm_output_usd_per_1m
     )
     llm_usd = llm_in_usd + llm_out_usd
 
-    vision_tokens = monthly_interactions * vision_fraction * vision_tokens_per_frame
+    vision_tokens = monthly_interactions * vis_frac * vis_tok
     vision_usd = (vision_tokens / 1_000_000.0) * profile.llm_input_usd_per_1m
 
-    tts_usd = (monthly_interactions * avg_reply_chars / 1_000_000.0) * (
+    tts_usd = (monthly_interactions * reply_chars / 1_000_000.0) * (
         profile.tts_usd_per_1m_chars
     )
 
@@ -554,8 +655,8 @@ def estimate_monthly_cost(
     return MonthlyCostEstimate(
         profile_name=profile.name,
         mode=profile.mode,
-        interactions_per_day=float(interactions_per_day),
-        days_per_month=days_per_month,
+        interactions_per_day=interactions,
+        days_per_month=days,
         monthly_interactions=monthly_interactions,
         stt_usd=round(stt_usd, 4),
         llm_usd=round(llm_usd, 4),
@@ -658,7 +759,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--interactions-per-day",
-        type=float,
+        type=_non_negative_finite_float_arg,
         default=30.0,
         help="Average daily voice interactions for --cost (default: 30).",
     )
@@ -671,10 +772,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cost:
-        comparison = compare_cloud_vs_local(args.interactions_per_day)
+        try:
+            comparison = compare_cloud_vs_local(args.interactions_per_day)
+        except ValueError as exc:
+            parser.error(str(exc))
         if args.json_only:
             payload = {k: v.to_dict() for k, v in comparison.items()}
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(payload, indent=2, allow_nan=False))
         else:
             print(_format_cost_report(comparison))
         return 0

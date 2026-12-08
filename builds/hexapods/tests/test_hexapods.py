@@ -546,9 +546,79 @@ def test_static_joint_torque_lever_arms() -> None:
     femur, tibia = hs.static_joint_torques(leg, _q(0.0, 0.0, -90.0), 10.0)
     assert femur == pytest.approx(10.0 * hs.FEMUR_MM / 1000.0)  # foot straight below the knee
     assert tibia == pytest.approx(0.0, abs=1e-12)
-    assert hs.static_joint_torques(leg, _q(0.0, 0.0, -90.0), -10.0) == (femur, tibia)
+    with pytest.raises(ValueError, match="vertical_force_n"):
+        hs.static_joint_torques(leg, _q(0.0, 0.0, -90.0), -10.0)
+    with pytest.raises(ValueError, match="vertical_force_n"):
+        hs.static_joint_torques(leg, _q(0.0, 0.0, -90.0), math.nan)
     with pytest.raises(ValueError, match="femur"):
         _sim("tripod").peak_torque("coxa")
+
+
+def test_unilateral_ground_contact_forbids_suction_feet() -> None:
+    # Wave gait with 90 mm forward CoM offset: rear feet must unload to 0 N, never pull negative
+    report = _sim("wave", com=(90.0, 0.0))
+    assert report.stability_ok()
+    for sample in report.samples:
+        assert sample.loads_n
+        assert min(sample.loads_n.values()) >= 0.0
+        assert sum(sample.loads_n.values()) == pytest.approx(HEX.weight_n, rel=1e-9)
+        mx = sum(
+            f * (sample.feet[name].x - 90.0) for name, f in sample.loads_n.items()
+        )
+        my = sum(
+            f * sample.feet[name].y for name, f in sample.loads_n.items()
+        )
+        assert abs(mx) < 1e-5
+        assert abs(my) < 1e-5
+    # With unloaded rear feet, front legs carry extra weight and trip the 50% WARN threshold
+    assert report.torque_status() == "WARN"
+    assert report.peak_torque("femur")[2] > 0.50
+
+
+def test_nan_invalid_cli_and_malformed_design_files_fail_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert math.isnan(hs.stability_margin([(0, 0), (100, 0), (50, 100)], (math.nan, 0.0)))
+    assert math.isnan(hs.stability_margin([(math.nan, 0), (100, 0), (50, 100)], (0.0, 0.0)))
+
+    # Unreachable stance height where 0 targets solve must still emit strict RFC-8259 JSON
+    impossible = _sim("tripod", stance_height=500.0, steps=4)
+    assert impossible.targets_solved == 0
+    raw_json = json.dumps(impossible.to_dict(), allow_nan=False)
+    parsed = json.loads(raw_json)
+    assert all(v is None for v in parsed["joint_ranges_deg"].values())
+
+    # Invalid CLI flags exit 2 cleanly (no tracebacks, no false PASS)
+    for bad_argv in (
+        ["--com", "nan", "0"],
+        ["--mass", "nan"],
+        ["--mass", "0"],
+        ["--mass", "-2"],
+        ["--lift", "-30"],
+        ["--stride", "-10"],
+        ["--ik", "LF", "abc", "0", "0"],
+        ["--ik", "LF", "nan", "0", "0"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            hs.main(bad_argv)
+        assert exc.value.code == 2, bad_argv
+
+    # Malformed --design-file payloads (NaN, bad efficiency, string numbers, bad AWG, list) exit 2
+    base = hs.design_to_dict(hs.recommended_design())
+    bad_payloads = [
+        '[{"name": "not_an_object"}]',
+        json.dumps({**base, "regulator_efficiency": 0.0}),
+        json.dumps({**base, "main_feed_awg": 13}),
+        json.dumps({**base, "rails": [{**base["rails"][0], "voltage_v": "6"}]}),
+        json.dumps(base).replace("0.9", "NaN", 1),
+    ]
+    for idx, text in enumerate(bad_payloads):
+        path = tmp_path / f"bad_design_{idx}.json"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            hs.main(["--preflight", "--design-file", str(path)])
+        assert exc.value.code == 2, f"payload {idx}"
+    capsys.readouterr()
 
 
 @pytest.mark.parametrize(
@@ -1219,7 +1289,7 @@ def test_bom_trap_warnings_cover_the_known_hexapod_traps() -> None:
 def test_bom_total_and_guide_summary_agree() -> None:
     rows = _bom_rows()
     total = sum((Decimal(row["line_usd"]) for row in rows), Decimal(0))
-    assert total == Decimal("544.26")
+    assert total == Decimal("534.28")
     text = _guide_flat()
     assert f"**BOM total (estimate, not ordered): ${total}**" in text
     assert f"{len(rows)} lines, ${total} estimated" in text

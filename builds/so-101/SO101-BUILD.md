@@ -17,7 +17,7 @@ The **SO-101** is a pair of open-source 6-DOF desktop robotic arms from [TheRobo
 
 ### Portfolio Leverage (Why SO-101 Is Build #1)
 Everything else in the robotics roadmap builds directly on this rig:
-1. **AmazingHand (Build #2):** Uses Feetech `SCS0009` serial-bus servos in the same protocol family; both Waveshare driver boards and 5 V power supplies carry straight over at **$0** incremental cost (with a small software adapter between `rustypot` SCS and LeRobot STS if run simultaneously).
+1. **AmazingHand (Build #3):** Uses Feetech `SCS0009` serial-bus servos in the same family; a Waveshare driver board and 5 V power supply carry over sequentially at **$0** incremental cost for standalone hand bring-up (running both SO-101 arms + AmazingHand simultaneously requires a 3rd `WS-25514` board `+$10.60`, since `rustypot` SCS and LeRobot STS cannot share an active half-duplex UART bus).
 2. **XLeRobot (Phase 2):** Mounts this exact SO-101 pair on a mobile cart (`$523.55` realistic US-retail incremental with Pi 5 kit, or `$408.55` laptop-on-shelf vs upstream `~$430`/`~$660` Alibaba baseline).
 3. **TK1 (Humanoid):** Uses SO-101 grippers as TK1's hands.
 
@@ -82,7 +82,7 @@ python3 builds/so-101/tools/verify_servos.py --checklist
 
 ## 4. Honest Cost Rollup & Self-Source vs WowRobo Kit
 
-Full line-by-line priced BOM (unverified US-retail estimates except Seeed SKUs `101090141`/`101090142`) lives in [`bom.csv`](bom.csv). Both `builds/so-101/bom.csv` and `builds/xlerobot/bom.csv` use a single reconciled US-retail unit price of **`$20.00`** for `STS3215-C001` (matching verified Seeed `C044`/`C046` retail pricing) and **`$10.60`** for Waveshare `WS-25514`:
+Full line-by-line priced BOM (unverified US-retail estimates except Seeed SKUs `101090141`/`101090142`) lives in [`bom.csv`](bom.csv). All three STS3215 builds (`builds/so-101/bom.csv`, `builds/stringman/bom.csv`, and `builds/xlerobot/bom.csv`) use a single reconciled unit price of **`$20.00`** for `STS3215-C001` (matching verified Seeed `C044`/`C046` retail pricing) and **`$10.60`** for Waveshare `WS-25514`:
 
 | Cost Layer | BOM Categories | Reference Total | Notes |
 |---|---|---:|---|

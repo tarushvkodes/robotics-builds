@@ -194,7 +194,7 @@ def test_guide_fixes_torque_usb_power_and_totals() -> None:
         "$523.55",
         "$871.73",
         "$408.55",
-        "403 min",
+        "416.7 min",
         "40 RPM",
     ):
         assert token in guide, f"Missing {token!r} in XLEROBOT-BUILD.md"
@@ -514,10 +514,28 @@ def test_battery_power_budget_monotonicity_and_safety_warnings() -> None:
         abs_tol=0.1,
     )
 
-    # Laptop-on-shelf mode removes onboard SBC load and increases runtime.
+    # Laptop-on-shelf mode removes onboard SBC and 5V Buck #2 load (0.0 A on 5V buck)
     chore_no_sbc = estimate_power_budget("chore_teleop", include_onboard_sbc=False)
     assert chore_no_sbc.subsystem_load_w["onboard_sbc_w"] == 0.0
+    assert chore_no_sbc.logic_rail_avg_current_a == 0.0
+    assert chore_no_sbc.logic_rail_peak_current_a == 0.0
+    assert chore_no_sbc.logic_branch_peak_current_a > 0.0
     assert chore_no_sbc.estimated_runtime_hours > chore.estimated_runtime_hours
+
+    # Separate 5A logic branch fuse warning and per-buck servo peak warning
+    tiny_logic_fuse = BatterySpec(logic_fuse_rating_a=1.0)
+    logic_fuse_rep = estimate_power_budget("chore_teleop", tiny_logic_fuse)
+    assert any("logic-branch fuse" in w.lower() for w in logic_fuse_rep.warnings)
+
+    tight_dual_buck = BatterySpec(servo_buck_count=2, servo_buck_max_a=6.0)
+    tight_buck_rep = estimate_power_budget("chore_teleop", tight_dual_buck)
+    assert any("single-branch servo peak" in w.lower() for w in tight_buck_rep.warnings)
+
+    # Sub-micron physical radii raise explicit errors naming the offending parameter
+    with pytest.raises(ValueError, match="base_radius_m"):
+        OmniBaseGeometry(base_radius_m=1e-300)
+    with pytest.raises(ValueError, match="wheel_radius_m"):
+        OmniBaseGeometry(wheel_radius_m=1e-300)
 
     # Undersized fuse triggers explicit safety warning.
     tiny_fuse = BatterySpec(fuse_rating_a=5.0, bms_max_current_a=6.0)

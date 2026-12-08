@@ -43,8 +43,10 @@ CLI examples::
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
+import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
@@ -79,6 +81,82 @@ KNEE_SINGULARITY_MARGIN_DEG = 8.0  # knee this close to straight/folded: det J ~
 ANGLE_TOL_RAD = 1e-9
 REACH_TOL_MM = 1e-9
 TORQUE_WARN_FRACTION = 0.5  # rule of thumb: sustained hobby-servo load <= 50% of stall
+
+
+def _require_finite(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number, got {value!r}")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return out
+
+
+def _require_positive(name: str, value: Any) -> float:
+    out = _require_finite(name, value)
+    if out <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    return out
+
+
+def _require_non_negative(name: str, value: Any) -> float:
+    out = _require_finite(name, value)
+    if out < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    return out
+
+
+def _require_fraction(name: str, value: Any) -> float:
+    out = _require_finite(name, value)
+    if not (0.0 < out <= 1.0):
+        raise ValueError(f"{name} must be in (0, 1], got {value!r}")
+    return out
+
+
+def _require_int_min(name: str, value: Any, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer >= {minimum}, got {value!r}")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value!r}")
+    return value
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"invalid design JSON: non-standard constant {token!r} is not allowed")
+
+
+def _finite_float_arg(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val):
+        raise argparse.ArgumentTypeError(f"value must be finite, got {raw!r}")
+    return val
+
+
+def _positive_float_arg(raw: str) -> float:
+    val = _finite_float_arg(raw)
+    if val <= 0.0:
+        raise argparse.ArgumentTypeError(f"value must be > 0, got {raw!r}")
+    return val
+
+
+def _non_negative_float_arg(raw: str) -> float:
+    val = _finite_float_arg(raw)
+    if val < 0.0:
+        raise argparse.ArgumentTypeError(f"value must be >= 0, got {raw!r}")
+    return val
+
+
+def _positive_int_arg(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {raw!r}") from exc
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"value must be >= 1, got {raw!r}")
+    return val
 
 
 class Vec3(NamedTuple):
@@ -122,6 +200,16 @@ class JointLimits:
     femur_deg: tuple[float, float] = (-60.0, 90.0)
     tibia_deg: tuple[float, float] = (-150.0, -20.0)
 
+    def __post_init__(self) -> None:
+        for field_name in ("coxa_deg", "femur_deg", "tibia_deg"):
+            pair = getattr(self, field_name)
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(f"{field_name} must be a 2-tuple of finite numbers")
+            lo = _require_finite(f"{field_name}[0]", pair[0])
+            hi = _require_finite(f"{field_name}[1]", pair[1])
+            if lo >= hi:
+                raise ValueError(f"{field_name} lower bound {lo} must be < upper bound {hi}")
+
     def bounds(self) -> dict[str, tuple[float, float]]:
         """Limits per joint in radians."""
         return {
@@ -143,6 +231,14 @@ class Leg:
     femur: float = FEMUR_MM
     tibia: float = TIBIA_MM
     limits: JointLimits = field(default_factory=JointLimits)
+
+    def __post_init__(self) -> None:
+        _require_finite("mount_x", self.mount_x)
+        _require_finite("mount_y", self.mount_y)
+        _require_finite("mount_yaw_deg", self.mount_yaw_deg)
+        _require_non_negative("coxa", self.coxa)
+        _require_positive("femur", self.femur)
+        _require_positive("tibia", self.tibia)
 
     @property
     def yaw(self) -> float:
@@ -170,6 +266,17 @@ class Hexapod:
     neutral_radius: float = NEUTRAL_RADIUS_MM
     mass_kg: float = BODY_MASS_KG
     com_offset: tuple[float, float] = (0.0, 0.0)
+
+    def __post_init__(self) -> None:
+        _require_positive("body_length", self.body_length)
+        _require_positive("body_width", self.body_width)
+        _require_positive("stance_height", self.stance_height)
+        _require_positive("neutral_radius", self.neutral_radius)
+        _require_positive("mass_kg", self.mass_kg)
+        if not isinstance(self.com_offset, (tuple, list)) or len(self.com_offset) != 2:
+            raise ValueError("com_offset must be a 2-tuple of finite numbers")
+        _require_finite("com_offset[0]", self.com_offset[0])
+        _require_finite("com_offset[1]", self.com_offset[1])
 
     def leg(self, name: str) -> Leg:
         for leg in self.legs:
@@ -612,12 +719,18 @@ def stability_margin(
 
     Positive: the CoM is strictly inside the convex support polygon and the value is the
     exact distance to its nearest edge. Zero or negative: on or outside an edge. Fewer
-    than three non-collinear feet give ``-inf`` (no support area).
+    than three non-collinear feet give ``-inf`` (no support area). Any non-finite foot
+    or CoM coordinate returns ``nan`` (fail-closed; never treated as positive).
     """
-    hull = convex_hull(points)
+    pts = [(float(p[0]), float(p[1])) for p in points]
+    cx, cy = float(com[0]), float(com[1])
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        return math.nan
+    if any(not (math.isfinite(x) and math.isfinite(y)) for x, y in pts):
+        return math.nan
+    hull = convex_hull(pts)
     if len(hull) < 3:
         return -math.inf
-    cx, cy = float(com[0]), float(com[1])
     best = math.inf
     for i, (ax, ay) in enumerate(hull):
         bx, by = hull[(i + 1) % len(hull)]
@@ -629,7 +742,7 @@ def stability_margin(
 def _solve3(m: Sequence[Sequence[float]], b: Sequence[float]) -> tuple[float, float, float]:
     det = det3(m)
     scale = max(abs(v) for row in m for v in row) ** 3
-    if abs(det) <= 1e-12 * max(scale, 1e-300):
+    if not math.isfinite(det) or abs(det) <= 1e-12 * max(scale, 1e-300):
         raise ValueError("singular 3x3 system (collinear support feet)")
     out = []
     for col in range(3):
@@ -638,20 +751,9 @@ def _solve3(m: Sequence[Sequence[float]], b: Sequence[float]) -> tuple[float, fl
     return out[0], out[1], out[2]
 
 
-def vertical_load_share(
-    feet_xy: Sequence[Sequence[float]], com_xy: Sequence[float], weight_n: float
+def _unconstrained_load_share(
+    xs: Sequence[float], ys: Sequence[float], weight_n: float
 ) -> list[float]:
-    """Vertical ground reaction per grounded foot (N) for a statically held body.
-
-    Solves sum(F) = W and zero moment about the CoM. Exact for three feet; for four to
-    six feet (statically indeterminate) it returns the minimum-norm solution, an
-    estimate since the true split depends on leg compliance.
-    """
-    if len(feet_xy) < 3:
-        raise ValueError("need at least three grounded feet")
-    cx, cy = float(com_xy[0]), float(com_xy[1])
-    xs = [float(p[0]) - cx for p in feet_xy]
-    ys = [float(p[1]) - cy for p in feet_xy]
     n = float(len(xs))
     sx, sy = sum(xs), sum(ys)
     sxx = sum(x * x for x in xs)
@@ -661,16 +763,139 @@ def vertical_load_share(
     return [lam0 + lam1 * x + lam2 * y for x, y in zip(xs, ys)]
 
 
+def vertical_load_share(
+    feet_xy: Sequence[Sequence[float]], com_xy: Sequence[float], weight_n: float
+) -> list[float]:
+    """Vertical ground reaction per grounded foot (N) for a statically held body.
+
+    Solves sum(F) = W, zero moment about the CoM, and unilateral contact F_i >= 0
+    (feet can push down on the ground but cannot pull with suction). Exact for three
+    feet; for four to six feet (statically indeterminate) it returns the unique
+    minimum-norm non-negative solution, an estimate since the true split depends on
+    leg compliance. Raises ValueError if feet are collinear or if no non-negative
+    static equilibrium exists (CoM outside the convex support polygon).
+    """
+    if len(feet_xy) < 3:
+        raise ValueError("need at least three grounded feet")
+    w = _require_positive("weight_n", weight_n)
+    cx = _require_finite("com_xy[0]", com_xy[0])
+    cy = _require_finite("com_xy[1]", com_xy[1])
+    xs: list[float] = []
+    ys: list[float] = []
+    for idx, p in enumerate(feet_xy):
+        px = _require_finite(f"feet_xy[{idx}][0]", p[0])
+        py = _require_finite(f"feet_xy[{idx}][1]", p[1])
+        xs.append(px - cx)
+        ys.append(py - cy)
+
+    tol = 1e-9 * w
+    f_all = _unconstrained_load_share(xs, ys, w)
+    if min(f_all) >= -tol:
+        return [max(f, 0.0) for f in f_all]
+
+    # Unconstrained min-norm asked at least one foot to pull downward (F_i < 0).
+    # For unilateral contact (F_i >= 0), the unique min-norm solution lies on a
+    # face where one or more feet unload to 0 N. Enumerate active faces cleanly.
+    count = len(xs)
+    best_norm_sq = math.inf
+    best_loads: list[float] | None = None
+    max_r = max(math.hypot(x, y) for x, y in zip(xs, ys)) or 1.0
+    moment_tol = 1e-6 * w * max_r
+
+    if count <= 10:
+        for k in range(count - 1, 2, -1):
+            for active in itertools.combinations(range(count), k):
+                sub_x = [xs[i] for i in active]
+                sub_y = [ys[i] for i in active]
+                try:
+                    sub_f = _unconstrained_load_share(sub_x, sub_y, w)
+                except ValueError:
+                    continue
+                if min(sub_f) < -tol:
+                    continue
+                clamped = [max(f, 0.0) for f in sub_f]
+                mx = sum(x * f for x, f in zip(sub_x, clamped))
+                my = sum(y * f for y, f in zip(sub_y, clamped))
+                if abs(mx) > moment_tol or abs(my) > moment_tol:
+                    continue
+                norm_sq = sum(f * f for f in clamped)
+                if norm_sq < best_norm_sq:
+                    best_norm_sq = norm_sq
+                    loads = [0.0] * count
+                    for i, f in zip(active, clamped):
+                        loads[i] = f
+                    best_loads = loads
+        # Degenerate boundary faces: CoM directly on an edge (2 feet) or vertex (1 foot).
+        for i, j in itertools.combinations(range(count), 2):
+            dx, dy = xs[j] - xs[i], ys[j] - ys[i]
+            d2 = dx * dx + dy * dy
+            if d2 <= 1e-18:
+                continue
+            # Parameter t along segment from foot i to foot j where CoM (0, 0) projects.
+            t = -(xs[i] * dx + ys[i] * dy) / d2
+            if not (-1e-9 <= t <= 1.0 + 1e-9):
+                continue
+            t = max(0.0, min(1.0, t))
+            fi, fj = (1.0 - t) * w, t * w
+            mx = fi * xs[i] + fj * xs[j]
+            my = fi * ys[i] + fj * ys[j]
+            if abs(mx) <= moment_tol and abs(my) <= moment_tol:
+                norm_sq = fi * fi + fj * fj
+                if norm_sq < best_norm_sq:
+                    best_norm_sq = norm_sq
+                    loads = [0.0] * count
+                    loads[i] = fi
+                    loads[j] = fj
+                    best_loads = loads
+        for i in range(count):
+            if math.hypot(xs[i], ys[i]) * w <= moment_tol:
+                norm_sq = w * w
+                if norm_sq < best_norm_sq:
+                    best_norm_sq = norm_sq
+                    loads = [0.0] * count
+                    loads[i] = w
+                    best_loads = loads
+    else:
+        active_list = list(range(count))
+        while len(active_list) >= 3:
+            sub_x = [xs[i] for i in active_list]
+            sub_y = [ys[i] for i in active_list]
+            try:
+                sub_f = _unconstrained_load_share(sub_x, sub_y, w)
+            except ValueError:
+                break
+            if min(sub_f) >= -tol:
+                loads = [0.0] * count
+                for i, f in zip(active_list, sub_f):
+                    loads[i] = max(f, 0.0)
+                best_loads = loads
+                break
+            worst_pos = min(range(len(sub_f)), key=lambda idx: sub_f[idx])
+            active_list.pop(worst_pos)
+
+    if best_loads is None:
+        raise ValueError("no non-negative static equilibrium (CoM outside support polygon)")
+    return best_loads
+
+
 def static_joint_torques(leg: Leg, angles: JointAngles, vertical_force_n: float) -> tuple[float, float]:
-    """(femur, tibia) holding torque in N*m from a vertical force at the foot.
+    """(femur, tibia) holding torque in N*m from a non-negative vertical ground reaction.
 
     The femur and knee axes are horizontal, so the lever arm is the horizontal distance
     from each axis to the foot. A vertical force exerts no torque about the coxa axis.
+    Negative normal forces (unphysical ground suction) raise ValueError.
     """
+    force_val = _require_finite("vertical_force_n", vertical_force_n)
+    if force_val < -1e-9:
+        raise ValueError(
+            f"vertical_force_n must be >= 0 (unilateral ground contact); got {vertical_force_n!r}"
+        )
+    if not all(math.isfinite(a) for a in angles):
+        raise ValueError(f"joint angles must be finite, got {angles!r}")
+    force = max(0.0, force_val)
     rho, _ = _planar(leg, angles)
     femur_arm_mm = abs(rho - leg.coxa)
     tibia_arm_mm = abs(leg.tibia * math.cos(angles.femur + angles.tibia))
-    force = abs(vertical_force_n)
     return force * femur_arm_mm / 1000.0, force * tibia_arm_mm / 1000.0
 
 
@@ -697,6 +922,19 @@ class ServoModel:
     run_peak_a: float = 0.90  # top of the running range at 6 V
     stall_a: float = 2.50
     stall_torque_kgf_cm: float = 11.0
+
+    def __post_init__(self) -> None:
+        _require_positive("servo.nominal_v", self.nominal_v)
+        _require_positive("servo.min_v", self.min_v)
+        _require_positive("servo.max_v", self.max_v)
+        if self.min_v >= self.max_v:
+            raise ValueError(f"servo.min_v ({self.min_v}) must be < servo.max_v ({self.max_v})")
+        _require_non_negative("servo.idle_a", self.idle_a)
+        _require_non_negative("servo.hold_a", self.hold_a)
+        _require_non_negative("servo.run_avg_a", self.run_avg_a)
+        _require_non_negative("servo.run_peak_a", self.run_peak_a)
+        _require_positive("servo.stall_a", self.stall_a)
+        _require_positive("servo.stall_torque_kgf_cm", self.stall_torque_kgf_cm)
 
     @property
     def stall_torque_nm(self) -> float:
@@ -755,11 +993,16 @@ class GaitReport:
         for example) resolve to the earliest phase, so reports do not depend on last-bit
         floating-point differences between platforms."""
         lowest = self.min_margin_mm
+        if math.isnan(lowest):
+            return next(s for s in self.samples if math.isnan(s.margin_mm))
         return next(s for s in self.samples if s.margin_mm <= lowest + 1e-9)
 
     @property
     def min_margin_mm(self) -> float:
-        return min(self.margins)
+        margins = self.margins
+        if any(math.isnan(m) for m in margins):
+            return math.nan
+        return min(margins)
 
     @property
     def mean_margin_mm(self) -> float:
@@ -773,12 +1016,18 @@ class GaitReport:
         for s in self.samples:
             table = s.femur_torque_nm if joint == "femur" else s.tibia_torque_nm
             for leg, tau in table.items():
+                if not math.isfinite(tau) or not math.isfinite(self.stall_torque_nm):
+                    return (math.nan, f"{leg} at phi={s.phase:.3f}", math.nan)
                 if tau > best[0] + 1e-12:  # near-ties keep the earliest phase (platform-stable)
                     best = (tau, f"{leg} at phi={s.phase:.3f}", tau / self.stall_torque_nm)
         return best
 
     def torque_status(self) -> str:
-        worst = max(self.peak_torque("femur")[2], self.peak_torque("tibia")[2])
+        f_frac = self.peak_torque("femur")[2]
+        t_frac = self.peak_torque("tibia")[2]
+        if not (math.isfinite(f_frac) and math.isfinite(t_frac)):
+            return "FAIL"
+        worst = max(f_frac, t_frac)
         if worst >= 1.0:
             return "FAIL"
         if worst >= TORQUE_WARN_FRACTION:
@@ -796,7 +1045,12 @@ class GaitReport:
         return {joint: (lo[joint], hi[joint]) for joint in JOINTS}
 
     def stability_ok(self, required_margin_mm: float = 0.0) -> bool:
-        return not self.failures and self.min_margin_mm > required_margin_mm
+        return (
+            math.isfinite(self.min_margin_mm)
+            and math.isfinite(required_margin_mm)
+            and not self.failures
+            and self.min_margin_mm > required_margin_mm
+        )
 
     def passed(self, required_margin_mm: float = 0.0) -> bool:
         return self.stability_ok(required_margin_mm) and self.torque_status() != "FAIL"
@@ -805,32 +1059,35 @@ class GaitReport:
         best = self.min_sample
         femur = self.peak_torque("femur")
         tibia = self.peak_torque("tibia")
+        ranges_dict: dict[str, list[float] | None] = {}
+        for k, (lo_v, hi_v) in self.joint_ranges_deg().items():
+            ranges_dict[k] = [lo_v, hi_v] if (math.isfinite(lo_v) and math.isfinite(hi_v)) else None
         return {
             "gait": self.gait,
             "duty_factor": self.duty_factor,
             "steps": self.steps,
-            "stride_mm": self.stride_mm,
-            "lift_mm": self.lift_mm,
-            "heading_deg": self.heading_deg,
-            "com_xy_mm": list(self.com_xy),
+            "stride_mm": _finite_or_none(self.stride_mm),
+            "lift_mm": _finite_or_none(self.lift_mm),
+            "heading_deg": _finite_or_none(self.heading_deg),
+            "com_xy_mm": [_finite_or_none(self.com_xy[0]), _finite_or_none(self.com_xy[1])],
             "targets_solved": self.targets_solved,
             "failures": list(self.failures),
-            "max_roundtrip_error_mm": self.max_roundtrip_error_mm,
+            "max_roundtrip_error_mm": _finite_or_none(self.max_roundtrip_error_mm),
             "min_joint_margin_deg": _finite_or_none(self.min_joint_margin_deg),
             "min_joint_margin_where": self.min_joint_margin_where,
-            "joint_ranges_deg": {k: list(v) for k, v in self.joint_ranges_deg().items()},
+            "joint_ranges_deg": ranges_dict,
             "min_margin_mm": _finite_or_none(self.min_margin_mm),
             "min_margin_phase": best.phase,
             "min_margin_contacts": list(best.contacts),
             "mean_margin_mm": _finite_or_none(self.mean_margin_mm),
-            "required_margin_mm": required_margin_mm,
+            "required_margin_mm": _finite_or_none(required_margin_mm),
             "stability_ok": self.stability_ok(required_margin_mm),
-            "peak_femur_torque_nm": femur[0],
+            "peak_femur_torque_nm": _finite_or_none(femur[0]),
             "peak_femur_torque_where": femur[1],
-            "peak_femur_stall_fraction": femur[2],
-            "peak_tibia_torque_nm": tibia[0],
+            "peak_femur_stall_fraction": _finite_or_none(femur[2]),
+            "peak_tibia_torque_nm": _finite_or_none(tibia[0]),
             "peak_tibia_torque_where": tibia[1],
-            "peak_tibia_stall_fraction": tibia[2],
+            "peak_tibia_stall_fraction": _finite_or_none(tibia[2]),
             "torque_status": self.torque_status(),
             "passed": self.passed(required_margin_mm),
             "samples": [
@@ -855,8 +1112,10 @@ def simulate_gait(
     servo: ServoModel = MG996R,
 ) -> GaitReport:
     """Run one gait cycle at ``steps`` evenly spaced phases phi = k / steps."""
-    if steps < 1:
-        raise ValueError("steps must be >= 1")
+    _require_int_min("steps", steps, 1)
+    _require_non_negative("stride_mm", stride_mm)
+    _require_positive("lift_mm", lift_mm)
+    _require_finite("heading_deg", heading_deg)
     g = GAITS[gait] if isinstance(gait, str) else gait
     com = hexapod.com_offset
     samples: list[PhaseSample] = []
@@ -962,7 +1221,12 @@ def format_gait_report(
             f"({report.min_joint_margin_where or '-'})"
         ),
         "  Joint ranges used (deg): "
-        + ", ".join(f"{j} [{ranges[j][0]:.1f}, {ranges[j][1]:.1f}]" for j in JOINTS),
+        + ", ".join(
+            f"{j} [{ranges[j][0]:.1f}, {ranges[j][1]:.1f}]"
+            if (math.isfinite(ranges[j][0]) and math.isfinite(ranges[j][1]))
+            else f"{j} [n/a]"
+            for j in JOINTS
+        ),
         (
             f"  Stability: min margin {best.margin_mm:.1f} mm at phi={best.phase:.3f} "
             f"(grounded {', '.join(best.contacts)}), mean {report.mean_margin_mm:.1f} mm, "
@@ -1039,6 +1303,23 @@ class Rail:
     feeds_logic: bool = False
     logic_load_a: float = 0.0
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("rail.name must be a non-empty string")
+        if not isinstance(self.source, str):
+            raise TypeError("rail.source must be a string")
+        _require_positive(f"rail[{self.name}].voltage_v", self.voltage_v)
+        _require_positive(f"rail[{self.name}].continuous_a", self.continuous_a)
+        _require_positive(f"rail[{self.name}].burst_a", self.burst_a)
+        _require_int_min(f"rail[{self.name}].wire_awg", self.wire_awg, 1)
+        chassis_ampacity_a(self.wire_awg)
+        _require_non_negative(f"rail[{self.name}].wire_one_way_m", self.wire_one_way_m)
+        if not isinstance(self.feeds_logic, bool):
+            raise TypeError(f"rail[{self.name}].feeds_logic must be a bool")
+        _require_non_negative(f"rail[{self.name}].logic_load_a", self.logic_load_a)
+        if not isinstance(self.legs, tuple) or not all(isinstance(lg, str) for lg in self.legs):
+            raise ValueError(f"rail[{self.name}].legs must be a tuple of leg names")
+
     @property
     def servo_count(self) -> int:
         return 3 * len(self.legs)
@@ -1054,6 +1335,16 @@ class Battery:
     full_cell_v: float = 4.2
     loaded_cutoff_cell_v: float = 3.5
     usable_fraction: float = 0.8
+
+    def __post_init__(self) -> None:
+        _require_int_min("battery.cells", self.cells, 1)
+        _require_positive("battery.capacity_mah", self.capacity_mah)
+        _require_positive("battery.c_rating", self.c_rating)
+        _require_fraction("battery.c_derate", self.c_derate)
+        _require_positive("battery.nominal_cell_v", self.nominal_cell_v)
+        _require_positive("battery.full_cell_v", self.full_cell_v)
+        _require_positive("battery.loaded_cutoff_cell_v", self.loaded_cutoff_cell_v)
+        _require_fraction("battery.usable_fraction", self.usable_fraction)
 
     @property
     def nominal_v(self) -> float:
@@ -1083,6 +1374,16 @@ class GpioLoad:
     series_ohm: float | None = None
     current_a: float | None = None
 
+    def __post_init__(self) -> None:
+        _require_non_negative(f"gpio[{self.pin}].supply_v", self.supply_v)
+        _require_non_negative(f"gpio[{self.pin}].forward_v", self.forward_v)
+        if self.current_a is not None:
+            _require_non_negative(f"gpio[{self.pin}].current_a", self.current_a)
+        elif self.series_ohm is not None:
+            _require_positive(f"gpio[{self.pin}].series_ohm", self.series_ohm)
+        else:
+            raise ValueError(f"{self.pin}: give current_a or a positive series_ohm")
+
     def current(self) -> float:
         if self.current_a is not None:
             return self.current_a
@@ -1100,6 +1401,11 @@ class Mcu:
     pin_abs_max_a: float = 0.040
     package_max_a: float = 0.200
 
+    def __post_init__(self) -> None:
+        _require_positive("mcu.pin_recommended_a", self.pin_recommended_a)
+        _require_positive("mcu.pin_abs_max_a", self.pin_abs_max_a)
+        _require_positive("mcu.package_max_a", self.package_max_a)
+
 
 @dataclass(frozen=True)
 class PowerDesign:
@@ -1115,6 +1421,18 @@ class PowerDesign:
     main_feed_one_way_m: float = 0.25
     main_fuse_a: float | None = 30.0
     startup_group_servos: int = 3
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("design.name must be a non-empty string")
+        _require_fraction("regulator_efficiency", self.regulator_efficiency)
+        _require_non_negative("regulator_dropout_v", self.regulator_dropout_v)
+        _require_int_min("main_feed_awg", self.main_feed_awg, 1)
+        chassis_ampacity_a(self.main_feed_awg)
+        _require_non_negative("main_feed_one_way_m", self.main_feed_one_way_m)
+        if self.main_fuse_a is not None:
+            _require_positive("main_fuse_a", self.main_fuse_a)
+        _require_int_min("startup_group_servos", self.startup_group_servos, 1)
 
 
 @dataclass(frozen=True)
@@ -1159,13 +1477,21 @@ class PreflightReport:
         ]
 
     def to_dict(self) -> dict[str, Any]:
+        clean_findings = []
+        for f in self.findings:
+            row = asdict(f)
+            if isinstance(row["value"], float):
+                row["value"] = _finite_or_none(row["value"])
+            if isinstance(row["limit"], float):
+                row["limit"] = _finite_or_none(row["limit"])
+            clean_findings.append(row)
         return {
             "design": self.design,
             "gaits": list(self.gaits),
             "counts": {s: self.count(s) for s in ("FAIL", "WARN", "PASS")},
             "failed": self.failed,
-            "budget": dict(self.budget),
-            "findings": [asdict(f) for f in self.findings],
+            "budget": {k: _finite_or_none(v) for k, v in self.budget.items()},
+            "findings": clean_findings,
         }
 
 
@@ -1219,14 +1545,41 @@ def design_to_dict(design: PowerDesign) -> dict[str, Any]:
 
 def design_from_dict(data: Mapping[str, Any]) -> PowerDesign:
     """Build a :class:`PowerDesign` from JSON-style data (see ``--dump-design``)."""
-    allowed = {f.name for f in fields(PowerDesign)}
-    unknown = set(data) - allowed
-    if unknown:
-        raise ValueError(f"invalid design: unknown keys {sorted(unknown)}")
     try:
-        rails = tuple(
-            Rail(**{**dict(r), "legs": tuple(r.get("legs", ()))}) for r in data["rails"]
-        )
+        if not isinstance(data, Mapping):
+            raise TypeError(f"top-level JSON must be an object, got {type(data).__name__}")
+        allowed = {f.name for f in fields(PowerDesign)}
+        unknown = set(data) - allowed
+        if unknown:
+            raise ValueError(f"invalid design: unknown keys {sorted(unknown)}")
+        if "rails" not in data or not isinstance(data["rails"], list):
+            raise TypeError("'rails' must be a list of rail objects")
+        rails_list: list[Rail] = []
+        for idx, raw_rail in enumerate(data["rails"]):
+            if not isinstance(raw_rail, Mapping):
+                raise TypeError(f"rails[{idx}] must be an object")
+            raw_legs = raw_rail.get("legs", ())
+            if isinstance(raw_legs, (str, bytes)) or not isinstance(raw_legs, Sequence):
+                raise TypeError(f"rails[{idx}].legs must be a list of leg names")
+            rails_list.append(Rail(**{**dict(raw_rail), "legs": tuple(raw_legs)}))
+        rails = tuple(rails_list)
+        raw_battery = data.get("battery", {})
+        if not isinstance(raw_battery, Mapping):
+            raise TypeError("'battery' must be an object")
+        raw_gpio = data.get("gpio", ())
+        if isinstance(raw_gpio, (str, bytes)) or not isinstance(raw_gpio, Sequence):
+            raise TypeError("'gpio' must be a list of GPIO load objects")
+        gpio_list: list[GpioLoad] = []
+        for idx, raw_load in enumerate(raw_gpio):
+            if not isinstance(raw_load, Mapping):
+                raise TypeError(f"gpio[{idx}] must be an object")
+            gpio_list.append(GpioLoad(**raw_load))
+        raw_mcu = data.get("mcu")
+        if raw_mcu is not None and not isinstance(raw_mcu, Mapping):
+            raise TypeError("'mcu' must be an object")
+        raw_servo = data.get("servo")
+        if raw_servo is not None and not isinstance(raw_servo, Mapping):
+            raise TypeError("'servo' must be an object")
         scalars = {
             k: data[k]
             for k in (
@@ -1242,10 +1595,10 @@ def design_from_dict(data: Mapping[str, Any]) -> PowerDesign:
         return PowerDesign(
             name=str(data.get("name", "custom")),
             rails=rails,
-            battery=Battery(**data.get("battery", {})),
-            gpio=tuple(GpioLoad(**g) for g in data.get("gpio", ())),
-            mcu=Mcu(**data["mcu"]) if "mcu" in data else Mcu(),
-            servo=ServoModel(**data["servo"]) if "servo" in data else ServoModel(),
+            battery=Battery(**raw_battery),
+            gpio=tuple(gpio_list),
+            mcu=Mcu(**raw_mcu) if raw_mcu is not None else Mcu(),
+            servo=ServoModel(**raw_servo) if raw_servo is not None else ServoModel(),
             **scalars,
         )
     except (KeyError, TypeError) as exc:
@@ -1821,14 +2174,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--gait", choices=[*GAITS, "all"],
                    help="simulate a gait cycle (default: tripod when nothing else is asked)")
-    p.add_argument("--steps", type=int, default=DEFAULT_STEPS, help="phase steps per cycle")
-    p.add_argument("--stride", type=float, default=DEFAULT_STRIDE_MM, help="stride length, mm")
-    p.add_argument("--lift", type=float, default=DEFAULT_LIFT_MM, help="swing foot lift, mm")
-    p.add_argument("--heading", type=float, default=0.0, help="walking direction, deg (0 = fwd)")
-    p.add_argument("--mass", type=float, default=BODY_MASS_KG, help="robot mass, kg")
-    p.add_argument("--com", type=float, nargs=2, metavar=("X", "Y"), default=(0.0, 0.0),
-                   help="CoM offset from the plate center, mm")
-    p.add_argument("--min-margin", type=float, default=0.0,
+    p.add_argument("--steps", type=_positive_int_arg, default=DEFAULT_STEPS,
+                   help="phase steps per cycle (>= 1)")
+    p.add_argument("--stride", type=_non_negative_float_arg, default=DEFAULT_STRIDE_MM,
+                   help="stride length, mm (>= 0)")
+    p.add_argument("--lift", type=_positive_float_arg, default=DEFAULT_LIFT_MM,
+                   help="swing foot lift, mm (> 0)")
+    p.add_argument("--heading", type=_finite_float_arg, default=0.0,
+                   help="walking direction, deg (0 = fwd)")
+    p.add_argument("--mass", type=_positive_float_arg, default=BODY_MASS_KG,
+                   help="robot mass, kg (> 0)")
+    p.add_argument("--com", type=_finite_float_arg, nargs=2, metavar=("X", "Y"),
+                   default=(0.0, 0.0), help="CoM offset from the plate center, mm")
+    p.add_argument("--min-margin", type=_finite_float_arg, default=0.0,
                    help="required stability margin, mm (strictly greater than)")
     p.add_argument("--preflight", action="store_true", help="run the electrical pre-flight")
     p.add_argument("--design", choices=sorted(DESIGNS), default="recommended",
@@ -1844,22 +2202,36 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _load_design(args: argparse.Namespace) -> PowerDesign:
     if args.design_file:
-        return design_from_dict(json.loads(args.design_file.read_text(encoding="utf-8")))
+        raw = json.loads(
+            args.design_file.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+        return design_from_dict(raw)
     return DESIGNS[args.design]()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.steps < 1:
-        parser.error("--steps must be >= 1")
-    hexapod = default_hexapod(mass_kg=args.mass, com_offset=tuple(args.com))
+    try:
+        hexapod = default_hexapod(mass_kg=args.mass, com_offset=tuple(args.com))
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.ik:
         name = args.ik[0].upper()
         if name not in LEG_ORDER:
             parser.error(f"--ik LEG must be one of {', '.join(LEG_ORDER)}")
-        target = tuple(float(v) for v in args.ik[1:])
+        coords: list[float] = []
+        for axis, raw_val in zip(("X", "Y", "Z"), args.ik[1:]):
+            try:
+                val = float(raw_val)
+            except ValueError:
+                parser.error(f"--ik {axis} must be a finite number, got {raw_val!r}")
+            if not math.isfinite(val):
+                parser.error(f"--ik {axis} must be finite, got {raw_val!r}")
+            coords.append(val)
+        target = (coords[0], coords[1], coords[2])
         try:
             sol = inverse_kinematics(hexapod.leg(name), target)
         except KinematicsError as exc:
@@ -1873,10 +2245,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         design = _load_design(args) if (args.preflight or args.dump_design) else None
-    except (OSError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         parser.error(str(exc))
     if args.dump_design and design is not None:
-        print(json.dumps(design_to_dict(design), indent=2))
+        print(json.dumps(design_to_dict(design), indent=2, allow_nan=False))
         return 0
 
     gait_names: list[str] = []
@@ -1891,8 +2263,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     payload: dict[str, Any] = {}
     reports = []
     for name in gait_names:
-        report = simulate_gait(hexapod, name, steps=args.steps, stride_mm=args.stride,
-                               lift_mm=args.lift, heading_deg=args.heading)
+        try:
+            report = simulate_gait(hexapod, name, steps=args.steps, stride_mm=args.stride,
+                                   lift_mm=args.lift, heading_deg=args.heading)
+        except ValueError as exc:
+            parser.error(str(exc))
         reports.append(report)
         if not report.passed(args.min_margin):
             exit_code = 1
@@ -1900,8 +2275,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             out = args.svg
             if len(gait_names) > 1:
                 out = args.svg.with_name(f"{args.svg.stem}-{name}{args.svg.suffix or '.svg'}")
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(render_svg(hexapod, report), encoding="utf-8")
+            try:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(render_svg(hexapod, report), encoding="utf-8")
+            except OSError as exc:
+                print(f"error writing SVG {out}: {exc}", file=sys.stderr)
+                return 2
             if not args.json:
                 print(f"wrote {out}")
     if reports:
@@ -1909,13 +2288,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     pre = None
     if args.preflight and design is not None:
-        pre = preflight(design, gait_names or None)
+        try:
+            pre = preflight(design, gait_names or None)
+        except ValueError as exc:
+            parser.error(str(exc))
         payload["preflight"] = pre.to_dict()
         if pre.failed:
             exit_code = 1
 
     if args.json:
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2, allow_nan=False))
     else:
         blocks = [format_gait_report(hexapod, r, required_margin_mm=args.min_margin)
                   for r in reports]

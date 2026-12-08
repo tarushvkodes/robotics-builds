@@ -4,7 +4,7 @@ This is the winter-break build plan for Neufangled Robotics' Stringman, Arpeggio
 
 Companion files:
 
-- [bom.csv](bom.csv): 15 lines in the shared 13-column schema, totalling $634.05.
+- [bom.csv](bom.csv): 15 lines in the shared 13-column schema, totalling $631.05 (unified cross-BOM `STS3215-C001` `$20.00` pricing vs `$634.05` upstream Neufangled BOM benchmark).
 - [ORDER_SCHEDULE.md](ORDER_SCHEDULE.md): what to order when, and the gates.
 - [tools/room_calculator.py](tools/room_calculator.py): room layout, line cut list, exact four-line statics, install report, SVG plan.
 - [examples/example-room-plan.svg](examples/example-room-plan.svg): calculator output for a 4.27 m x 3.66 m room with a 2.44 m ceiling.
@@ -30,9 +30,9 @@ Nothing has been ordered, printed, or built. No room in the Virginia house has b
 
 | Route | Price | Availability on Dec 7 | Outcome |
 |---|---|---|---|
-| Assembled unit | $965 (was $795 in November) | 4-week lead | Rejected: $330.95 more than self-sourcing at listed prices, and delivery would fall in the final week of the break |
+| Assembled unit | $965 (was $795 in November) | 4-week lead | Rejected: $333.95 more than self-sourcing at repo BOM prices ($330.95 vs $634.05 upstream), and delivery would fall in the final week of the break |
 | DIY hardware kit | $655 | Out of stock | Not available |
-| Neufangled $55 PCBs and twisted power-line wires set, everything else self-sourced | $634.05 at the BOM's own listed prices | Set in stock | **Chosen** |
+| Neufangled $55 PCBs and twisted power-line wires set, everything else self-sourced | $631.05 repo BOM ($634.05 upstream listed prices) | Set in stock | **Chosen** |
 
 The $55 set covers the two parts that are hardest to make at home: the custom boards and the twisted power line. The power line is FEP-coated 30 AWG conductors twisted with fishing line on a counter-rotating machine. That leaves the motors, Pis, cameras and small parts to buy, the PETG parts to print, and the assembly.
 
@@ -44,12 +44,12 @@ The major BOM lines below are checked to the cent by the tests:
 | Cameras: 2x Camera Module 3 + 1x Camera Module 3 Wide | SM-05 | $97.00 |
 | Pi boards: 2x Pi 3A+ + 1x Pi Zero 2 W | SM-03, SM-04 | $65.00 |
 | Neufangled custom PCBs and twisted power-line wires set | SM-02 | $55.00 |
-| STS3215 gripper servos | SM-06 | $43.00 |
+| STS3215-C001 gripper servos (7.4 V 1/345; unified $20.00 vs $21.55 AliExpress ref) | SM-06 | $40.00 |
 | Two 24 V 5 A supplies | SM-07 | $39.40 |
 | microSD cards | SM-08 | $32.40 |
 | Remainder: slip ring, VL53L1X, FSR, braid, PETG, small hardware | SM-09 to SM-14 | $58.25 |
 | Precision screwdriver set, carried over from the SO-101 build | SM-15 | $0.00 |
-| **Total** | | **$634.05** |
+| **Total** | | **$631.05** |
 
 The $58.25 remainder total is fixed by the BOM. How it splits across SM-09 to SM-14 is my estimate, so re-price those six lines on the live BOM before checkout.
 
@@ -83,7 +83,7 @@ Older pilot-revision material may still show the IMU. Where any source disagrees
 | SM-03 | A Pi 3B+, which is a larger board | Pi 3 Model A+ (Pi 3A+) |
 | SM-04 | The original single-core Pi Zero W | Pi Zero 2 W |
 | SM-05 | A standard camera on the gripper | Camera Module 3 Wide on the gripper. The Zero 2 W needs the 22-pin mini ribbon (in SM-14) |
-| SM-06 | Unchecked SO-101 spares (C001, C044, C046) | The BOM's exact STS3215 variant (voltage and gear ratio) |
+| SM-06 | 12 V C047 or wrong gear-ratio spares (C044/C046) | 7.4 V 1/345 `STS3215-C001` (verified against upstream `gripper_hat.kicad_sch` 7.5 V rail; NEVER 12 V C047) |
 | SM-07 | A 12 V brick | 24 V 5 A, US plug selected at checkout |
 | SM-08 | Counterfeit cards from marketplace sellers | A name brand bought from the brand's own storefront |
 | SM-09 | Any 2-circuit slip ring | The BOM's exact ring, so it fits the spool pocket |
