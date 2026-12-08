@@ -1,0 +1,911 @@
+#!/usr/bin/env python3
+"""SO-101 <-> Pollen Robotics AmazingHand (SCS0009) kinematics & protocol bridge.
+
+Stdlib-only Python 3.11+ library and CLI that bridges normalized LeRobot SO-101
+gripper commands (or full 8-DOF finger targets) to Feetech SCS0009 serial-bus
+micro servos while enforcing every AmazingHand hardware safety guardrail:
+
+1. Servo variant guard: single-axis SCS0009-C001 only (rejects dual-axis C013).
+2. Rail voltage guard: 6 V-class servo (4.0-7.4 V, rated 5.0 V; rejects 12 V rail).
+3. Dual-hand & SO-101 bus ID collision guard (right: 1..8, left: 9..16; rejects
+   overlapping IDs on the same bus, including SO-101 STS IDs 1..6 if shared).
+4. Analytical 2-servo differential-linkage finger kinematics with exact inverse
+   round-trip (< 1e-9 deg) and mechanical joint clamping.
+5. Big-endian Feetech SCS UART packet encoding (distinct from SO-101 little-endian
+   STS packets) with a SimulatedSCSBus adapter for hardware-free pre-flight testing.
+
+Status note: Simulation and pre-flight engineering layer only — no physical
+AmazingHand servos have been ordered or bench-tested yet.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Literal, Protocol
+
+HandSide = Literal["right", "left"]
+FingerName = Literal["index", "middle", "ring", "thumb"]
+ProtocolType = Literal["SCS", "STS"]
+
+FINGER_NAMES: tuple[FingerName, ...] = ("index", "middle", "ring", "thumb")
+
+# Hardware constants for Feetech SCS0009 micro serial-bus servo
+SCS0009_MODEL = "SCS0009"
+SCS0009_ALLOWED_VARIANT = "C001"
+SCS0009_FORBIDDEN_VARIANTS: frozenset[str] = frozenset({"C013"})
+SCS0009_MIN_VOLTAGE_V = 4.0
+SCS0009_NOMINAL_VOLTAGE_V = 5.0
+SCS0009_MAX_VOLTAGE_V = 7.4
+SCS0009_MIN_TICK = 0
+SCS0009_MAX_TICK = 1023
+SCS0009_CENTER_TICK = 512
+SCS0009_TRAVEL_DEG = 300.0
+SCS_BROADCAST_ID = 0xFE
+SCS_MAX_SERVO_ID = 253
+
+# Feetech SCS protocol constants (big-endian 16-bit registers; distinct from STS little-endian)
+SCS_HEADER = b"\xff\xff"
+SCS_INST_WRITE = 0x03
+SCS_REG_GOAL_POSITION = 0x2A
+
+# Canonical non-colliding IDs
+DEFAULT_RIGHT_START_ID = 1  # IDs 1..8
+DEFAULT_LEFT_START_ID = 9  # IDs 9..16
+DEFAULT_SO101_STS_IDS: tuple[int, ...] = (1, 2, 3, 4, 5, 6)
+SERVOS_PER_FINGER = 2
+SERVOS_PER_HAND = len(FINGER_NAMES) * SERVOS_PER_FINGER  # 8
+
+
+class HardwareSafetyError(ValueError):
+    """Base exception for AmazingHand hardware/electrical safety violations."""
+
+
+class ServoVariantError(HardwareSafetyError):
+    """Raised when an incompatible SCS0009 variant (such as dual-axis C013) is configured."""
+
+
+class RailVoltageError(HardwareSafetyError):
+    """Raised when supply rail voltage is outside the SCS0009 4.0-7.4 V safe window."""
+
+
+class BusCollisionError(HardwareSafetyError):
+    """Raised when two servos on the same serial bus share an ID."""
+
+
+@dataclass(frozen=True)
+class DifferentialKinematicsParams:
+    """Analytical parallel-linkage kinematics parameters for one AmazingHand finger.
+
+    In Pollen Robotics' AmazingHand palm, two SCS0009 micro servos sit symmetrically
+    behind each finger and drive M2 L19 ball-joint pushrods to the finger gimbal:
+      - Opposite mirrored horn rotations move both pushrods together -> flexion/extension.
+      - Same-sense horn rotations push one rod while pulling the other -> abduction/adduction.
+    """
+
+    k_flex: float = 1.0
+    k_abd: float = 1.0
+    flex_min_deg: float = -15.0
+    flex_max_deg: float = 95.0
+    abd_min_deg: float = -25.0
+    abd_max_deg: float = 25.0
+    servo_min_deg: float = -105.0
+    servo_max_deg: float = 105.0
+
+    def __post_init__(self) -> None:
+        if self.k_flex <= 0.0 or self.k_abd <= 0.0:
+            raise ValueError("Kinematics transmission gains k_flex and k_abd must be positive.")
+        if self.flex_min_deg >= self.flex_max_deg:
+            raise ValueError("flex_min_deg must be strictly less than flex_max_deg.")
+        if self.abd_min_deg >= self.abd_max_deg:
+            raise ValueError("abd_min_deg must be strictly less than abd_max_deg.")
+        if self.servo_min_deg >= self.servo_max_deg:
+            raise ValueError("servo_min_deg must be strictly less than servo_max_deg.")
+
+
+@dataclass(frozen=True)
+class FingerPose:
+    """2-DOF finger pose in degrees (flexion positive = closing, abduction positive = outward)."""
+
+    flex_deg: float
+    abd_deg: float = 0.0
+
+
+@dataclass(frozen=True)
+class ServoPairAngles:
+    """Coupled differential servo horn angles (degrees from neutral center) for one finger."""
+
+    servo_a_deg: float
+    servo_b_deg: float
+    clamped: bool = False
+
+
+@dataclass(frozen=True)
+class HandConfig:
+    """Configuration for a single 8-DOF AmazingHand instance."""
+
+    side: HandSide = "right"
+    bus_name: str = "scs_hand_bus"
+    start_id: int | None = None
+    supply_voltage_v: float = SCS0009_NOMINAL_VOLTAGE_V
+    servo_variant: str = SCS0009_ALLOWED_VARIANT
+
+    def resolved_start_id(self) -> int:
+        if self.start_id is not None:
+            return self.start_id
+        return DEFAULT_RIGHT_START_ID if self.side == "right" else DEFAULT_LEFT_START_ID
+
+
+@dataclass(frozen=True)
+class BusValidationReport:
+    """Result of validating one or two AmazingHands and optional SO-101 bus sharing."""
+
+    valid: bool
+    allocations: dict[str, dict[FingerName, tuple[int, int]]]
+    servo_count: int
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BridgeCommandResult:
+    """Encoded output from commanding an AmazingHand through the bridge."""
+
+    hand_side: HandSide
+    finger_poses: dict[FingerName, FingerPose]
+    servo_angles_deg: dict[int, float]
+    servo_ticks: dict[int, int]
+    packets: dict[int, bytes]
+    any_clamped: bool
+
+
+# Soft-grip preset poses tailored for flexible Filaflex 82A / eSUN TPE 83A finger shells
+PRESET_POSES: dict[str, dict[FingerName, FingerPose]] = {
+    "open": {
+        "index": FingerPose(flex_deg=0.0, abd_deg=8.0),
+        "middle": FingerPose(flex_deg=0.0, abd_deg=0.0),
+        "ring": FingerPose(flex_deg=0.0, abd_deg=-8.0),
+        "thumb": FingerPose(flex_deg=5.0, abd_deg=15.0),
+    },
+    "pinch": {
+        "index": FingerPose(flex_deg=58.0, abd_deg=-10.0),
+        "middle": FingerPose(flex_deg=18.0, abd_deg=4.0),
+        "ring": FingerPose(flex_deg=22.0, abd_deg=6.0),
+        "thumb": FingerPose(flex_deg=52.0, abd_deg=-16.0),
+    },
+    "power_grasp": {
+        "index": FingerPose(flex_deg=78.0, abd_deg=-3.0),
+        "middle": FingerPose(flex_deg=82.0, abd_deg=0.0),
+        "ring": FingerPose(flex_deg=84.0, abd_deg=3.0),
+        "thumb": FingerPose(flex_deg=66.0, abd_deg=-14.0),
+    },
+    "point": {
+        "index": FingerPose(flex_deg=0.0, abd_deg=0.0),
+        "middle": FingerPose(flex_deg=82.0, abd_deg=0.0),
+        "ring": FingerPose(flex_deg=85.0, abd_deg=4.0),
+        "thumb": FingerPose(flex_deg=60.0, abd_deg=-12.0),
+    },
+}
+
+
+def validate_servo_variant(variant: str) -> str:
+    """Enforce Trap #1: single-axis SCS0009-C001 only; reject dual-axis C013."""
+    normalized = variant.strip().upper()
+    if normalized in SCS0009_FORBIDDEN_VARIANTS:
+        raise ServoVariantError(
+            f"Forbidden SCS0009 variant '{normalized}' (dual-axis). "
+            f"AmazingHand requires single-axis '{SCS0009_ALLOWED_VARIANT}' only."
+        )
+    if normalized != SCS0009_ALLOWED_VARIANT:
+        raise ServoVariantError(
+            f"Unsupported SCS0009 variant '{normalized}'. "
+            f"Expected single-axis '{SCS0009_ALLOWED_VARIANT}'."
+        )
+    return normalized
+
+
+def validate_supply_voltage(voltage_v: float) -> float:
+    """Enforce Trap #2: 6 V-class servo (4.0-7.4 V, rated 5.0 V) — NEVER 12 V rail."""
+    if voltage_v >= 10.0:
+        raise RailVoltageError(
+            f"FATAL RAIL VOLTAGE ({voltage_v:.2f} V): SCS0009 is a 6 V-class servo "
+            f"({SCS0009_MIN_VOLTAGE_V:.1f}-{SCS0009_MAX_VOLTAGE_V:.1f} V, rated "
+            f"{SCS0009_NOMINAL_VOLTAGE_V:.1f} V). NEVER connect a 12 V rail!"
+        )
+    if voltage_v < SCS0009_MIN_VOLTAGE_V or voltage_v > SCS0009_MAX_VOLTAGE_V:
+        raise RailVoltageError(
+            f"Supply voltage {voltage_v:.2f} V is outside safe SCS0009 range "
+            f"[{SCS0009_MIN_VOLTAGE_V:.1f} V, {SCS0009_MAX_VOLTAGE_V:.1f} V]."
+        )
+    return float(voltage_v)
+
+
+def allocate_hand_ids(
+    side: HandSide,
+    start_id: int | None = None,
+) -> dict[FingerName, tuple[int, int]]:
+    """Allocate 8 contiguous SCS0009 IDs (4 fingers x 2 coupled servos) for one hand.
+
+    Defaults:
+      - right hand: IDs 1..8  (index: 1-2, middle: 3-4, ring: 5-6, thumb: 7-8)
+      - left hand:  IDs 9..16 (index: 9-10, middle: 11-12, ring: 13-14, thumb: 15-16)
+    """
+    if side not in ("right", "left"):
+        raise ValueError(f"Invalid hand side '{side}'; expected 'right' or 'left'.")
+    base = (
+        start_id
+        if start_id is not None
+        else (DEFAULT_RIGHT_START_ID if side == "right" else DEFAULT_LEFT_START_ID)
+    )
+    end_id = base + SERVOS_PER_HAND - 1
+    if base < 1 or end_id > SCS_MAX_SERVO_ID:
+        raise ValueError(
+            f"Hand ID range {base}..{end_id} is outside valid Feetech bus IDs 1..{SCS_MAX_SERVO_ID}."
+        )
+    allocation: dict[FingerName, tuple[int, int]] = {}
+    for idx, finger in enumerate(FINGER_NAMES):
+        servo_a = base + (2 * idx)
+        servo_b = servo_a + 1
+        allocation[finger] = (servo_a, servo_b)
+    return allocation
+
+
+def validate_bus_topology(
+    hands: Sequence[HandConfig],
+    *,
+    arm_bus_name: str = "sts_arm_bus",
+    arm_sts_ids: Sequence[int] = DEFAULT_SO101_STS_IDS,
+    shared_physical_bus: bool = False,
+) -> BusValidationReport:
+    """Enforce Traps #1, #2, and #3 across single-hand, dual-hand, and SO-101 setups."""
+    if not hands:
+        raise ValueError("At least one HandConfig is required.")
+
+    warnings: list[str] = []
+    allocations: dict[str, dict[FingerName, tuple[int, int]]] = {}
+    seen_sides: set[str] = set()
+    bus_id_owners: dict[str, dict[int, str]] = {}
+    total_servos = 0
+
+    for hand in hands:
+        if hand.side in seen_sides:
+            raise ValueError(f"Duplicate hand side '{hand.side}' in topology.")
+        seen_sides.add(hand.side)
+
+        validate_servo_variant(hand.servo_variant)
+        validate_supply_voltage(hand.supply_voltage_v)
+
+        hand_alloc = allocate_hand_ids(hand.side, hand.resolved_start_id())
+        allocations[hand.side] = hand_alloc
+        owners = bus_id_owners.setdefault(hand.bus_name, {})
+
+        for finger, (id_a, id_b) in hand_alloc.items():
+            for channel, servo_id in (("a", id_a), ("b", id_b)):
+                label = f"{hand.side}:{finger}:{channel}"
+                if servo_id in owners:
+                    raise BusCollisionError(
+                        f"Servo ID collision on bus '{hand.bus_name}': ID {servo_id} "
+                        f"claimed by both '{owners[servo_id]}' and '{label}'. "
+                        "Use right=1..8 and left=9..16 for dual hands on one bus."
+                    )
+                owners[servo_id] = label
+                total_servos += 1
+
+        shares_arm_bus = shared_physical_bus or (hand.bus_name == arm_bus_name)
+        if shares_arm_bus:
+            hand_ids = {sid for pair in hand_alloc.values() for sid in pair}
+            overlap = sorted(hand_ids.intersection(arm_sts_ids))
+            if overlap:
+                raise BusCollisionError(
+                    f"Bus ID collision between AmazingHand ({hand.side}) SCS0009 IDs and "
+                    f"SO-101 STS3215 IDs on shared bus '{hand.bus_name}': colliding IDs {overlap}. "
+                    "Either put AmazingHand on a dedicated Waveshare driver board (~$11) or "
+                    "reassign non-overlapping IDs (e.g. start_id >= 7)."
+                )
+            warnings.append(
+                f"Mixed-protocol warning on bus '{hand.bus_name}': AmazingHand uses Feetech SCS "
+                "(big-endian, rustypot) while SO-101 uses Feetech STS (little-endian, LeRobot). "
+                "For simultaneous arm+hand control, use a dedicated 3rd Waveshare driver board (~$11)."
+            )
+
+    return BusValidationReport(
+        valid=True,
+        allocations=allocations,
+        servo_count=total_servos,
+        warnings=tuple(warnings),
+    )
+
+
+def _clamp(value: float, low: float, high: float) -> tuple[float, bool]:
+    if value < low:
+        return low, True
+    if value > high:
+        return high, True
+    return value, False
+
+
+def clamp_finger_pose(
+    pose: FingerPose,
+    params: DifferentialKinematicsParams | None = None,
+) -> tuple[FingerPose, bool]:
+    """Clamp a 2-DOF finger pose to safe mechanical parallel-linkage limits."""
+    p = params or DifferentialKinematicsParams()
+    flex, c_flex = _clamp(pose.flex_deg, p.flex_min_deg, p.flex_max_deg)
+    abd, c_abd = _clamp(pose.abd_deg, p.abd_min_deg, p.abd_max_deg)
+    return FingerPose(flex_deg=flex, abd_deg=abd), (c_flex or c_abd)
+
+
+def finger_to_servos(
+    flex_deg: float,
+    abd_deg: float,
+    *,
+    hand_side: HandSide = "right",
+    params: DifferentialKinematicsParams | None = None,
+    clamp: bool = True,
+) -> ServoPairAngles:
+    """Inverse kinematics: (flex_deg, abd_deg) -> coupled (servo_a_deg, servo_b_deg).
+
+    Right/left palm symmetry:
+      - Fingers are mechanically identical left and right; only the palm mirrors.
+      - lateral_sign = +1.0 for right hand, -1.0 for mirrored left palm so positive
+        abd_deg consistently represents anatomical outward splay on both hands.
+    """
+    p = params or DifferentialKinematicsParams()
+    clamped = False
+    if clamp:
+        clamped_pose, pose_clamped = clamp_finger_pose(FingerPose(flex_deg, abd_deg), p)
+        flex_deg, abd_deg = clamped_pose.flex_deg, clamped_pose.abd_deg
+        clamped = clamped or pose_clamped
+
+    lateral_sign = 1.0 if hand_side == "right" else -1.0
+    signed_abd = lateral_sign * abd_deg
+
+    servo_a = (p.k_flex * flex_deg) + (p.k_abd * signed_abd)
+    servo_b = -(p.k_flex * flex_deg) + (p.k_abd * signed_abd)
+
+    if clamp:
+        servo_a, c_a = _clamp(servo_a, p.servo_min_deg, p.servo_max_deg)
+        servo_b, c_b = _clamp(servo_b, p.servo_min_deg, p.servo_max_deg)
+        clamped = clamped or c_a or c_b
+
+    return ServoPairAngles(servo_a_deg=servo_a, servo_b_deg=servo_b, clamped=clamped)
+
+
+def servos_to_finger(
+    servo_a_deg: float,
+    servo_b_deg: float,
+    *,
+    hand_side: HandSide = "right",
+    params: DifferentialKinematicsParams | None = None,
+) -> FingerPose:
+    """Forward kinematics: coupled (servo_a_deg, servo_b_deg) -> (flex_deg, abd_deg).
+
+    Exact analytical inverse of finger_to_servos within the unclamped workspace
+    (round-trip error < 1e-12 deg).
+    """
+    p = params or DifferentialKinematicsParams()
+    lateral_sign = 1.0 if hand_side == "right" else -1.0
+    flex_deg = (servo_a_deg - servo_b_deg) / (2.0 * p.k_flex)
+    signed_abd = (servo_a_deg + servo_b_deg) / (2.0 * p.k_abd)
+    abd_deg = lateral_sign * signed_abd
+    return FingerPose(flex_deg=flex_deg, abd_deg=abd_deg)
+
+
+def deg_to_scs_ticks(angle_deg: float, *, center_tick: int = SCS0009_CENTER_TICK) -> int:
+    """Convert neutral-referenced angle (deg) to clamped 10-bit SCS0009 position ticks (0..1023)."""
+    ticks_per_deg = SCS0009_MAX_TICK / SCS0009_TRAVEL_DEG
+    raw = round(center_tick + (angle_deg * ticks_per_deg))
+    return max(SCS0009_MIN_TICK, min(SCS0009_MAX_TICK, int(raw)))
+
+
+def scs_ticks_to_deg(ticks: int, *, center_tick: int = SCS0009_CENTER_TICK) -> float:
+    """Convert 10-bit SCS0009 position ticks (0..1023) to neutral-referenced angle (deg)."""
+    if ticks < SCS0009_MIN_TICK or ticks > SCS0009_MAX_TICK:
+        raise ValueError(
+            f"SCS0009 ticks {ticks} out of 10-bit range [{SCS0009_MIN_TICK}, {SCS0009_MAX_TICK}]."
+        )
+    deg_per_tick = SCS0009_TRAVEL_DEG / SCS0009_MAX_TICK
+    return (ticks - center_tick) * deg_per_tick
+
+
+def compute_scs_checksum(body: bytes) -> int:
+    """Compute Feetech SCS/STS packet checksum: bitwise NOT of low byte of sum(body)."""
+    return (~sum(body)) & 0xFF
+
+
+def encode_scs_write_goal_position(
+    servo_id: int,
+    position_ticks: int,
+    *,
+    time_ms: int = 0,
+    speed: int = 0,
+) -> bytes:
+    """Encode a Feetech SCS protocol WRITE frame to register 0x2A (Goal Position).
+
+    SCS protocol uses BIG-ENDIAN 16-bit fields (POS_H, POS_L, TIME_H, TIME_L, SPD_H, SPD_L),
+    unlike SO-101 STS3215 servos which use LITTLE-ENDIAN 16-bit fields.
+    """
+    if not (1 <= servo_id <= SCS_MAX_SERVO_ID or servo_id == SCS_BROADCAST_ID):
+        raise ValueError(f"Invalid SCS servo ID {servo_id}.")
+    if not (SCS0009_MIN_TICK <= position_ticks <= SCS0009_MAX_TICK):
+        raise ValueError(f"SCS0009 position_ticks {position_ticks} out of 0..1023.")
+    if not (0 <= time_ms <= 0xFFFF):
+        raise ValueError(f"time_ms {time_ms} out of uint16 range.")
+    if not (0 <= speed <= 0xFFFF):
+        raise ValueError(f"speed {speed} out of uint16 range.")
+
+    payload = bytes(
+        [
+            SCS_REG_GOAL_POSITION,
+            (position_ticks >> 8) & 0xFF,  # Big-endian high byte (SCS protocol)
+            position_ticks & 0xFF,  # Big-endian low byte
+            (time_ms >> 8) & 0xFF,
+            time_ms & 0xFF,
+            (speed >> 8) & 0xFF,
+            speed & 0xFF,
+        ]
+    )
+    length = len(payload) + 2  # instruction + payload + checksum
+    body = bytes([servo_id, length, SCS_INST_WRITE]) + payload
+    checksum = compute_scs_checksum(body)
+    return SCS_HEADER + body + bytes([checksum])
+
+
+class SCSBusAdapter(Protocol):
+    """Protocol adapter interface decoupling bridge logic from rustypot/serial hardware."""
+
+    supply_voltage_v: float
+
+    def write_goal_positions(
+        self,
+        targets: Mapping[int, int],
+        *,
+        time_ms: int = 0,
+        speed: int = 0,
+    ) -> dict[int, bytes]: ...
+
+    def read_present_positions(self, servo_ids: Sequence[int]) -> dict[int, int]: ...
+
+
+@dataclass
+class SimulatedSCSBus:
+    """In-memory Feetech SCS0009 bus simulator for safe offline verification.
+
+    Generates genuine big-endian SCS0009 UART packets and tracks simulated servo states
+    without requiring physical servos, driver boards, or rustypot installed.
+    """
+
+    supply_voltage_v: float = SCS0009_NOMINAL_VOLTAGE_V
+    port: str = "sim://scs0"
+    positions: dict[int, int] = field(default_factory=dict)
+    packet_log: list[tuple[int, bytes]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        validate_supply_voltage(self.supply_voltage_v)
+
+    def write_goal_positions(
+        self,
+        targets: Mapping[int, int],
+        *,
+        time_ms: int = 0,
+        speed: int = 0,
+    ) -> dict[int, bytes]:
+        validate_supply_voltage(self.supply_voltage_v)
+        frames: dict[int, bytes] = {}
+        for servo_id, ticks in sorted(targets.items()):
+            frame = encode_scs_write_goal_position(
+                servo_id,
+                ticks,
+                time_ms=time_ms,
+                speed=speed,
+            )
+            self.positions[servo_id] = ticks
+            self.packet_log.append((servo_id, frame))
+            frames[servo_id] = frame
+        return frames
+
+    def read_present_positions(self, servo_ids: Sequence[int]) -> dict[int, int]:
+        return {sid: self.positions.get(sid, SCS0009_CENTER_TICK) for sid in servo_ids}
+
+
+class SO101HandBridge:
+    """Coordinator translating SO-101 LeRobot commands or 8-DOF targets into SCS0009 frames."""
+
+    def __init__(
+        self,
+        hands: Sequence[HandConfig],
+        bus: SCSBusAdapter,
+        *,
+        kinematics: DifferentialKinematicsParams | None = None,
+        arm_bus_name: str = "sts_arm_bus",
+        arm_sts_ids: Sequence[int] = DEFAULT_SO101_STS_IDS,
+        shared_physical_bus: bool = False,
+    ) -> None:
+        validate_supply_voltage(bus.supply_voltage_v)
+        self.report = validate_bus_topology(
+            hands,
+            arm_bus_name=arm_bus_name,
+            arm_sts_ids=arm_sts_ids,
+            shared_physical_bus=shared_physical_bus,
+        )
+        self.hands: dict[HandSide, HandConfig] = {h.side: h for h in hands}
+        self.bus = bus
+        self.kinematics = kinematics or DifferentialKinematicsParams()
+
+    def _require_hand(self, hand_side: HandSide) -> dict[FingerName, tuple[int, int]]:
+        if hand_side not in self.report.allocations:
+            raise KeyError(
+                f"Hand '{hand_side}' is not registered on this bridge "
+                f"(configured: {sorted(self.report.allocations)})."
+            )
+        return self.report.allocations[hand_side]
+
+    def command_finger_targets(
+        self,
+        targets: Mapping[FingerName, FingerPose],
+        *,
+        hand_side: HandSide = "right",
+        time_ms: int = 150,
+        speed: int = 0,
+    ) -> BridgeCommandResult:
+        """Send 8-DOF finger poses (flex_deg, abd_deg) to an AmazingHand safely clamped."""
+        alloc = self._require_hand(hand_side)
+        missing = [f for f in FINGER_NAMES if f not in targets]
+        if missing:
+            raise ValueError(f"Missing finger targets: {missing}")
+
+        clamped_poses: dict[FingerName, FingerPose] = {}
+        servo_angles: dict[int, float] = {}
+        servo_ticks: dict[int, int] = {}
+        any_clamped = False
+
+        for finger in FINGER_NAMES:
+            pose, pose_clamped = clamp_finger_pose(targets[finger], self.kinematics)
+            pair = finger_to_servos(
+                pose.flex_deg,
+                pose.abd_deg,
+                hand_side=hand_side,
+                params=self.kinematics,
+                clamp=True,
+            )
+            any_clamped = any_clamped or pose_clamped or pair.clamped
+            clamped_poses[finger] = pose
+
+            id_a, id_b = alloc[finger]
+            servo_angles[id_a] = pair.servo_a_deg
+            servo_angles[id_b] = pair.servo_b_deg
+            servo_ticks[id_a] = deg_to_scs_ticks(pair.servo_a_deg)
+            servo_ticks[id_b] = deg_to_scs_ticks(pair.servo_b_deg)
+
+        packets = self.bus.write_goal_positions(servo_ticks, time_ms=time_ms, speed=speed)
+        return BridgeCommandResult(
+            hand_side=hand_side,
+            finger_poses=clamped_poses,
+            servo_angles_deg=servo_angles,
+            servo_ticks=servo_ticks,
+            packets=packets,
+            any_clamped=any_clamped,
+        )
+
+    def command_preset(
+        self,
+        preset_name: str,
+        *,
+        hand_side: HandSide = "right",
+        time_ms: int = 200,
+    ) -> BridgeCommandResult:
+        """Apply a named soft-grip preset ('open', 'pinch', 'power_grasp', 'point')."""
+        if preset_name not in PRESET_POSES:
+            raise ValueError(
+                f"Unknown preset '{preset_name}'. Available presets: {sorted(PRESET_POSES)}."
+            )
+        return self.command_finger_targets(
+            PRESET_POSES[preset_name],
+            hand_side=hand_side,
+            time_ms=time_ms,
+        )
+
+    def command_lerobot_gripper(
+        self,
+        normalized_closure: float,
+        *,
+        grip_preset: Literal["power_grasp", "pinch"] = "power_grasp",
+        hand_side: HandSide = "right",
+        time_ms: int = 120,
+    ) -> BridgeCommandResult:
+        """Translate a normalized [0.0, 1.0] LeRobot SO-101 gripper scalar to 8-DOF SCS0009 frames.
+
+        0.0 = open hand; 1.0 = full target grip ('power_grasp' or 'pinch').
+        Out-of-range inputs are safely clamped to [0.0, 1.0].
+        """
+        if grip_preset not in ("power_grasp", "pinch"):
+            raise ValueError(
+                f"grip_preset must be 'power_grasp' or 'pinch', got '{grip_preset}'."
+            )
+        alpha, _ = _clamp(float(normalized_closure), 0.0, 1.0)
+        open_pose = PRESET_POSES["open"]
+        closed_pose = PRESET_POSES[grip_preset]
+
+        interpolated: dict[FingerName, FingerPose] = {}
+        for finger in FINGER_NAMES:
+            p0 = open_pose[finger]
+            p1 = closed_pose[finger]
+            interpolated[finger] = FingerPose(
+                flex_deg=p0.flex_deg + alpha * (p1.flex_deg - p0.flex_deg),
+                abd_deg=p0.abd_deg + alpha * (p1.abd_deg - p0.abd_deg),
+            )
+        return self.command_finger_targets(interpolated, hand_side=hand_side, time_ms=time_ms)
+
+    def read_hand_state(self, *, hand_side: HandSide = "right") -> dict[FingerName, FingerPose]:
+        """Read current servo ticks from the bus and reconstruct 2-DOF finger poses via FK."""
+        alloc = self._require_hand(hand_side)
+        servo_ids = [sid for pair in alloc.values() for sid in pair]
+        present = self.bus.read_present_positions(servo_ids)
+        poses: dict[FingerName, FingerPose] = {}
+        for finger, (id_a, id_b) in alloc.items():
+            deg_a = scs_ticks_to_deg(present[id_a])
+            deg_b = scs_ticks_to_deg(present[id_b])
+            poses[finger] = servos_to_finger(
+                deg_a,
+                deg_b,
+                hand_side=hand_side,
+                params=self.kinematics,
+            )
+        return poses
+
+
+def _build_hand_configs(
+    hands_mode: Literal["right", "left", "both"],
+    *,
+    voltage_v: float,
+    variant: str,
+    right_start_id: int,
+    left_start_id: int,
+    bus_name: str,
+) -> list[HandConfig]:
+    configs: list[HandConfig] = []
+    if hands_mode in ("right", "both"):
+        configs.append(
+            HandConfig(
+                side="right",
+                bus_name=bus_name,
+                start_id=right_start_id,
+                supply_voltage_v=voltage_v,
+                servo_variant=variant,
+            )
+        )
+    if hands_mode in ("left", "both"):
+        configs.append(
+            HandConfig(
+                side="left",
+                bus_name=bus_name,
+                start_id=left_start_id,
+                supply_voltage_v=voltage_v,
+                servo_variant=variant,
+            )
+        )
+    return configs
+
+
+def _run_demo(*, as_json: bool) -> dict[str, object]:
+    hands = [
+        HandConfig(side="right", bus_name="scs_hand_bus", start_id=DEFAULT_RIGHT_START_ID),
+        HandConfig(side="left", bus_name="scs_hand_bus", start_id=DEFAULT_LEFT_START_ID),
+    ]
+    bus = SimulatedSCSBus(supply_voltage_v=SCS0009_NOMINAL_VOLTAGE_V)
+    bridge = SO101HandBridge(hands, bus)
+
+    preset_summary: dict[str, dict[str, object]] = {}
+    for preset in ("open", "pinch", "power_grasp", "point"):
+        res = bridge.command_preset(preset, hand_side="right")
+        readback = bridge.read_hand_state(hand_side="right")
+        preset_summary[preset] = {
+            "servo_ticks": res.servo_ticks,
+            "sample_packet_hex": res.packets[1].hex(" "),
+            "index_readback_deg": {
+                "flex": round(readback["index"].flex_deg, 2),
+                "abd": round(readback["index"].abd_deg, 2),
+            },
+        }
+
+    lerobot_sweep: dict[str, dict[int, int]] = {}
+    for scalar in (0.0, 0.5, 1.0):
+        res = bridge.command_lerobot_gripper(scalar, grip_preset="power_grasp", hand_side="right")
+        lerobot_sweep[f"{scalar:.1f}"] = res.servo_ticks
+
+    # Verify analytical differential kinematics round-trip accuracy
+    max_err = 0.0
+    for flex in (-10.0, 0.0, 35.5, 78.25):
+        for abd in (-20.0, 0.0, 12.75):
+            pair = finger_to_servos(flex, abd, hand_side="right", clamp=False)
+            recovered = servos_to_finger(pair.servo_a_deg, pair.servo_b_deg, hand_side="right")
+            max_err = max(max_err, abs(recovered.flex_deg - flex), abs(recovered.abd_deg - abd))
+
+    output: dict[str, object] = {
+        "status": "ok",
+        "mode": "simulated_pre_flight_demo",
+        "supply_voltage_v": bus.supply_voltage_v,
+        "servo_variant": SCS0009_ALLOWED_VARIANT,
+        "allocations": bridge.report.allocations,
+        "presets": preset_summary,
+        "lerobot_gripper_sweep": lerobot_sweep,
+        "max_kinematics_roundtrip_error_deg": max_err,
+    }
+
+    if as_json:
+        print(json.dumps(output, indent=2))
+    else:
+        print("AmazingHand <-> SO-101 Bridge Pre-Flight Demo (SimulatedSCSBus)")
+        print(
+            f"  Rail: {bus.supply_voltage_v:.1f} V | Variant: {SCS0009_ALLOWED_VARIANT} | "
+            f"Total servos: {bridge.report.servo_count} (R:1..8, L:9..16)"
+        )
+        for preset, info in preset_summary.items():
+            print(
+                f"  Preset [{preset:11s}] ticks={info['servo_ticks']} "
+                f"ID1_frame=[{info['sample_packet_hex']}]"
+            )
+        print("  LeRobot normalized gripper sweep (0.0 -> 0.5 -> 1.0):")
+        for scalar_key, ticks in lerobot_sweep.items():
+            print(f"    closure={scalar_key}: {ticks}")
+        print(f"  Kinematics max round-trip error: {max_err:.3e} deg")
+    return output
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Pollen Robotics AmazingHand (SCS0009) kinematics, bus safety validator, "
+            "and SO-101 LeRobot protocol bridge."
+        )
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run simulated dual-hand pre-flight demo (presets, LeRobot sweep, SCS frames).",
+    )
+    parser.add_argument(
+        "--validate-bus",
+        action="store_true",
+        help="Validate servo variant, rail voltage, and dual-hand / SO-101 ID topology.",
+    )
+    parser.add_argument(
+        "--hands",
+        choices=("right", "left", "both"),
+        default="both",
+        help="Which hand(s) to configure for --validate-bus (default: both).",
+    )
+    parser.add_argument(
+        "--voltage",
+        type=float,
+        default=SCS0009_NOMINAL_VOLTAGE_V,
+        help="Supply rail voltage in Volts (valid: 4.0-7.4 V; NEVER 12.0 V).",
+    )
+    parser.add_argument(
+        "--variant",
+        default=SCS0009_ALLOWED_VARIANT,
+        help="SCS0009 hardware variant (must be C001; rejects dual-axis C013).",
+    )
+    parser.add_argument(
+        "--right-start-id",
+        type=int,
+        default=DEFAULT_RIGHT_START_ID,
+        help="Starting Feetech bus ID for right hand (default: 1 -> IDs 1..8).",
+    )
+    parser.add_argument(
+        "--left-start-id",
+        type=int,
+        default=DEFAULT_LEFT_START_ID,
+        help="Starting Feetech bus ID for left hand (default: 9 -> IDs 9..16).",
+    )
+    parser.add_argument(
+        "--shared-with-so101",
+        action="store_true",
+        help="Assume AmazingHand shares the physical serial bus with SO-101 STS3215 IDs 1..6.",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=tuple(sorted(PRESET_POSES)),
+        help="Run a single simulated preset on the right hand and print SCS frames.",
+    )
+    parser.add_argument(
+        "--lerobot-gripper",
+        type=float,
+        help="Translate a normalized [0.0, 1.0] LeRobot gripper scalar to SCS0009 ticks.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if not any(
+        (args.demo, args.validate_bus, args.preset is not None, args.lerobot_gripper is not None)
+    ):
+        parser.print_help()
+        return 0
+
+    try:
+        if args.demo:
+            _run_demo(as_json=args.json)
+            return 0
+
+        if args.validate_bus:
+            bus_name = "sts_arm_bus" if args.shared_with_so101 else "scs_hand_bus"
+            hands = _build_hand_configs(
+                args.hands,
+                voltage_v=args.voltage,
+                variant=args.variant,
+                right_start_id=args.right_start_id,
+                left_start_id=args.left_start_id,
+                bus_name=bus_name,
+            )
+            report = validate_bus_topology(hands, shared_physical_bus=args.shared_with_so101)
+            payload = {
+                "valid": report.valid,
+                "servo_count": report.servo_count,
+                "allocations": report.allocations,
+                "warnings": list(report.warnings),
+            }
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"VALID bus topology ({report.servo_count} SCS0009 servos):")
+                for side, fmap in report.allocations.items():
+                    print(f"  {side}: {fmap}")
+                for warning in report.warnings:
+                    print(f"  WARNING: {warning}")
+            return 0
+
+        # Single right-hand simulated execution for --preset or --lerobot-gripper
+        hand = HandConfig(
+            side="right",
+            start_id=args.right_start_id,
+            supply_voltage_v=args.voltage,
+            servo_variant=args.variant,
+        )
+        bus = SimulatedSCSBus(supply_voltage_v=args.voltage)
+        bridge = SO101HandBridge([hand], bus)
+
+        if args.preset is not None:
+            res = bridge.command_preset(args.preset, hand_side="right")
+        else:
+            res = bridge.command_lerobot_gripper(args.lerobot_gripper, hand_side="right")
+
+        payload = {
+            "hand_side": res.hand_side,
+            "servo_angles_deg": {
+                str(k): round(v, 3) for k, v in res.servo_angles_deg.items()
+            },
+            "servo_ticks": {str(k): v for k, v in res.servo_ticks.items()},
+            "packets_hex": {str(k): v.hex(" ") for k, v in res.packets.items()},
+            "any_clamped": res.any_clamped,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Commanded right hand (clamped={res.any_clamped}):")
+            for sid in sorted(res.servo_ticks):
+                print(
+                    f"  ID {sid:2d}: {res.servo_angles_deg[sid]:+7.2f} deg -> "
+                    f"tick {res.servo_ticks[sid]:4d} | [{res.packets[sid].hex(' ')}]"
+                )
+        return 0
+    except HardwareSafetyError as exc:
+        print(f"HARDWARE SAFETY BLOCK: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
