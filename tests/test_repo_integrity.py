@@ -1749,3 +1749,91 @@ def test_r4_roadmap_so101_cost_honesty_and_portfolio_tier_alignment() -> None:
     assert "$426.05" not in portfolio
     assert "$413.55" in portfolio
 
+
+def test_r4_carbon_remaining_savings_root_validation_and_secondary_bom_leads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # CARBON-R3-7: --remaining must not conflate already-ordered spend with carry-over savings
+    ordered_root = tmp_path / "ordered_only"
+    write_bom(
+        ordered_root,
+        "alpha",
+        make_row(
+            id="A01",
+            item="Controller",
+            part_number="CTRL-1",
+            qty="1",
+            unit_usd="86.92",
+            line_usd="86.92",
+            lead_time_days="3",
+            status="ordered",
+        ),
+    )
+    rem_plan = op.build_plan(load(ordered_root), today=TODAY, remaining_only=True)
+    assert rem_plan.cash_out == Decimal("0.00")
+    assert rem_plan.already_ordered == Decimal("86.92")
+    assert rem_plan.savings == Decimal("0.00")
+    assert op.main(["--root", str(ordered_root), "--today", "2026-12-08", "--remaining", "--json"]) == 0
+    jdata = json.loads(capsys.readouterr().out)
+    assert jdata["totals"]["savings_usd"] == "0.00"
+    assert jdata["totals"]["already_ordered_usd"] == "86.92"
+
+    # CARBON-R3-7: partial whole-build carry-over reports actual source status_summary (not hardcoded not_ordered)
+    partial_root = tmp_path / "partial_status"
+    write_bom(
+        partial_root,
+        "alpha",
+        make_row(id="A01", part_number="M1", qty="1", unit_usd="40.00", line_usd="40.00", status="received"),
+        make_row(id="A02", part_number="M2", qty="1", unit_usd="20.00", line_usd="20.00", status="not_ordered"),
+    )
+    write_bom(
+        partial_root,
+        "beta",
+        make_row(id="B01", part_number="B1", qty="1", unit_usd="10.00", line_usd="10.00", status="not_ordered"),
+        make_row(**(CARRY | {"id": "B02", "item": "alpha whole build", "status": "reused_from_alpha"})),
+    )
+    p_rem = op.build_plan(load(partial_root), selected=["beta"], today=TODAY, remaining_only=True)
+    assert p_rem.already_ordered == Decimal("40.00")
+    assert p_rem.savings == Decimal("0.00")
+    carry_line = next(line for line in p_rem.cart if line.kind == "carry")
+    assert carry_line.status_summary != "not_ordered"
+
+    # CARBON-R3-8: validate_repo.py & sync_docs.py exit 2 on nonexistent or non-directory --root
+    regular_file = tmp_path / "not_a_dir.txt"
+    regular_file.write_text("hi\n", encoding="utf-8")
+    for bad_root in (tmp_path / "missing_dir", regular_file):
+        with pytest.raises(SystemExit) as exc1:
+            vr.main(["--root", str(bad_root), "--allow-empty-builds"])
+        assert exc1.value.code == 2
+        with pytest.raises(SystemExit) as exc2:
+            sync_docs.main(["--root", str(bad_root), "--check"])
+        assert exc2.value.code == 2
+
+    # CARBON-R3-8: secondary BOM lead_time_days drift emits a refs warning
+    lead_root = tmp_path / "extra_lead"
+    write_bom(
+        lead_root,
+        "alpha",
+        make_row(id="A01", part_number="SKU-LEAD", qty="1", unit_usd="10.00", line_usd="10.00", lead_time_days="5"),
+    )
+    write(
+        lead_root,
+        "builds/alpha/bom_pair.csv",
+        bom_text(
+            make_row(
+                id="AP01",
+                part_number="SKU-LEAD",
+                qty="2",
+                unit_usd="10.00",
+                line_usd="20.00",
+                lead_time_days="12",
+            )
+        ),
+    )
+    lead_rep = vr.validate(lead_root, allow_empty_builds=True)
+    assert any(
+        i.level == "warning" and i.check == "refs" and "lead-time conflict" in i.message
+        for i in lead_rep.issues
+    ), lead_rep.issues
+
+

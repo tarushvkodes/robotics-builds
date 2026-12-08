@@ -2077,6 +2077,12 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
                 f"(rail + {design.regulator_dropout_v:g} V regulator dropout): "
                 "pack cannot regulate rail even fully charged",
                 bat.full_v, need, "V")
+        elif bat.nominal_v < need:
+            add("battery.headroom", f"{bat.cells}S pack", "FAIL",
+                f"nominal pack {bat.nominal_v:.2f} V < {need:.2f} V needed "
+                f"(rail + {design.regulator_dropout_v:g} V regulator dropout): "
+                "regulator is already in dropout at nominal state of charge",
+                bat.nominal_v, need, "V")
         else:
             ok = bat.cutoff_v >= need
             add("battery.headroom", f"{bat.cells}S pack", "PASS" if ok else "WARN",
@@ -2248,7 +2254,7 @@ def _stance_runs(report: GaitReport, leg: str) -> list[tuple[float, float]]:
     return runs
 
 
-def render_svg(hexapod: Hexapod, report: GaitReport) -> str:
+def render_svg(hexapod: Hexapod, report: GaitReport, required_margin_mm: float = 0.0) -> str:
     """Top-down SVG (front up), margin-vs-phase chart and footfall diagram.
 
     Plan view: each leg's reachable ground area (real IK with joint limits and singularity
@@ -2260,7 +2266,7 @@ def render_svg(hexapod: Hexapod, report: GaitReport) -> str:
     z_ground = -hexapod.stance_height
     workspaces = {leg.name: ground_workspace(leg, z_ground) for leg in hexapod.legs}
     best = report.min_sample
-    ok = report.stability_ok()
+    ok = report.passed(required_margin_mm)
     state = _OK if ok else _BAD
     half_l, half_w = hexapod.body_length / 2.0, hexapod.body_width / 2.0
     body = [(half_l, half_w), (half_l, -half_w), (-half_l, -half_w), (-half_l, half_w)]
@@ -2632,7 +2638,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         raise ValueError(f"cannot derive per-gait SVG filename from {args.svg}")
                     out = args.svg.with_name(f"{args.svg.stem}-{name}{args.svg.suffix or '.svg'}")
                 out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_text(render_svg(hexapod, report), encoding="utf-8")
+                out.write_text(
+                    render_svg(hexapod, report, required_margin_mm=args.min_margin),
+                    encoding="utf-8",
+                )
             except (OSError, ValueError, ArithmeticError) as exc:
                 print(f"error writing SVG {out}: {exc}", file=sys.stderr)
                 return 2

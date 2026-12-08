@@ -534,11 +534,12 @@ class RockyBrain:
         parsed = parse_voice_intent(transcript)
         intent = parsed.intent
 
-        # Sleep gating: keep servos still and eyelids closed until explicitly woken up.
+        # Sleep gating: keep servos still and eyelids closed until explicitly woken up
+        # (and never wake on empty/unrecognized speech even when allow_wake_on_command=True).
         if (
             self.state == EyeState.SLEEPING
             and intent not in (Intent.WAKE, Intent.SLEEP)
-            and not self.allow_wake_on_command
+            and (not self.allow_wake_on_command or intent == Intent.UNKNOWN)
         ):
             return self._build_frame(
                 intent,
@@ -860,7 +861,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Rocky desk companion voice-intent router & monthly cost calculator.",
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--command",
         type=str,
         help="Route a single voice command and print the ESP32 JSON frame.",
@@ -870,12 +872,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Include an ASCII eye-screen preview alongside JSON output.",
     )
-    parser.add_argument(
+    mode_group.add_argument(
         "--demo",
         action="store_true",
         help="Run a scripted tour of all documented voice commands + sleep gating + fallback.",
     )
-    parser.add_argument(
+    mode_group.add_argument(
         "--cost",
         action="store_true",
         help="Print cloud (~$2.25/mo) vs local ($0/mo Whisper+Gemma+XTTS) cost comparison.",

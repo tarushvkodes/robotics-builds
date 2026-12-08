@@ -708,11 +708,11 @@ class Validator:
                         f"({carry.match.part_number!r})",
                     )
         # Unit-price & lead-time consistency across primary BOMs (including intra-BOM multi-row SKUs)
-        primary_units: dict[str, list[tuple[str, str, str, Decimal]]] = {}
+        primary_units: dict[str, list[tuple[str, str, str, Decimal, str, int]]] = {}
         for build in builds:
             for row in build.purchases:
                 primary_units.setdefault(op.cart_key(row), []).append(
-                    (row.source, row.build, row.id, row.unit_usd)
+                    (row.source, row.build, row.id, row.unit_usd, row.vendor, row.lead)
                 )
         for line in plan.cart:
             if len(line.distinct_units) > 1:
@@ -739,8 +739,8 @@ class Validator:
                     None,
                     f"lead-time conflict on {line.key}: {listed}",
                 )
-        # Unit-price consistency for extra BOMs (e.g. builds/amazinghand/bom_pair.csv)
-        extra_units: dict[str, list[tuple[str, int, str, str, Decimal]]] = {}
+        # Unit-price & lead-time consistency for extra BOMs (e.g. builds/amazinghand/bom_pair.csv)
+        extra_units: dict[str, list[tuple[str, int, str, str, Decimal, str, int]]] = {}
         for build in builds:
             for _extra_path, extra_rows in build.extra_boms:
                 for row in extra_rows:
@@ -748,15 +748,16 @@ class Validator:
                         continue
                     key = op.cart_key(row)
                     extra_units.setdefault(key, []).append(
-                        (row.source, row.line, row.build, row.id, row.unit_usd)
+                        (row.source, row.line, row.build, row.id, row.unit_usd, row.vendor, row.lead)
                     )
         for key, entries in extra_units.items():
-            combined: list[tuple[str, int | None, str, str, Decimal]] = [
-                (src, None, bslug, rid, u) for src, bslug, rid, u in primary_units.get(key, ())
+            combined: list[tuple[str, int | None, str, str, Decimal, str, int]] = [
+                (src, None, bslug, rid, u, vend, ld)
+                for src, bslug, rid, u, vend, ld in primary_units.get(key, ())
             ] + entries
-            if len({u for _, _, _, _, u in combined}) > 1:
+            if len({u for _, _, _, _, u, _, _ in combined}) > 1:
                 listed = ", ".join(
-                    f"${bs.money(u)} in {src} ({rid})" for src, _, _, rid, u in combined
+                    f"${bs.money(u)} in {src} ({rid})" for src, _, _, rid, u, _, _ in combined
                 )
                 first_src, first_line = entries[0][0], entries[0][1]
                 self.error(
@@ -764,6 +765,18 @@ class Validator:
                     first_src,
                     first_line,
                     f"unit_usd conflict on {key} involving secondary BOM: {listed}",
+                )
+            if len({ld for _, _, _, _, _, _, ld in combined}) > 1:
+                listed = ", ".join(
+                    f"{ld} d via {vend} in {src} ({rid})"
+                    for src, _, _, rid, _, vend, ld in combined
+                )
+                first_src, first_line = entries[0][0], entries[0][1]
+                self.warn(
+                    "refs",
+                    first_src,
+                    first_line,
+                    f"lead-time conflict on {key} involving secondary BOM: {listed}",
                 )
 
     # links ------------------------------------------------------------------------------
@@ -1139,6 +1152,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.strict and args.allow_empty_builds:
         parser.error("--strict cannot be combined with --allow-empty-builds")
+    if not args.root.is_dir():
+        parser.error(f"--root does not exist or is not a directory: {args.root}")
     report = validate(args.root, allow_empty_builds=args.allow_empty_builds, strict=args.strict)
     print(
         json.dumps(report.as_dict(), indent=2, allow_nan=False) if args.json else report.render()

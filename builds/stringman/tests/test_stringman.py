@@ -914,3 +914,15 @@ def test_r4_svg_clamps_negative_brake_limited_payload() -> None:
     assert "brake-limited payload -" not in svg
     assert "brake-limited payload 0.00 kg (bare gripper exceeds brake" in svg
 
+
+def test_r4_carbon_first_z_millimeter_precision_stays_inside_narrow_band() -> None:
+    # CARBON-R3-10: step 4 first_z formatted to 3 decimals (:.3f) stays inside narrow feasible bands
+    narrow = rc.RoomSpec(**EXAMPLE_ROOM, min_tension_n=27.8)
+    rep = rc.report_text(rc.analyze(narrow, nx=4, ny=4, nz=3, section_nz=3))
+    m = re.search(r"4\. First powered motion .* z = ([0-9]+\.[0-9]{3}) m", rep)
+    assert m is not None, rep
+    first_z = float(m.group(1))
+    sol = rc.solve_hub(narrow, narrow.length_m / 2.0, narrow.width_m / 2.0, first_z, payload_kg=0.0)
+    assert sol.feasible, (first_z, sol)
+
+

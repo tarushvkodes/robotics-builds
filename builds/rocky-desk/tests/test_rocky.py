@@ -437,6 +437,32 @@ def test_r4_demo_json_emits_single_valid_json_document(
     assert all(item["schema"] == rocky_brain.FRAME_SCHEMA for item in parsed)
 
 
+def test_r4_carbon_sleep_gates_unknown_and_cli_modes_mutually_exclusive() -> None:
+    # CARBON-R3-9: UNKNOWN / empty speech must NOT wake Rocky from SLEEPING even when allow_wake_on_command=True
+    brain = rocky_brain.RockyBrain(allow_wake_on_command=True)
+    brain.handle_command("go to sleep")
+    for noise in ("", "make me espresso", "uhh background chatter"):
+        frame = brain.handle_command(noise)
+        assert frame.state == rocky_brain.EyeState.SLEEPING.value
+        assert frame.sleeping_gated is True
+        assert frame.eyelid_openness == 0.0
+    # Valid look command still wakes when allow_wake_on_command=True
+    awake = brain.handle_command("look left")
+    assert awake.state == rocky_brain.EyeState.CURIOUS.value
+    assert awake.sleeping_gated is False
+
+    # CARBON-R3-9: --cost, --demo, and --command must be mutually exclusive (exit 2)
+    for bad_argv in (
+        ["--cost", "--command", "look left"],
+        ["--cost", "--demo"],
+        ["--demo", "--command", "look left"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            rocky_brain.main(bad_argv)
+        assert exc.value.code == 2, bad_argv
+
+
+
 
 def test_no_personal_local_paths_committed() -> None:
     forbidden_prefix = "/" + "Users" + "/"

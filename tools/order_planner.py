@@ -336,6 +336,8 @@ class Plan:
     carryovers: list[CarryOver]
     cart: list[CartLine]
     notes: list[str]
+    remaining_only: bool = False
+    already_ordered: Decimal = bs.ZERO
 
     def order_by(self, lead: int) -> date:
         return self.deadline - timedelta(days=lead)
@@ -372,7 +374,7 @@ class Plan:
 
     @property
     def savings(self) -> Decimal:
-        return self.standalone_total - self.cash_out
+        return self.standalone_total - self.already_ordered - self.cash_out
 
     def wave_lines(self, wave: int) -> list[CartLine]:
         return [line for line in self.cart if line.wave == wave]
@@ -477,7 +479,7 @@ def build_plan(
                 lead = source.max_lead
             key, item = f"build:{source.slug}", f"{source.name}, whole build"
             vendor, url, part, category = f"see builds/{source.slug}/bom.csv", "", "", "build"
-            status = "not_ordered"
+            status = source.status_summary()
         else:
             hit = c.match
             carry_value = c.value
@@ -518,7 +520,29 @@ def build_plan(
             line.key,
         ),
     )
-    plan = Plan(today, deadline, window_end, chosen, carry, lines, [])
+    already_ordered = bs.ZERO
+    if remaining_only:
+        full_plan = build_plan(
+            builds,
+            selected=selected,
+            today=today,
+            deadline=deadline,
+            window_end=window_end,
+            remaining_only=False,
+        )
+        rem_cash_out = sum((line.total for line in lines), bs.ZERO)
+        already_ordered = max(bs.ZERO, full_plan.cash_out - rem_cash_out)
+    plan = Plan(
+        today,
+        deadline,
+        window_end,
+        chosen,
+        carry,
+        lines,
+        [],
+        remaining_only=remaining_only,
+        already_ordered=already_ordered,
+    )
     plan.notes = _notes(plan)
     return plan
 
@@ -731,6 +755,8 @@ def render_plan(plan: Plan) -> str:
         )
     )
     out.append(f"  Standalone, each build bought alone:  {bs.usd(plan.standalone_total)}")
+    if plan.remaining_only:
+        out.append(f"  Already ordered / shipped / received: {bs.usd(plan.already_ordered)}")
     out.append(f"  Cash-out for this plan, deduplicated: {bs.usd(plan.cash_out)}")
     out.append(f"  Saved by sharing carry-over parts:    {bs.usd(plan.savings)}")
     if plan.notes:
@@ -804,12 +830,15 @@ def _wave_summaries(plan: Plan) -> list[dict[str, object]]:
 
 
 def _totals(plan: Plan) -> dict[str, str]:
-    return {
+    totals = {
         "listed_usd": str(bs.to_money(plan.listed)),
         "standalone_usd": str(bs.to_money(plan.standalone_total)),
         "cash_out_usd": str(bs.to_money(plan.cash_out)),
         "savings_usd": str(bs.to_money(plan.savings)),
     }
+    if plan.remaining_only:
+        totals["already_ordered_usd"] = str(bs.to_money(plan.already_ordered))
+    return totals
 
 
 def plan_json(plan: Plan) -> dict[str, object]:

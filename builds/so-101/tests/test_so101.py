@@ -1453,3 +1453,26 @@ def test_r4_tolerance_and_id_mapping_boundaries(tmp_path: Path) -> None:
     assert not r_swap.ok
     assert any(i.code == "SERVO_ID_JOINT_MISMATCH" for i in r_swap.issues)
 
+
+def test_r4_carbon_missing_servo_voltage_and_sample_manifest_exclusivity() -> None:
+    # CARBON-R3-4: omitted or null voltage_v on any manifest servo must emit MISSING_SERVO_VOLTAGE
+    m_missing = _valid_manifest()
+    m_missing.pop("counts", None)
+    del m_missing["servos"][0]["voltage_v"]
+    m_missing["servos"][1]["voltage_v"] = None
+    rep = vs.validate_manifest(m_missing)
+    assert not rep.ok
+    missing_issues = [i for i in rep.issues if i.code == "MISSING_SERVO_VOLTAGE"]
+    assert len(missing_issues) == 2
+
+    # CARBON-R3-4: --sample-manifest must be mutually exclusive with --manifest / --bom / --counts
+    for bad_argv in (
+        ["--sample-manifest", "--manifest", "/nonexistent/broken.json"],
+        ["--sample-manifest", "--bom", "/nonexistent/bom.csv"],
+        ["--sample-manifest", "--counts", "C001=7,C044=2,C046=3"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            vs.main(bad_argv)
+        assert exc.value.code == 2, bad_argv
+
+

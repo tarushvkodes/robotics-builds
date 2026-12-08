@@ -870,8 +870,19 @@ def _validate_joint_entries(
                     ),
                 )
 
-        # Voltage check (must be 7.4 V nominal; reject 12 V class)
-        if "voltage_v" in entry and entry["voltage_v"] is not None:
+        # Voltage check (must be explicitly declared as 7.4 V nominal; reject 12 V class and omitted/null)
+        if "voltage_v" not in entry or entry["voltage_v"] is None:
+            _add_issue(
+                issues,
+                "ERROR",
+                "MISSING_SERVO_VOLTAGE",
+                slot_loc,
+                (
+                    f"Missing servo nominal voltage (voltage_v) at {slot_loc}; "
+                    "must explicitly declare 7.4 V (never assume voltage)."
+                ),
+            )
+        else:
             raw_volts = entry["voltage_v"]
             if isinstance(raw_volts, bool):
                 volts = -1.0
@@ -1469,6 +1480,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         help="Inline variant counts, e.g. 'C001=7,C044=2,C046=3'.",
     )
+    input_group.add_argument(
+        "--sample-manifest",
+        action="store_true",
+        help="Print a valid canonical SO-101 JSON manifest to stdout.",
+    )
     parser.add_argument(
         "--driver-boards",
         type=int,
@@ -1496,11 +1512,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--checklist",
         action="store_true",
         help="Print the 1-motor-at-a-time commissioning & wire-label checklist.",
-    )
-    parser.add_argument(
-        "--sample-manifest",
-        action="store_true",
-        help="Print a valid canonical SO-101 JSON manifest to stdout.",
     )
     parser.add_argument(
         "--json",

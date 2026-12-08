@@ -1207,7 +1207,7 @@ def report_text(analysis: RoomAnalysis) -> str:
         low_z = max(spec.floor_reach_z_m, bare_center.min_hub_z_m)
         first_z = 0.5 * (low_z + bare_center.max_hub_z_m)
         add(
-            f"  4. First powered motion at the room center, hub near z = {first_z:.2f} m, bare gripper; "
+            f"  4. First powered motion at the room center, hub near z = {first_z:.3f} m, bare gripper; "
             "stay inside the safe cells of the plan."
         )
     else:

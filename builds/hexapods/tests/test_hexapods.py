@@ -1543,3 +1543,30 @@ def test_r4_svg_min_margin_label_stays_inside_canvas_at_phase_one() -> None:
     assert label.get("text-anchor") == "end"
     assert float(label.get("x", "9999")) < width - 20.0
 
+
+def test_r4_carbon_svg_status_color_and_nominal_headroom_fail(tmp_path: Path) -> None:
+    # CARBON-R3-2: render_svg must reflect report.passed(required_margin_mm) (margin & torque failures -> red)
+    hexapod = hs.default_hexapod()
+    rep = hs.simulate_gait(hexapod, "tripod")
+    assert rep.passed(0.0)
+    assert hs._OK in hs.render_svg(hexapod, rep, required_margin_mm=0.0)
+    assert not rep.passed(999.0)
+    svg_fail_margin = hs.render_svg(hexapod, rep, required_margin_mm=999.0)
+    assert hs._BAD in svg_fail_margin and hs._OK not in svg_fail_margin
+    svg_out = tmp_path / "fail_margin.svg"
+    assert hs.main(["--gait", "tripod", "--min-margin", "999", "--svg", str(svg_out)]) == 1
+    assert hs._BAD in svg_out.read_text(encoding="utf-8")
+
+    torque_fail = _sim("tripod", com=(0.0, 135.0))
+    assert torque_fail.stability_ok() and torque_fail.torque_status() == "FAIL"
+    svg_torque = hs.render_svg(hs.default_hexapod(com_offset=(0.0, 135.0)), torque_fail)
+    assert hs._BAD in svg_torque and hs._OK not in svg_torque
+
+    # CARBON-R3-5: nominal pack voltage below (rail + regulator_dropout_v) must FAIL (not WARN)
+    base = hs.recommended_design()
+    rep_nom_drop = hs.preflight(dataclasses.replace(base, regulator_dropout_v=1.5))
+    hdr = rep_nom_drop.by_check("battery.headroom")[0]
+    assert hdr.severity == "FAIL"
+    assert "nominal pack" in hdr.message
+
+

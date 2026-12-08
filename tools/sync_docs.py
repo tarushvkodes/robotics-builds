@@ -223,6 +223,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--check", action="store_true", help="report stale files and exit 1 instead of writing"
     )
     args = parser.parse_args(argv)
+    if not args.root.is_dir():
+        parser.error(f"--root does not exist or is not a directory: {args.root}")
     root = args.root.resolve()
 
     builds, issues = bs.load_builds(root)
