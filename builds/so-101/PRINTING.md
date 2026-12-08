@@ -8,7 +8,7 @@ This guide governs every printed structural part for the **SO-101 (April 2025)**
 
 ## 0. Version Gate — SO-101 STLs Only
 
-- **Use ONLY:** `STL/SO101/` and `STL/Gauges/` from `https://github.com/TheRobotStudio/SO-ARM100`.
+- **Use ONLY:** `STL/SO101/` and `STL/Gauges/` (`Gauge_0.STL` and `Gauge_tight_1.STL`) from `https://github.com/TheRobotStudio/SO-ARM100`.
 - **DO NOT PRINT:** Any legacy `SO-100` STLs. SO-100 is deprecated and has looser tolerances and incompatible hardware geometry.
 - The `STL/SO101/` directory ships pre-arranged as **single build plates per arm** (one plate for the follower, one plate for the leader).
 
@@ -16,28 +16,28 @@ This guide governs every printed structural part for the **SO-101 (April 2025)**
 
 ## 1. MANDATORY GATE: `STL/Gauges/` 24.700 mm Zero-Clearance Fit Test
 
-**HARD STOP RULE:** Do **not** start the 16–20 hr arm plates until your printer passes the `STL/Gauges/` calibration test with a real Feetech STS3215 servo (or calibrated digital calipers while waiting on delivery, followed by a physical servo slip-fit confirmation before the full print).
+**HARD STOP RULE:** Do **not** start the 16–20 hr arm plates until your printer passes the `STL/Gauges/` (`Gauge_0.STL` / `Gauge_tight_1.STL`) calibration test with a real Feetech STS3215 servo (or calibrated digital calipers while waiting on delivery, followed by a physical servo slip-fit confirmation before the full print).
 
 ### Why This Gate Exists
-- The Feetech STS3215 body width is **24.7 mm**.
+- The Feetech STS3215 body width is **24.7 mm** (verify your specific lot with digital calipers).
 - The SO-101 CAD servo pocket is modeled at **24.700 mm** — **0.000 mm designed clearance**.
 - Over-extrusion of just `+0.15 mm` per wall shrinks the pocket by `0.30 mm`, cracking the printed bracket or making assembly impossible after burning **32–40 hours** and **780–900 g** of PLA+.
 
 ### Gauge Test Procedure (~15–25 min, <15 g PLA+)
-1. Slice the gauge files from `STL/Gauges/` using the **exact** filament, nozzle, layer height, wall count, and temperature profile you plan to use for the full arm plates.
-2. Let the gauge cool completely on the build plate before measuring (warm PLA+ reads larger).
-3. Measure the pocket with digital calipers and test-fit an actual STS3215 servo body:
-   - **PASS:** Servo slides into the `24.700 mm` pocket with firm thumb pressure, sits flush with zero wobble, and does not bow or crack the side walls.
-   - **FAIL (too tight):** Do NOT force with pliers or a mallet. Tune slicer parameters below and reprint the gauge until it passes.
-   - **FAIL (too loose / rattles):** Servo will shift under load and ruin LeRobot joint calibration. Tune flow/XY compensation and reprint the gauge.
+1. Slice `Gauge_0.STL` and `Gauge_tight_1.STL` from `STL/Gauges/` using the **exact** filament, nozzle, layer height, wall count, and temperature profile you plan to use for the full arm plates.
+2. Let the gauges cool completely on the build plate before measuring (warm PLA+ reads larger).
+3. Test-fit an actual STS3215 servo body (and cross-check pocket width against your measured servo width `W_servo`, nominal `24.7 mm`):
+   - **PASS:** Servo slides into `Gauge_0.STL` (`24.700 mm` nominal pocket, i.e., `W_servo + 0.00` to `+0.10 mm`) with firm thumb pressure, sits flush with zero wobble, and does not bow or crack the side walls. (Use `Gauge_tight_1.STL` as a tighter reference check.)
+   - **FAIL (too tight / interference fit, `< W_servo`):** Do NOT force with pliers or a mallet. Tune slicer parameters below and reprint the gauge until it passes.
+   - **FAIL (too loose / rattles, `> W_servo + 0.15 mm`):** Servo will shift under load and ruin LeRobot joint calibration. Tune flow/XY compensation and reprint the gauge.
 
 ### Slicer Calibration Fixes (If Gauge Fails)
 
 | Symptom | First Adjustment | Secondary Adjustment |
 |---|---|---|
 | Pocket tight only at first 2–3 layers | Increase **Elephant's Foot Compensation** to `0.15–0.20 mm` | Slightly lower bed temp (`55–60 °C` for PLA+) |
-| Pocket uniformly tight (`< 24.65 mm`) | Set **XY Hole Compensation** `+0.05` to `+0.15 mm` (or **XY Contour Compensation** `-0.05` to `-0.10 mm`) | Run flow-rate calibration (typically `0.95–0.98` for PLA+) |
-| Pocket loose (`> 24.85 mm`) | Check flow rate isn't under-extruding (`< 0.94`); set **XY Hole Compensation** `-0.05 mm` | Verify belt tension and stepper calibration |
+| Pocket uniformly tight (`< W_servo`, binds on `Gauge_0.STL`) | Set **XY Hole Compensation** `+0.05` to `+0.15 mm` (or **XY Contour Compensation** `-0.05` to `-0.10 mm`) | Run flow-rate calibration (typically `0.95–0.98` for PLA+) |
+| Pocket loose (`> W_servo + 0.15 mm`, servo wobbles in `Gauge_0.STL`) | Check flow rate isn't under-extruding (`< 0.94`); set **XY Hole Compensation** `-0.05 mm` | Verify belt tension and stepper calibration |
 | Oval / skewed pocket | Check X/Y belt tension and frame squareness | Slow outer wall speed to `60–100 mm/s` |
 
 ---
@@ -46,7 +46,7 @@ This guide governs every printed structural part for the **SO-101 (April 2025)**
 
 | Parameter | Target Setting | Engineering Rationale |
 |---|---|---|
-| **Material** | **PLA+** (1.75 mm, 1 kg spool) | Higher toughness and impact resistance than standard brittle PLA; low creep at room temp. |
+| **Material** | **PLA+** (1.75 mm, 1 kg spool; 2 spools recommended) | Higher toughness and impact resistance than standard brittle PLA; low creep at room temp. |
 | **Nozzle** | **0.4 mm** | Standard geometry matched to `STL/SO101/` wall thicknesses and screw bosses. |
 | **Layer Height** | **0.20 mm** | Best balance of dimensional accuracy on servo pockets, layer adhesion, and print time. |
 | **Infill** | **15%** (Gyroid or Grid) | Arm link stiffness comes primarily from outer shell geometry, not heavy core infill. |
@@ -61,12 +61,12 @@ This guide governs every printed structural part for the **SO-101 (April 2025)**
 
 | Plate | Est. Filament | Est. Print Time | Notes |
 |---|---|---|---|
-| `STL/Gauges/` calibration test | ~10–15 g | ~15–25 min | Mandatory before either arm plate |
+| `STL/Gauges/` (`Gauge_0.STL`, `Gauge_tight_1.STL`) | ~10–15 g | ~15–25 min | Mandatory before either arm plate |
 | Follower arm plate (`STL/SO101/`) | ~390–450 g | ~16–20 hr | Print first or second; identical tolerances |
 | Leader arm plate (`STL/SO101/`) | ~390–450 g | ~16–20 hr | Includes ergonomic handle/trigger grip |
-| **Total pair** | **~780–900 g** | **~32–40 hr** | **Plan 2 full days of printing.** Consumes almost the entire first 1 kg PLA+ spool (~100–220 g spare for gauge/reprints). |
+| **Total pair** | **~780–900 g** | **~32–40 hr** | **Plan 2 full days of printing.** A single 1 kg spool leaves only ~100–220 g spare, which cannot absorb a failed 390–450 g arm plate. |
 
-> **Downstream spool planning:** Because the SO-101 pair eats ~80–90% of a 1 kg spool, plan a **second PLA+ spool** when moving on to Build #2 (AmazingHand).
+> **Spool recommendation:** **Buy 2× 1 kg PLA+ spools up front (+$15)** so a mid-print failure never blocks the build; any unused filament rolls directly into Build #2 (AmazingHand).
 
 ---
 

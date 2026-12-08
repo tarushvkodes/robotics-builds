@@ -3,9 +3,10 @@
 
 Pure Python 3.11+ standard library (zero external runtime dependencies).
 
-Canonical SO-101 (April 2025) 12-servo specification (all 7.4 V nominal, 5 V PSU rail):
-  - 7x STS3215-C001 (1/345) — follower J1-J6 + leader J1
-  - 2x STS3215-C044 (1/191) — leader J2-J3 (Seeed SKU 101090141)
+Canonical SO-101 (April 2025) 12-servo specification (upstream lerobot docs/source/so101.mdx,
+all 7.4 V nominal, 5 V PSU rail):
+  - 7x STS3215-C001 (1/345) — follower J1-J6 + leader J2 (shoulder_lift)
+  - 2x STS3215-C044 (1/191) — leader J1 (shoulder_pan) + J3 (elbow_flex) (Seeed SKU 101090141)
   - 3x STS3215-C046 (1/147) — leader J4-J6 (Seeed SKU 101090142)
 
 Manifest JSON formats supported by `validate_manifest`:
@@ -48,6 +49,30 @@ ArmName = Literal["follower", "leader"]
 VariantCode = Literal["C001", "C044", "C046"]
 Severity = Literal["ERROR", "WARNING"]
 
+EXPECTED_BOM_HEADERS: tuple[str, ...] = (
+    "id",
+    "category",
+    "item",
+    "part_number",
+    "qty",
+    "unit_usd",
+    "line_usd",
+    "vendor",
+    "url",
+    "lead_time_days",
+    "status",
+    "shared_with",
+    "trap_warning",
+)
+
+_NEGATED_VOLT_RE = re.compile(
+    r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+\d+(?:\.\d+)?\s*V\b",
+    re.IGNORECASE,
+)
+_TWELVE_V_RE = re.compile(r"(?<![.\d])12(?:\.0+)?\s*V\b", re.IGNORECASE)
+_VOLT_RE = re.compile(r"(?<![.\d])(\d+(?:\.\d+)?)\s*V\b", re.IGNORECASE)
+_C_CODE_RE = re.compile(r"(?:(?<![A-Z0-9])|STS?3215[-_ ]?)(C\d{3})(?![A-Z0-9])")
+
 
 @dataclass(frozen=True)
 class JointSpec:
@@ -76,7 +101,9 @@ class JointSpec:
             "wrist_roll": "WROL",
             "gripper": "GRIP",
         }
-        return f"{arm_prefix}-ID{self.servo_id}-{short_names[self.joint_name]}-{self.required_variant}"
+        return (
+            f"{arm_prefix}-ID{self.servo_id}-{short_names[self.joint_name]}-{self.required_variant}"
+        )
 
 
 VARIANT_SPECS: dict[str, dict[str, Any]] = {
@@ -85,14 +112,14 @@ VARIANT_SPECS: dict[str, dict[str, Any]] = {
         "gear_ratio": "1/345",
         "nominal_voltage_v": 7.4,
         "seeed_sku": None,
-        "role": "High-torque reduction (follower J1-J6 + leader J1 base pan)",
+        "role": "High-torque reduction (follower J1-J6 + leader J2 shoulder_lift)",
     },
     "C044": {
         "part_number": "STS3215-C044",
         "gear_ratio": "1/191",
         "nominal_voltage_v": 7.4,
         "seeed_sku": "101090141",
-        "role": "Mid-reduction backdrivable leader shoulder_lift/elbow_flex (J2-J3)",
+        "role": "Mid-reduction backdrivable leader shoulder_pan/elbow_flex (J1 + J3)",
     },
     "C046": {
         "part_number": "STS3215-C046",
@@ -197,24 +224,24 @@ CANONICAL_JOINTS: tuple[JointSpec, ...] = (
         joint_idx=1,
         joint_name="shoulder_pan",
         servo_id=1,
-        required_variant="C001",
-        part_number="STS3215-C001",
-        gear_ratio="1/345",
+        required_variant="C044",
+        part_number="STS3215-C044",
+        gear_ratio="1/191",
         nominal_voltage_v=7.4,
-        seeed_sku=None,
-        role="Damped base yaw so leader holds heading smoothly",
+        seeed_sku="101090141",
+        role="Mid-reduction backdrivable base yaw (upstream so101.mdx)",
     ),
     JointSpec(
         arm="leader",
         joint_idx=2,
         joint_name="shoulder_lift",
         servo_id=2,
-        required_variant="C044",
-        part_number="STS3215-C044",
-        gear_ratio="1/191",
+        required_variant="C001",
+        part_number="STS3215-C001",
+        gear_ratio="1/345",
         nominal_voltage_v=7.4,
-        seeed_sku="101090141",
-        role="Mid-reduction backdrivable shoulder lift for low-fatigue teleop",
+        seeed_sku=None,
+        role="High reduction so leader holds its own weight against gravity",
     ),
     JointSpec(
         arm="leader",
@@ -304,31 +331,54 @@ class ValidationReport:
         }
 
 
+def _strip_negated_voltages(text: str) -> str:
+    """Remove negated voltage warnings like 'NOT 12V' or 'NEVER 12 V' before scanning."""
+    return _NEGATED_VOLT_RE.sub("", text)
+
+
+def _parse_has_camera(raw: Any) -> bool:
+    """Strictly interpret usb_camera: only True or positive integer counts as present."""
+    return (raw is True) or (isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1)
+
+
 def normalize_variant(raw: str | None) -> str:
-    """Normalize a servo variant/part string into a canonical C-code or UNSPECIFIED."""
+    """Normalize a servo variant/part string into a canonical C-code or trap sentinel.
+
+    Forbidden 12 V / C047 markers ALWAYS take precedence over Seeed SKUs and C-codes,
+    multi-variant listings return 'AMBIGUOUS_MULTI_VARIANT', and SKU vs C-code
+    mismatches return 'SKU_VARIANT_CONFLICT'.
+    """
     if raw is None:
         return "UNSPECIFIED"
     text = str(raw).strip().upper()
     if not text:
         return "UNSPECIFIED"
 
-    for sku, variant in _SEEED_SKU_TO_VARIANT.items():
-        if sku in text:
-            return variant
+    text_no_neg = _strip_negated_voltages(text)
+    if "C047" in text or _TWELVE_V_RE.search(text_no_neg):
+        return "C047"
 
-    match = re.search(r"\b(C\d{3})\b", text)
-    if match:
-        return match.group(1)
+    codes = set(_C_CODE_RE.findall(text))
+    sku_variants = {variant for sku, variant in _SEEED_SKU_TO_VARIANT.items() if sku in text}
 
-    compact_match = re.search(r"(?:STS?3215[-_ ]?)(C\d{3})", text)
-    if compact_match:
-        return compact_match.group(1)
+    if "C047" in codes:
+        return "C047"
+    for forbidden in FORBIDDEN_VARIANTS:
+        if forbidden in codes:
+            return forbidden
+
+    if codes and sku_variants and codes != sku_variants:
+        return "SKU_VARIANT_CONFLICT"
+    if len(codes) > 1 or len(sku_variants) > 1:
+        return "AMBIGUOUS_MULTI_VARIANT"
+
+    if sku_variants:
+        return next(iter(sku_variants))
+    if codes:
+        return next(iter(codes))
 
     if text in {"STS3215", "ST3215", "UNKNOWN", "UNSPECIFIED", "GENERIC", "ANY", "AMAZON"}:
         return "UNSPECIFIED"
-
-    if "12V" in text and "C047" not in text:
-        return "C047"
 
     return text
 
@@ -356,11 +406,12 @@ def _check_variant_traps(
     raw_variant: str | None,
     location: str,
 ) -> str:
-    """Check universal variant traps (C047 12V, vague Amazon listing, unknown codes)."""
+    """Check universal variant traps (C047 12V, SKU conflicts, ambiguous listings, unknown codes)."""
     variant = normalize_variant(raw_variant)
     raw_upper = str(raw_variant or "").upper()
+    raw_no_neg = _strip_negated_voltages(raw_upper)
 
-    if variant == "C047" or "C047" in raw_upper or "12V" in raw_upper:
+    if variant == "C047" or "C047" in raw_upper or _TWELVE_V_RE.search(raw_no_neg):
         _add_issue(
             issues,
             "ERROR",
@@ -369,6 +420,32 @@ def _check_variant_traps(
             f"Rejected 12 V / C047 servo ('{raw_variant}'): {FORBIDDEN_VARIANTS['C047']}",
         )
         return "C047"
+
+    if variant == "SKU_VARIANT_CONFLICT":
+        _add_issue(
+            issues,
+            "ERROR",
+            "SKU_VARIANT_CONFLICT",
+            location,
+            (
+                f"Conflicting Seeed SKU and C-code in ('{raw_variant}'): "
+                "Seeed 101090141=C044 and 101090142=C046; resolve mismatch before ordering."
+            ),
+        )
+        return variant
+
+    if variant == "AMBIGUOUS_MULTI_VARIANT":
+        _add_issue(
+            issues,
+            "ERROR",
+            "UNSPECIFIED_VARIANT_TRAP",
+            location,
+            (
+                f"Ambiguous multi-variant listing ('{raw_variant}'): "
+                "specify exactly one confirmed variant (C001, C044, or C046) per line/joint."
+            ),
+        )
+        return variant
 
     if variant in FORBIDDEN_VARIANTS:
         _add_issue(
@@ -409,6 +486,8 @@ def _check_variant_traps(
 def _check_system_peripherals(
     manifest: dict[str, Any],
     issues: list[ValidationIssue],
+    *,
+    skip_psu_voltage_check: bool = False,
 ) -> None:
     """Validate revision, Waveshare driver boards, 5 V power supplies, and USB camera."""
     revision = str(manifest.get("revision", "SO-101")).strip().upper()
@@ -445,34 +524,43 @@ def _check_system_peripherals(
             "ERROR",
             "MISSING_POWER_SUPPLY",
             "power_supplies_5v",
-            (
-                f"Expected at least 2x 5 V DC power supplies (1 per arm); "
-                f"found {power_supplies!r}."
-            ),
+            (f"Expected at least 2x 5 V DC power supplies (1 per arm); found {power_supplies!r}."),
         )
 
-    psu_voltage = manifest.get("psu_voltage_v", 5.0)
-    try:
-        psu_v = float(psu_voltage)
-    except (TypeError, ValueError):
-        psu_v = -1.0
-    if not math.isclose(psu_v, 5.0, abs_tol=0.25):
-        _add_issue(
-            issues,
-            "ERROR",
-            "WRONG_PSU_VOLTAGE",
-            "psu_voltage_v",
-            (
-                f"Power supply rail is {psu_voltage!r} V; SO-101 requires 5 V (never 12 V) "
-                "to protect 7.4 V STS3215 servos and downstream 6 V-class AmazingHand reuse."
-            ),
-        )
+    if not skip_psu_voltage_check:
+        if "psu_voltage_v" not in manifest or manifest["psu_voltage_v"] is None:
+            _add_issue(
+                issues,
+                "ERROR",
+                "MISSING_PSU_VOLTAGE",
+                "psu_voltage_v",
+                (
+                    "Missing required 'psu_voltage_v'; explicitly confirm 5.0 V DC supplies "
+                    "(never assume 5 V without verification)."
+                ),
+            )
+        else:
+            psu_voltage = manifest["psu_voltage_v"]
+            if isinstance(psu_voltage, bool):
+                psu_v = -1.0
+            else:
+                try:
+                    psu_v = float(psu_voltage)
+                except (TypeError, ValueError):
+                    psu_v = -1.0
+            if not (math.isfinite(psu_v) and math.isclose(psu_v, 5.0, abs_tol=0.25)):
+                _add_issue(
+                    issues,
+                    "ERROR",
+                    "WRONG_PSU_VOLTAGE",
+                    "psu_voltage_v",
+                    (
+                        f"Power supply rail is {psu_voltage!r} V; SO-101 requires 5 V (never 12 V) "
+                        "to protect 7.4 V STS3215 servos and downstream 6 V-class AmazingHand reuse."
+                    ),
+                )
 
-    camera = manifest.get("usb_camera", False)
-    has_camera = (camera is True) or (
-        isinstance(camera, int) and not isinstance(camera, bool) and camera >= 1
-    )
-    if not has_camera:
+    if not _parse_has_camera(manifest.get("usb_camera", False)):
         _add_issue(
             issues,
             "ERROR",
@@ -601,11 +689,15 @@ def _validate_joint_entries(
 
         # Voltage check (must be 7.4 V nominal; reject 12 V class)
         if "voltage_v" in entry and entry["voltage_v"] is not None:
-            try:
-                volts = float(entry["voltage_v"])
-            except (TypeError, ValueError):
+            raw_volts = entry["voltage_v"]
+            if isinstance(raw_volts, bool):
                 volts = -1.0
-            if math.isclose(volts, 12.0, abs_tol=0.5):
+            else:
+                try:
+                    volts = float(raw_volts)
+                except (TypeError, ValueError):
+                    volts = -1.0
+            if math.isfinite(volts) and math.isclose(volts, 12.0, abs_tol=0.5):
                 _add_issue(
                     issues,
                     "ERROR",
@@ -613,13 +705,15 @@ def _validate_joint_entries(
                     slot_loc,
                     f"12 V servo voltage ({volts} V) detected at {slot_loc}; must be 7.4 V nominal.",
                 )
-            elif not math.isclose(volts, spec.nominal_voltage_v, abs_tol=0.15):
+            elif not (
+                math.isfinite(volts) and math.isclose(volts, spec.nominal_voltage_v, abs_tol=0.15)
+            ):
                 _add_issue(
                     issues,
                     "ERROR",
                     "WRONG_VOLTAGE",
                     slot_loc,
-                    f"Servo nominal voltage is {volts} V at {slot_loc}; must be 7.4 V.",
+                    f"Servo nominal voltage is {raw_volts!r} V at {slot_loc}; must be 7.4 V.",
                 )
 
     for spec in CANONICAL_JOINTS:
@@ -677,7 +771,12 @@ def _validate_counts(
     return normalized
 
 
-def validate_manifest(manifest: dict[str, Any]) -> ValidationReport:
+def validate_manifest(
+    manifest: dict[str, Any],
+    *,
+    mode: str | None = None,
+    skip_psu_voltage_check: bool = False,
+) -> ValidationReport:
     """Validate an SO-101 inventory/assembly manifest against every hardware trap."""
     if not isinstance(manifest, dict):
         return ValidationReport(
@@ -690,14 +789,15 @@ def validate_manifest(manifest: dict[str, Any]) -> ValidationReport:
                     message="Manifest must be a JSON object.",
                 )
             ],
-            summary={},
+            summary={"mode": mode or "manifest"},
         )
 
     issues: list[ValidationIssue] = []
-    _check_system_peripherals(manifest, issues)
+    _check_system_peripherals(manifest, issues, skip_psu_voltage_check=skip_psu_voltage_check)
 
     has_servos = "servos" in manifest and manifest["servos"] is not None
     has_counts = "counts" in manifest and manifest["counts"] is not None
+    effective_mode = mode or ("manifest" if has_servos else "counts")
 
     if not has_servos and not has_counts:
         _add_issue(
@@ -746,54 +846,137 @@ def validate_manifest(manifest: dict[str, Any]) -> ValidationReport:
 
     ok = not any(issue.severity == "ERROR" for issue in issues)
     summary = {
+        "mode": effective_mode,
         "revision": manifest.get("revision", "SO-101"),
         "required_counts": dict(REQUIRED_VARIANT_COUNTS),
         "observed_counts": dict(observed_counts),
         "total_servos_observed": sum(observed_counts.values()),
         "driver_boards": manifest.get("driver_boards", 0),
         "power_supplies_5v": manifest.get("power_supplies_5v", 0),
-        "usb_camera": bool(manifest.get("usb_camera", False)),
+        "usb_camera": _parse_has_camera(manifest.get("usb_camera", False)),
     }
     return ValidationReport(ok=ok, issues=issues, summary=summary)
 
 
 def validate_bom_csv(bom_path: Path) -> ValidationReport:
-    """Validate an SO-101 bom.csv file for required servo variants and peripherals."""
+    """Validate an SO-101 bom.csv file for schema, servo variants, quantities, and peripherals."""
     counts: Counter[str] = Counter()
+    bom_issues: list[ValidationIssue] = []
     driver_boards = 0
     power_supplies_5v = 0
-    psu_voltage_v = 5.0
+    seen_valid_5v_psu = False
+    seen_bad_psu = False
     usb_camera = False
 
     with bom_path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
-        for row in reader:
+        if reader.fieldnames is None:
+            raise ValueError("Empty BOM CSV: missing header row.")
+        if tuple(reader.fieldnames) != EXPECTED_BOM_HEADERS:
+            missing = [col for col in EXPECTED_BOM_HEADERS if col not in reader.fieldnames]
+            unexpected = [col for col in reader.fieldnames if col not in EXPECTED_BOM_HEADERS]
+            return ValidationReport(
+                ok=False,
+                issues=[
+                    ValidationIssue(
+                        severity="ERROR",
+                        code="INVALID_BOM_HEADER",
+                        location="header",
+                        message=(
+                            f"BOM CSV header does not match canonical 13-column schema "
+                            f"(missing={missing}, unexpected={unexpected})."
+                        ),
+                    )
+                ],
+                summary={"mode": "bom", "revision": "SO-101"},
+            )
+
+        for row_num, row in enumerate(reader, start=2):
+            if None in row or any(v is None for v in row.values()):
+                _add_issue(
+                    bom_issues,
+                    "ERROR",
+                    "INVALID_BOM_ROW",
+                    f"bom.row[{row_num}]",
+                    f"Row {row_num} does not have exactly {len(EXPECTED_BOM_HEADERS)} CSV columns.",
+                )
+                continue
+
+            row_id = (row.get("id") or f"row_{row_num}").strip()
+            row_loc = f"bom.row[{row_num}] ({row_id})"
             category = (row.get("category") or "").strip().lower()
             item = (row.get("item") or "").strip()
             part_number = (row.get("part_number") or "").strip()
-            qty = int(float(row.get("qty") or 0))
+            raw_qty = (row.get("qty") or "").strip()
+
+            if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", raw_qty):
+                raise ValueError(f"Non-numeric or non-finite qty {raw_qty!r} at {row_loc}.")
+            if not re.fullmatch(r"[1-9]\d*", raw_qty):
+                _add_issue(
+                    bom_issues,
+                    "ERROR",
+                    "INVALID_COUNT",
+                    row_loc,
+                    f"BOM qty must be a positive integer (no decimals, zero, or negative netting); got {raw_qty!r}.",
+                )
+                continue
+            qty = int(raw_qty)
 
             if category == "actuators":
-                variant = normalize_variant(part_number or item)
+                combined = f"{part_number} {item}".strip()
+                variant = normalize_variant(combined)
                 counts[variant] += qty
             elif category == "electronics" and "servo" in item.lower():
                 driver_boards += qty
             elif category == "power":
-                power_supplies_5v += qty
-                if "12V" in item.upper() or "12V" in part_number.upper():
-                    psu_voltage_v = 12.0
+                clean_power = _strip_negated_voltages(f"{part_number} {item}")
+                volts_found = [float(v) for v in _VOLT_RE.findall(clean_power)]
+                if not volts_found:
+                    seen_bad_psu = True
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "MISSING_PSU_VOLTAGE",
+                        row_loc,
+                        f"Power supply row {row_id!r} omits explicit voltage rating; must state 5 V.",
+                    )
+                elif any(not math.isclose(v, 5.0, abs_tol=0.25) for v in volts_found):
+                    seen_bad_psu = True
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "WRONG_PSU_VOLTAGE",
+                        row_loc,
+                        (
+                            f"Power supply row {row_id!r} specifies non-5 V rating {volts_found} V; "
+                            "SO-101 requires 5 V DC (never 12 V or 24 V)."
+                        ),
+                    )
+                else:
+                    power_supplies_5v += qty
+                    seen_valid_5v_psu = True
             elif category == "vision" and qty >= 1:
                 usb_camera = True
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "revision": "SO-101",
         "counts": dict(counts),
         "driver_boards": driver_boards,
         "power_supplies_5v": power_supplies_5v,
-        "psu_voltage_v": psu_voltage_v,
         "usb_camera": usb_camera,
     }
-    return validate_manifest(manifest)
+    if seen_valid_5v_psu:
+        manifest["psu_voltage_v"] = 5.0
+
+    report = validate_manifest(
+        manifest,
+        mode="bom",
+        skip_psu_voltage_check=seen_bad_psu,
+    )
+    all_issues = bom_issues + report.issues
+    report.issues = all_issues
+    report.ok = not any(i.severity == "ERROR" for i in all_issues)
+    return report
 
 
 def build_sample_manifest() -> dict[str, Any]:
@@ -831,6 +1014,7 @@ def format_checklist() -> str:
         "  [ ] 3D Print Gate: STL/Gauges/ 24.700 mm zero-clearance pocket fits STS3215 cleanly",
         "  [ ] Voltage Gate : All 12 servos are 7.4 V (ZERO 12 V C047 servos in parts bin)",
         "  [ ] Variant Gate : 7x C001 (1/345) | 2x C044 (1/191, SKU 101090141) | 3x C046 (1/147, SKU 101090142)",
+        "  [ ] Leader J1/J2 : J1 shoulder_pan = C044 (1/191) | J2 shoulder_lift = C001 (1/345) [upstream so101.mdx]",
         "  [ ] Power Gate   : Both PSUs verified 5 V / 5 A barrel (NEVER 12 V)",
         "  [ ] Board Gate   : Both Waveshare Bus Servo Adapter (A) jumpers set to USB mode",
         "  [ ] Cable Gate   : Both USB-C cables verified data-capable (/dev/tty.usbmodem* visible)",
@@ -843,11 +1027,21 @@ def format_checklist() -> str:
     ]
 
     for arm in ("follower", "leader"):
-        arm_title = "FOLLOWER ARM (`so101_follower`)" if arm == "follower" else "LEADER ARM (`so101_leader`)"
-        cmd_flag = "--robot.type=so101_follower --robot.port=<PORT>" if arm == "follower" else "--teleop.type=so101_leader --teleop.port=<PORT>"
+        arm_title = (
+            "FOLLOWER ARM (`so101_follower`)"
+            if arm == "follower"
+            else "LEADER ARM (`so101_leader`)"
+        )
+        cmd_flag = (
+            "--robot.type=so101_follower --robot.port=<PORT>"
+            if arm == "follower"
+            else "--teleop.type=so101_leader --teleop.port=<PORT>"
+        )
         lines.append(f"--- {arm_title} ---")
         lines.append(f"Command: lerobot-setup-motors {cmd_flag}")
-        lines.append("Order  : Gripper (ID 6) -> Shoulder Pan (ID 1), matching lerobot-setup-motors prompts")
+        lines.append(
+            "Order  : Gripper (ID 6) -> Shoulder Pan (ID 1), matching lerobot-setup-motors prompts"
+        )
         lines.append("")
         arm_specs = [s for s in CANONICAL_JOINTS if s.arm == arm]
         for step, spec in enumerate(reversed(arm_specs), start=1):
@@ -856,9 +1050,7 @@ def format_checklist() -> str:
                 f"  [ ] Step {step}: ID {spec.servo_id} | {spec.joint_name:<13} | "
                 f"{spec.part_number} ({spec.gear_ratio}, {spec.nominal_voltage_v:.1f} V){sku_note}"
             )
-            lines.append(
-                f"          Wire/Body Label: {spec.wire_label:<18} | Role: {spec.role}"
-            )
+            lines.append(f"          Wire/Body Label: {spec.wire_label:<18} | Role: {spec.role}")
         lines.append("")
 
     lines.extend(
@@ -875,8 +1067,9 @@ def format_checklist() -> str:
 
 
 def _parse_counts_arg(raw: str) -> dict[str, int]:
-    """Parse CLI counts string such as 'C001=7,C044=2,C046=3'."""
+    """Parse CLI counts string such as 'C001=7,C044=2,C046=3' and reject duplicate keys."""
     parsed: dict[str, int] = {}
+    seen_upper: set[str] = set()
     for token in raw.split(","):
         token = token.strip()
         if not token:
@@ -884,16 +1077,24 @@ def _parse_counts_arg(raw: str) -> dict[str, int]:
         if "=" not in token:
             raise ValueError(f"Expected VARIANT=QTY token, got {token!r}")
         key, val = token.split("=", 1)
-        parsed[key.strip()] = int(val.strip())
+        clean_key = key.strip()
+        norm_upper = clean_key.upper()
+        if not clean_key:
+            raise ValueError(f"Empty variant key in token {token!r}")
+        if norm_upper in seen_upper:
+            raise ValueError(f"Duplicate variant key {clean_key!r} in --counts.")
+        seen_upper.add(norm_upper)
+        parsed[clean_key] = int(val.strip())
     return parsed
 
 
 def _format_report_text(report: ValidationReport) -> str:
     status = "PASS" if report.ok else "FAIL"
+    mode = report.summary.get("mode", "manifest")
     observed_servos = report.summary.get("total_servos_observed", 0)
     observed_counts = report.summary.get("observed_counts", {})
     lines = [
-        f"SO-101 Hardware Verification: {status}",
+        f"SO-101 Hardware Verification ({mode}): {status}",
         f"  Observed servos : {observed_servos} {observed_counts}",
         f"  Driver boards   : {report.summary.get('driver_boards', 0)}",
         f"  5V power bricks : {report.summary.get('power_supplies_5v', 0)}",
@@ -903,8 +1104,18 @@ def _format_report_text(report: ValidationReport) -> str:
         lines.append("Issues:")
         for issue in report.issues:
             lines.append(f"  [{issue.severity}] {issue.code} @ {issue.location}: {issue.message}")
-    else:
+    elif mode == "manifest":
         lines.append("  All 12 servo variants, voltages, bus IDs, and peripherals verified clean.")
+    elif mode == "bom":
+        lines.append(
+            "  All BOM servo variant counts, PSU voltages, and peripheral rows verified clean "
+            "(per-joint bus IDs checked via --manifest)."
+        )
+    else:
+        lines.append(
+            "  All variant counts, PSU voltage, and peripheral counts verified clean "
+            "(per-joint bus IDs checked via --manifest)."
+        )
     return "\n".join(lines)
 
 
@@ -912,17 +1123,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Validate SO-101 12-servo manifests/BOMs against hardware traps and generate checklists."
     )
-    parser.add_argument(
+    input_group = parser.add_mutually_exclusive_group()
+    input_group.add_argument(
         "--manifest",
         type=Path,
         help="Path to a JSON manifest describing SO-101 servos and peripherals.",
     )
-    parser.add_argument(
+    input_group.add_argument(
         "--bom",
         type=Path,
         help="Path to a builds/so-101/bom.csv file to validate servo variants and peripherals.",
     )
-    parser.add_argument(
+    input_group.add_argument(
         "--counts",
         type=str,
         help="Inline variant counts, e.g. 'C001=7,C044=2,C046=3'.",
@@ -963,7 +1175,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON summary (canonical spec and/or validation report).",
+        help="Emit machine-readable JSON summary (canonical spec, checklist, and/or validation report).",
     )
     return parser
 
@@ -973,21 +1185,28 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.sample_manifest:
-        print(json.dumps(build_sample_manifest(), indent=2))
+        print(json.dumps(build_sample_manifest(), indent=2, allow_nan=False))
         return 0
 
     report: ValidationReport | None = None
     if args.manifest is not None:
         try:
             data = json.loads(args.manifest.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError, OverflowError) as exc:
             print(f"Error reading manifest {args.manifest}: {exc}", file=sys.stderr)
             return 2
-        report = validate_manifest(data)
+        report = validate_manifest(data, mode="manifest")
     elif args.bom is not None:
         try:
             report = validate_bom_csv(args.bom)
-        except (OSError, ValueError) as exc:
+        except (
+            OSError,
+            ValueError,
+            UnicodeDecodeError,
+            csv.Error,
+            RecursionError,
+            OverflowError,
+        ) as exc:
             print(f"Error reading BOM {args.bom}: {exc}", file=sys.stderr)
             return 2
     elif args.counts is not None:
@@ -1004,7 +1223,8 @@ def main(argv: list[str] | None = None) -> int:
                 "power_supplies_5v": args.power_supplies,
                 "psu_voltage_v": args.psu_voltage,
                 "usb_camera": args.camera,
-            }
+            },
+            mode="counts",
         )
 
     if args.json:
@@ -1016,9 +1236,11 @@ def main(argv: list[str] | None = None) -> int:
                 {**asdict(spec), "wire_label": spec.wire_label} for spec in CANONICAL_JOINTS
             ],
         }
+        if args.checklist:
+            payload["checklist"] = format_checklist()
         if report is not None:
             payload["validation"] = report.to_dict()
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2, allow_nan=False))
         return 0 if (report is None or report.ok) else 1
 
     if args.checklist:

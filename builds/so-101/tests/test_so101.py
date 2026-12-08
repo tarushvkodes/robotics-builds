@@ -6,7 +6,9 @@ import copy
 import csv
 import importlib.util
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
 from collections import Counter
@@ -21,6 +23,7 @@ BOM_PATH = SO101_DIR / "bom.csv"
 BUILD_MD_PATH = SO101_DIR / "SO101-BUILD.md"
 PRINTING_MD_PATH = SO101_DIR / "PRINTING.md"
 VERIFY_SERVOS_PATH = SO101_DIR / "tools" / "verify_servos.py"
+TOOLS_INIT_PATH = SO101_DIR / "tools" / "__init__.py"
 SETUP_SCRIPT_PATH = SO101_DIR / "scripts" / "setup_lerobot_mac.sh"
 
 EXPECTED_BOM_HEADERS = [
@@ -56,6 +59,28 @@ def _load_verify_servos():
 vs = _load_verify_servos()
 
 
+def _strict_json_loads(raw: str) -> Any:
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant: {token}")
+
+    return json.loads(raw, parse_constant=_reject_constant)
+
+
+def _write_bom_csv(path: Path, rows: list[list[str]], headers: list[str] | None = None) -> Path:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(headers if headers is not None else EXPECTED_BOM_HEADERS)
+        writer.writerows(rows)
+    return path
+
+
+def _load_repo_bom_rows() -> list[list[str]]:
+    with BOM_PATH.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle)
+        _ = next(reader)
+        return list(reader)
+
+
 # ---------------------------------------------------------------------------
 # BOM CSV schema, exact arithmetic, and hardware-honesty checks
 # ---------------------------------------------------------------------------
@@ -69,12 +94,13 @@ def test_bom_schema_and_exact_arithmetic() -> None:
         assert headers == EXPECTED_BOM_HEADERS
         rows = list(reader)
 
-    assert len(rows) >= 10
+    assert len(rows) == 10
     seen_ids: set[str] = set()
     official_total = Decimal("0.00")
     filament_total = Decimal("0.00")
     vision_total = Decimal("0.00")
     grand_total = Decimal("0.00")
+    by_id: dict[str, dict[str, str]] = {}
 
     for row in rows:
         assert len(row) == len(EXPECTED_BOM_HEADERS), f"Malformed CSV row: {row}"
@@ -82,9 +108,11 @@ def test_bom_schema_and_exact_arithmetic() -> None:
         row_id = record["id"]
         assert row_id and row_id not in seen_ids
         seen_ids.add(row_id)
+        by_id[row_id] = record
 
         assert re.fullmatch(r"\d+\.\d{2}", record["unit_usd"]), record
         assert re.fullmatch(r"\d+\.\d{2}", record["line_usd"]), record
+        assert re.fullmatch(r"[1-9]\d*", record["qty"]), record
 
         qty = Decimal(record["qty"])
         unit = Decimal(record["unit_usd"])
@@ -105,10 +133,17 @@ def test_bom_schema_and_exact_arithmetic() -> None:
         else:
             official_total += line
 
-    assert Decimal("250.00") <= official_total <= Decimal("260.00")
+    # Reconciled uniform US-retail pricing ($20.00 C001, $10.60 WS-25514) and upstream J1/J2 layout
+    assert Decimal(by_id["SO101-ACT-01"]["unit_usd"]) == Decimal("20.00")
+    assert "Leader J2" in by_id["SO101-ACT-01"]["item"]
+    assert "Leader J1 + J3" in by_id["SO101-ACT-02"]["item"]
+    assert by_id["SO101-ELC-01"]["part_number"] == "WS-25514"
+    assert Decimal(by_id["SO101-ELC-01"]["unit_usd"]) == Decimal("10.60")
+
+    assert official_total == Decimal("303.18")
     assert filament_total == Decimal("15.00")
     assert vision_total == Decimal("30.00")
-    assert Decimal("290.00") <= grand_total <= Decimal("300.00")
+    assert grand_total == Decimal("348.18")
 
 
 def test_bom_contains_exact_so101_servos_and_traps() -> None:
@@ -126,11 +161,11 @@ def test_bom_contains_exact_so101_servos_and_traps() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Canonical 12-joint JointSpec table tests
+# Canonical 12-joint JointSpec table tests (upstream lerobot so101.mdx)
 # ---------------------------------------------------------------------------
 
 
-def test_canonical_joints_table() -> None:
+def test_canonical_joints_table_matches_upstream_so101() -> None:
     joints = vs.CANONICAL_JOINTS
     assert len(joints) == 12
 
@@ -143,22 +178,25 @@ def test_canonical_joints_table() -> None:
     assert [j.servo_id for j in follower] == [1, 2, 3, 4, 5, 6]
     assert all(j.required_variant == "C001" and j.gear_ratio == "1/345" for j in follower)
 
+    # Upstream so101.mdx: leader J1 (shoulder_pan) = 1/191 C044, J2 (shoulder_lift) = 1/345 C001,
+    # J3 (elbow_flex) = 1/191 C044, J4-J6 = 1/147 C046.
     assert [j.joint_idx for j in leader] == [1, 2, 3, 4, 5, 6]
     assert [j.servo_id for j in leader] == [1, 2, 3, 4, 5, 6]
-    assert [j.required_variant for j in leader] == ["C001", "C044", "C044", "C046", "C046", "C046"]
-    assert [j.gear_ratio for j in leader] == ["1/345", "1/191", "1/191", "1/147", "1/147", "1/147"]
+    assert [j.required_variant for j in leader] == ["C044", "C001", "C044", "C046", "C046", "C046"]
+    assert [j.gear_ratio for j in leader] == ["1/191", "1/345", "1/191", "1/147", "1/147", "1/147"]
 
     assert all(j.nominal_voltage_v == 7.4 for j in joints)
     assert Counter(j.required_variant for j in joints) == {"C001": 7, "C044": 2, "C046": 3}
 
-    for j in leader[1:3]:
-        assert j.seeed_sku == "101090141"
+    assert leader[0].seeed_sku == "101090141"
+    assert leader[1].seeed_sku is None
+    assert leader[2].seeed_sku == "101090141"
     for j in leader[3:6]:
         assert j.seeed_sku == "101090142"
 
 
 # ---------------------------------------------------------------------------
-# Trap rejection tests (C047, swapped ratios, duplicate IDs, missing parts)
+# Trap rejection tests (B-1, B-2, F2, M-9, L-9)
 # ---------------------------------------------------------------------------
 
 
@@ -172,8 +210,38 @@ def test_valid_canonical_manifest_passes() -> None:
     assert report.issues == []
 
 
-@pytest.mark.parametrize("bad_variant", ["C047", "STS3215-C047", "st3215-c047", "12V STS3215"])
-def test_rejects_12v_c047_in_joint_manifest(bad_variant: str) -> None:
+def test_rejects_swapped_leader_j1_j2_trap() -> None:
+    """Reject the common J1/J2 swap (C001 on J1 pan, C044 on J2 lift) against upstream so101.mdx."""
+    manifest = _valid_manifest()
+    manifest.pop("counts", None)
+    # Leader J1 is index 6, Leader J2 is index 7
+    manifest["servos"][6]["variant"] = "C001"
+    manifest["servos"][6]["gear_ratio"] = "1/345"
+    manifest["servos"][7]["variant"] = "C044"
+    manifest["servos"][7]["gear_ratio"] = "1/191"
+
+    report = vs.validate_manifest(manifest)
+    assert not report.ok
+    by_loc = {(i.location, i.code) for i in report.issues}
+    assert ("leader.J1 (shoulder_pan)", "WRONG_JOINT_VARIANT") in by_loc
+    assert ("leader.J1 (shoulder_pan)", "WRONG_GEAR_RATIO") in by_loc
+    assert ("leader.J2 (shoulder_lift)", "WRONG_JOINT_VARIANT") in by_loc
+    assert ("leader.J2 (shoulder_lift)", "WRONG_GEAR_RATIO") in by_loc
+
+
+@pytest.mark.parametrize(
+    "bad_variant",
+    [
+        "C047",
+        "STS3215-C047",
+        "st3215-c047",
+        "12V STS3215",
+        "STS3215-C001 (12 V)",
+        "STS3215-C001 12.0V",
+        "STS3215-C047 (Seeed 101090141)",
+    ],
+)
+def test_rejects_12v_c047_and_spaced_12v_in_joint_manifest(bad_variant: str) -> None:
     manifest = _valid_manifest()
     manifest["servos"][0]["variant"] = bad_variant
     manifest.pop("counts", None)
@@ -181,6 +249,33 @@ def test_rejects_12v_c047_in_joint_manifest(bad_variant: str) -> None:
     assert not report.ok
     codes = {i.code for i in report.issues}
     assert "FORBIDDEN_12V_C047" in codes
+
+
+@pytest.mark.parametrize(
+    "ambiguous",
+    [
+        "STS3215 C001/C044/C046",
+        "STS3215-C001 / STS3215-C044",
+    ],
+)
+def test_rejects_ambiguous_multi_variant_titles(ambiguous: str) -> None:
+    manifest = _valid_manifest()
+    manifest["servos"][0]["variant"] = ambiguous
+    manifest.pop("counts", None)
+    report = vs.validate_manifest(manifest)
+    assert not report.ok
+    codes = {i.code for i in report.issues}
+    assert "UNSPECIFIED_VARIANT_TRAP" in codes
+
+
+def test_rejects_sku_variant_conflict() -> None:
+    manifest = _valid_manifest()
+    manifest["servos"][0]["variant"] = "C001 (Seeed 101090141)"
+    manifest.pop("counts", None)
+    report = vs.validate_manifest(manifest)
+    assert not report.ok
+    codes = {i.code for i in report.issues}
+    assert "SKU_VARIANT_CONFLICT" in codes
 
 
 def test_rejects_12v_c047_in_counts_manifest() -> None:
@@ -211,12 +306,13 @@ def test_rejects_vague_amazon_listing_variant(vague: str) -> None:
 @pytest.mark.parametrize(
     ("servo_list_idx", "wrong_variant", "wrong_ratio"),
     [
-        (7, "C001", "1/345"),   # leader J2 expects C044 (1/191)
-        (8, "C046", "1/147"),   # leader J3 expects C044 (1/191)
-        (9, "C001", "1/345"),   # leader J4 expects C046 (1/147)
+        (6, "C001", "1/345"),  # leader J1 expects C044 (1/191)
+        (7, "C044", "1/191"),  # leader J2 expects C001 (1/345)
+        (8, "C046", "1/147"),  # leader J3 expects C044 (1/191)
+        (9, "C001", "1/345"),  # leader J4 expects C046 (1/147)
         (10, "C044", "1/191"),  # leader J5 expects C046 (1/147)
         (11, "C001", "1/345"),  # leader J6 expects C046 (1/147)
-        (2, "C044", "1/191"),   # follower J3 expects C001 (1/345)
+        (2, "C044", "1/191"),  # follower J3 expects C001 (1/345)
     ],
 )
 def test_rejects_swapped_variants_and_gear_ratios(
@@ -235,7 +331,7 @@ def test_rejects_swapped_variants_and_gear_ratios(
     assert "WRONG_GEAR_RATIO" in codes
 
 
-def test_rejects_12v_voltage_on_servo_or_psu() -> None:
+def test_rejects_12v_voltage_on_servo_or_psu_and_missing_psu_voltage() -> None:
     m1 = _valid_manifest()
     m1.pop("counts", None)
     m1["servos"][3]["voltage_v"] = 12.0
@@ -255,6 +351,22 @@ def test_rejects_12v_voltage_on_servo_or_psu() -> None:
     r3 = vs.validate_manifest(m3)
     assert not r3.ok
     assert any(i.code == "WRONG_VOLTAGE" for i in r3.issues)
+
+    # M-9: omitted psu_voltage_v must FAIL, never default to 5.0 V
+    m4 = _valid_manifest()
+    m4.pop("psu_voltage_v")
+    r4 = vs.validate_manifest(m4)
+    assert not r4.ok
+    assert any(i.code == "MISSING_PSU_VOLTAGE" for i in r4.issues)
+
+
+def test_manifest_usb_camera_string_no_sets_summary_false() -> None:
+    manifest = _valid_manifest()
+    manifest["usb_camera"] = "no"
+    report = vs.validate_manifest(manifest)
+    assert not report.ok
+    assert any(i.code == "MISSING_CAMERA" for i in report.issues)
+    assert report.summary["usb_camera"] is False
 
 
 def test_catches_missing_joint_slot() -> None:
@@ -294,7 +406,117 @@ def test_catches_missing_peripherals_and_deprecated_so100() -> None:
 
 
 # ---------------------------------------------------------------------------
-# CLI subprocess tests (--checklist, --json, --manifest, --counts, --bom)
+# Adversarial --bom CSV hardening tests (B-2, F2, M-8, L-9)
+# ---------------------------------------------------------------------------
+
+
+def test_bom_rejects_c047_with_seeed_sku_and_12v_in_item(tmp_path: Path) -> None:
+    # B5: C047 paired with Seeed SKU 101090141 must FAIL with FORBIDDEN_12V_C047
+    rows = _load_repo_bom_rows()
+    rows[1][3] = "STS3215-C047 (Seeed 101090141)"
+    p1 = _write_bom_csv(tmp_path / "b5.csv", rows)
+    r1 = vs.validate_bom_csv(p1)
+    assert not r1.ok
+    assert any(i.code == "FORBIDDEN_12V_C047" for i in r1.issues)
+
+    # B3: C001 part_number with 12V in item text must FAIL with FORBIDDEN_12V_C047
+    rows2 = _load_repo_bom_rows()
+    rows2[0][2] = "Feetech STS3215-C001 Smart Bus Servo (12 V, 1/345)"
+    p2 = _write_bom_csv(tmp_path / "b3.csv", rows2)
+    r2 = vs.validate_bom_csv(p2)
+    assert not r2.ok
+    assert any(i.code == "FORBIDDEN_12V_C047" for i in r2.issues)
+
+    # B6: SKU and C-code conflict (C001 + Seeed 101090141) must FAIL
+    rows3 = _load_repo_bom_rows()
+    rows3[1][3] = "C001 (Seeed 101090141)"
+    p3 = _write_bom_csv(tmp_path / "b6.csv", rows3)
+    r3 = vs.validate_bom_csv(p3)
+    assert not r3.ok
+    assert any(i.code == "SKU_VARIANT_CONFLICT" for i in r3.issues)
+
+    # Multi-variant Amazon listing must FAIL
+    rows4 = _load_repo_bom_rows()
+    rows4[0][3] = "STS3215 C001/C044/C046"
+    p4 = _write_bom_csv(tmp_path / "multi.csv", rows4)
+    r4 = vs.validate_bom_csv(p4)
+    assert not r4.ok
+    assert any(i.code == "UNSPECIFIED_VARIANT_TRAP" for i in r4.issues)
+
+
+@pytest.mark.parametrize(
+    ("psu_item", "psu_part", "expected_code"),
+    [
+        ("12 V 5A DC Power Supply", "PSU-12V-5A", "WRONG_PSU_VOLTAGE"),
+        ("12 V 5A DC Power Supply", "PSU-5A", "WRONG_PSU_VOLTAGE"),
+        ("24V 5A DC Power Supply", "PSU-24V-5A", "WRONG_PSU_VOLTAGE"),
+        ("9V 5A DC Power Supply", "PSU-9V-5A", "WRONG_PSU_VOLTAGE"),
+        ("DC Power Supply 5A Barrel", "PSU-5A-5521", "MISSING_PSU_VOLTAGE"),
+    ],
+)
+def test_bom_rejects_bad_or_missing_psu_voltage(
+    tmp_path: Path,
+    psu_item: str,
+    psu_part: str,
+    expected_code: str,
+) -> None:
+    rows = _load_repo_bom_rows()
+    rows[4][2] = psu_item
+    rows[4][3] = psu_part
+    bom = _write_bom_csv(tmp_path / "psu.csv", rows)
+    report = vs.validate_bom_csv(bom)
+    assert not report.ok
+    assert any(i.code == expected_code for i in report.issues)
+
+
+def test_bom_allows_5v_psu_with_not_12v_reminder(tmp_path: Path) -> None:
+    rows = _load_repo_bom_rows()
+    rows[4][2] = "5V 5A DC Power Supply (NOT 12V)"
+    rows[4][3] = "PSU-5V-5A-5521"
+    bom = _write_bom_csv(tmp_path / "psu_not12.csv", rows)
+    report = vs.validate_bom_csv(bom)
+    assert report.ok, report.issues
+
+
+def test_bom_rejects_fractional_zero_and_netting_negative_quantities(tmp_path: Path) -> None:
+    # Fractional qty 7.9
+    rows_frac = _load_repo_bom_rows()
+    rows_frac[0][4] = "7.9"
+    r_frac = vs.validate_bom_csv(_write_bom_csv(tmp_path / "frac.csv", rows_frac))
+    assert not r_frac.ok
+    assert any(i.code == "INVALID_COUNT" for i in r_frac.issues)
+
+    # Zero qty on a row
+    rows_zero = _load_repo_bom_rows()
+    rows_zero[5][4] = "0"
+    r_zero = vs.validate_bom_csv(_write_bom_csv(tmp_path / "zero.csv", rows_zero))
+    assert not r_zero.ok
+    assert any(i.code == "INVALID_COUNT" for i in r_zero.issues)
+
+    # Negative qty netting out positive (+14 and -7 netting to 7)
+    rows_net = _load_repo_bom_rows()
+    rows_net[0][4] = "14"
+    neg_row = list(rows_net[0])
+    neg_row[0] = "SO101-ACT-01-NEG"
+    neg_row[4] = "-7"
+    rows_net.insert(1, neg_row)
+    r_net = vs.validate_bom_csv(_write_bom_csv(tmp_path / "net.csv", rows_net))
+    assert not r_net.ok
+    assert any(i.code == "INVALID_COUNT" for i in r_net.issues)
+
+
+def test_bom_rejects_renamed_csv_header(tmp_path: Path) -> None:
+    bad_headers = list(EXPECTED_BOM_HEADERS)
+    bad_headers[4] = "quantity"
+    rows = _load_repo_bom_rows()
+    bom = _write_bom_csv(tmp_path / "bad_hdr.csv", rows, headers=bad_headers)
+    report = vs.validate_bom_csv(bom)
+    assert not report.ok
+    assert any(i.code == "INVALID_BOM_HEADER" for i in report.issues)
+
+
+# ---------------------------------------------------------------------------
+# CLI subprocess tests (--checklist, --json, --manifest, --counts, --bom, M-8, L-9)
 # ---------------------------------------------------------------------------
 
 
@@ -308,10 +530,24 @@ def test_cli_checklist_and_json_modes(tmp_path: Path) -> None:
     assert res_check.returncode == 0
     assert "24.700 mm" in res_check.stdout
     assert "F-ID6-GRIP-C001" in res_check.stdout
-    assert "L-ID2-LIFT-C044" in res_check.stdout
+    assert "L-ID1-PAN-C044" in res_check.stdout
+    assert "L-ID2-LIFT-C001" in res_check.stdout
+    assert "L-ID3-ELB-C044" in res_check.stdout
     assert "L-ID6-GRIP-C046" in res_check.stdout
     assert "101090141" in res_check.stdout
     assert "101090142" in res_check.stdout
+
+    # L-9(d): --checklist --json includes checklist text inside JSON
+    res_check_json = subprocess.run(
+        [sys.executable, str(VERIFY_SERVOS_PATH), "--checklist", "--json"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_check_json.returncode == 0
+    cj_payload = _strict_json_loads(res_check_json.stdout)
+    assert "checklist" in cj_payload
+    assert "L-ID2-LIFT-C001" in cj_payload["checklist"]
 
     res_json = subprocess.run(
         [sys.executable, str(VERIFY_SERVOS_PATH), "--json"],
@@ -320,7 +556,7 @@ def test_cli_checklist_and_json_modes(tmp_path: Path) -> None:
         text=True,
     )
     assert res_json.returncode == 0
-    payload = json.loads(res_json.stdout)
+    payload = _strict_json_loads(res_json.stdout)
     assert payload["required_variant_counts"] == {"C001": 7, "C044": 2, "C046": 3}
     assert len(payload["canonical_joints"]) == 12
 
@@ -334,7 +570,7 @@ def test_cli_checklist_and_json_modes(tmp_path: Path) -> None:
         text=True,
     )
     assert res_ok.returncode == 0
-    assert json.loads(res_ok.stdout)["validation"]["ok"] is True
+    assert _strict_json_loads(res_ok.stdout)["validation"]["ok"] is True
 
     # Bad C047 manifest via CLI
     bad_manifest = _valid_manifest()
@@ -349,7 +585,7 @@ def test_cli_checklist_and_json_modes(tmp_path: Path) -> None:
         text=True,
     )
     assert res_bad.returncode == 1
-    bad_payload = json.loads(res_bad.stdout)
+    bad_payload = _strict_json_loads(res_bad.stdout)
     assert bad_payload["validation"]["ok"] is False
     assert any(i["code"] == "FORBIDDEN_12V_C047" for i in bad_payload["validation"]["issues"])
 
@@ -398,14 +634,93 @@ def test_cli_checklist_and_json_modes(tmp_path: Path) -> None:
     )
     assert res_bom.returncode == 0
     assert "PASS" in res_bom.stdout
+    assert "bus IDs" in res_bom.stdout and "checked via --manifest" in res_bom.stdout
+
+
+def test_cli_edge_cases_exit_2_without_traceback(tmp_path: Path) -> None:
+    # B7/B8: qty inf and nan must exit 2 without traceback
+    for bad_qty in ("inf", "nan"):
+        rows = _load_repo_bom_rows()
+        rows[0][4] = bad_qty
+        bom = _write_bom_csv(tmp_path / f"qty_{bad_qty}.csv", rows)
+        res = subprocess.run(
+            [sys.executable, str(VERIFY_SERVOS_PATH), "--bom", str(bom)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 2
+        assert "Traceback" not in res.stderr
+
+    # B13: oversized CSV field (>131072 bytes) must exit 2 without traceback
+    rows_big = _load_repo_bom_rows()
+    rows_big[0][2] = "A" * 200_000
+    bom_big = _write_bom_csv(tmp_path / "big.csv", rows_big)
+    res_big = subprocess.run(
+        [sys.executable, str(VERIFY_SERVOS_PATH), "--bom", str(bom_big)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_big.returncode == 2
+    assert "Traceback" not in res_big.stderr
+
+    # M2: UTF-16 manifest must exit 2 without traceback
+    utf16_path = tmp_path / "utf16.json"
+    utf16_path.write_bytes(json.dumps(_valid_manifest()).encode("utf-16"))
+    res_u16 = subprocess.run(
+        [sys.executable, str(VERIFY_SERVOS_PATH), "--manifest", str(utf16_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_u16.returncode == 2
+    assert "Traceback" not in res_u16.stderr
+
+    # M3: deeply nested JSON manifest must exit 2 without traceback
+    nested_path = tmp_path / "nested.json"
+    nested_path.write_text('{"a":' * 60_000 + "1" + "}" * 60_000, encoding="utf-8")
+    res_nested = subprocess.run(
+        [sys.executable, str(VERIFY_SERVOS_PATH), "--manifest", str(nested_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_nested.returncode == 2
+    assert "Traceback" not in res_nested.stderr
+
+    # L-9(b): duplicate --counts keys exit 2
+    res_dup = subprocess.run(
+        [sys.executable, str(VERIFY_SERVOS_PATH), "--counts", "C001=5,C001=7,C044=2,C046=3"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_dup.returncode == 2
+
+    # L-9(c): mutually exclusive input modes exit 2
+    res_mutex = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFY_SERVOS_PATH),
+            "--bom",
+            str(BOM_PATH),
+            "--counts",
+            "C047=12",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_mutex.returncode == 2
 
 
 # ---------------------------------------------------------------------------
-# Shell script syntax & docs hygiene checks
+# Shell script syntax, CLT stub resilience, and Python 3.12 / Hub checks
 # ---------------------------------------------------------------------------
 
 
-def test_setup_lerobot_mac_script_syntax_and_readonly_modes() -> None:
+def test_setup_lerobot_mac_script_syntax_and_readonly_modes(tmp_path: Path) -> None:
     assert SETUP_SCRIPT_PATH.is_file()
     res_syntax = subprocess.run(
         ["bash", "-n", str(SETUP_SCRIPT_PATH)],
@@ -423,6 +738,7 @@ def test_setup_lerobot_mac_script_syntax_and_readonly_modes() -> None:
     )
     assert res_check.returncode == 0, res_check.stderr
     assert "Read-only check complete" in res_check.stdout
+    assert "Python >= 3.12" in res_check.stdout
 
     res_cmds = subprocess.run(
         ["bash", str(SETUP_SCRIPT_PATH), "--commands"],
@@ -432,15 +748,85 @@ def test_setup_lerobot_mac_script_syntax_and_readonly_modes() -> None:
     )
     assert res_cmds.returncode == 0, res_cmds.stderr
     for token in (
+        "--python 3.12",
         "lerobot-find-port",
         "lerobot-setup-motors",
         "lerobot-calibrate",
         "lerobot-teleoperate",
+        "hf auth login",
+        "--dataset.push_to_hub=false",
         "lerobot-record",
         "lerobot-train",
         "--policy.type=act",
+        "--policy.repo_id=",
+        "--policy.push_to_hub=false",
     ):
-        assert token in res_cmds.stdout
+        assert token in res_cmds.stdout, f"Missing {token!r} in --commands output"
+
+    script_text = SETUP_SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "uv venv --allow-existing --python 3.12" in script_text
+    assert "3.11" not in script_text
+    assert script_text.index("xcode-select -p") < script_text.index("py_ver=")
+
+    # Conflicting mode flags exit 2
+    res_conflict = subprocess.run(
+        ["bash", str(SETUP_SCRIPT_PATH), "--check-env", "--install"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res_conflict.returncode == 2
+
+    # Simulated macOS CLT stub python3 failing must NOT crash --check-env mid-output (F6)
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    stub_py = fake_bin / "python3"
+    stub_py.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    stub_py.chmod(stub_py.stat().st_mode | stat.S_IXUSR)
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    res_stub = subprocess.run(
+        ["bash", str(SETUP_SCRIPT_PATH), "--check-env"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert "Read-only check complete" in res_stub.stdout
+    assert "[WARN]" in res_stub.stdout
+    assert res_stub.returncode == 1
+
+
+# ---------------------------------------------------------------------------
+# Package export check (F7) & docs / path hygiene checks
+# ---------------------------------------------------------------------------
+
+
+def test_tools_init_reexports_load_cleanly() -> None:
+    pkg_name = "_so101_tools_pkg_test"
+    sub_name = f"{pkg_name}.verify_servos"
+    try:
+        sub_spec = importlib.util.spec_from_file_location(sub_name, VERIFY_SERVOS_PATH)
+        assert sub_spec is not None and sub_spec.loader is not None
+        sub_mod = importlib.util.module_from_spec(sub_spec)
+        sys.modules[sub_name] = sub_mod
+        sub_spec.loader.exec_module(sub_mod)
+
+        pkg_spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            TOOLS_INIT_PATH,
+            submodule_search_locations=[str(TOOLS_INIT_PATH.parent)],
+        )
+        assert pkg_spec is not None and pkg_spec.loader is not None
+        pkg_mod = importlib.util.module_from_spec(pkg_spec)
+        sys.modules[pkg_name] = pkg_mod
+        pkg_spec.loader.exec_module(pkg_mod)
+
+        for name in pkg_mod.__all__:
+            assert hasattr(pkg_mod, name), f"Missing export {name}"
+    finally:
+        sys.modules.pop(pkg_name, None)
+        sys.modules.pop(sub_name, None)
 
 
 def test_docs_completeness_and_zero_personal_paths() -> None:
@@ -457,6 +843,13 @@ def test_docs_completeness_and_zero_personal_paths() -> None:
         "101090141",
         "101090142",
         "229.88",
+        "303.18",
+        "348.18",
+        "so101.mdx",
+        "3.12",
+        "hf auth login",
+        "--policy.repo_id=",
+        "--dataset.push_to_hub=false",
         "WowRobo",
         "24.700 mm",
         "STL/Gauges/",
@@ -466,12 +859,32 @@ def test_docs_completeness_and_zero_personal_paths() -> None:
     ):
         assert required_token in build_md, f"Missing {required_token!r} in SO101-BUILD.md"
 
-    for required_print_token in ("24.700 mm", "STL/Gauges/", "PLA+", "0.4 mm", "0.20 mm", "15%"):
-        assert required_print_token in printing_md, f"Missing {required_print_token!r} in PRINTING.md"
+    assert "chess-playing" not in build_md
 
-    # Zero personal local paths anywhere under builds/so-101/
-    personal_prefix = "/" + "Users/"
+    for required_print_token in (
+        "24.700 mm",
+        "STL/Gauges/",
+        "Gauge_0.STL",
+        "Gauge_tight_1.STL",
+        "PLA+",
+        "0.4 mm",
+        "0.20 mm",
+        "15%",
+    ):
+        assert required_print_token in printing_md, (
+            f"Missing {required_print_token!r} in PRINTING.md"
+        )
+
+    # Zero personal/local paths anywhere under builds/so-101/
+    forbidden_tokens = (
+        "/" + "Users/",
+        "/" + "home/",
+        "C:\\" + "Users",
+        "." + "t3/",
+        "tar" + "ush",
+    )
     for file_path in SO101_DIR.rglob("*"):
         if file_path.is_file() and "__pycache__" not in file_path.parts:
             content = file_path.read_text(encoding="utf-8")
-            assert personal_prefix not in content, f"Personal local path found in {file_path}"
+            for token in forbidden_tokens:
+                assert token not in content, f"Forbidden local token {token!r} in {file_path}"

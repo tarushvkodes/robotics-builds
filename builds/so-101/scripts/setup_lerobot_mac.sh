@@ -2,7 +2,7 @@
 # SO-101 macOS Apple Silicon LeRobot environment verifier & workflow command helper.
 #
 # Modes:
-#   --check-env   Read-only check of macOS arch, Python 3.11+, uv, USB serial ports, and LeRobot
+#   --check-env   Read-only check of macOS arch, Xcode CLT, Python 3.12+, uv, USB ports, and LeRobot
 #   --commands    Print copy-paste LeRobot calibrate / teleop / record / train ACT commands
 #   --install     Opt-in install of Hugging Face LeRobot [feetech] via uv into LEROBOT_DIR
 #   --help        Show usage
@@ -10,22 +10,37 @@
 set -euo pipefail
 
 LEROBOT_DIR="${LEROBOT_DIR:-$HOME/src/lerobot}"
+LEROBOT_REF="${LEROBOT_REF:-}"
 MODE="check"
+MODE_SET=0
 
 usage() {
   cat <<'EOF'
 Usage: setup_lerobot_mac.sh [--check-env | --commands | --install | --help]
 
 Options:
-  --check-env   Read-only inspection of Apple Silicon toolchain, USB serial devices, and LeRobot.
+  --check-env   Read-only inspection of Apple Silicon toolchain, Python 3.12+, USB serial devices, and LeRobot.
   --commands    Print copy-paste SO-101 LeRobot commands (ID setup, calibrate, teleop, record, ACT train).
   --install     Clone & install huggingface/lerobot with [feetech] extras into $LEROBOT_DIR (default: ~/src/lerobot).
+                Set LEROBOT_REF=<tag> to pin a specific upstream release tag.
   --help, -h    Show this help message.
 EOF
 }
 
+set_mode() {
+  local requested="$1"
+  if [[ "${MODE_SET}" -eq 1 && "${MODE}" != "${requested}" ]]; then
+    echo "Error: conflicting mode flags (--${MODE} and --${requested}); specify only one mode." >&2
+    usage >&2
+    exit 2
+  fi
+  MODE="${requested}"
+  MODE_SET=1
+}
+
 check_env() {
   local os_name arch py_ver
+  local warn_count=0
   os_name="$(uname -s)"
   arch="$(uname -m)"
 
@@ -38,26 +53,42 @@ check_env() {
     if [[ "${arch}" == "arm64" ]]; then
       echo "[OK] Apple Silicon (arm64) detected — PyTorch MPS backend available for local ACT training."
     else
-      echo "[WARN] Non-arm64 macOS (${arch}) — MPS acceleration may be unavailable."
+      echo "[INFO] Non-arm64 macOS (${arch}) — MPS acceleration may be unavailable."
     fi
   else
-    echo "[WARN] Non-macOS host (${os_name}); serial ports may use /dev/ttyACM* instead of /dev/tty.usbmodem*."
+    echo "[INFO] Non-macOS host (${os_name}); serial ports may use /dev/ttyACM* instead of /dev/tty.usbmodem*."
   fi
 
   echo ""
   echo "--- Core Toolchain ---"
-  if command -v python3 >/dev/null 2>&1; then
-    py_ver="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
-    echo "[OK] python3    : ${py_ver} ($(command -v python3))"
-    if python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
-      echo "[OK] Python >= 3.11 requirement satisfied."
+  if [[ "${os_name}" == "Darwin" ]]; then
+    if xcode-select -p >/dev/null 2>&1; then
+      echo "[OK] Xcode CLT  : $(xcode-select -p)"
     else
-      echo "[WARN] Python < 3.11 detected; use uv to provision Python 3.11 or 3.12 for LeRobot."
+      echo "[WARN] Xcode Command Line Tools not installed (run: xcode-select --install)."
+      warn_count=$((warn_count + 1))
+    fi
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    if py_ver="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")' 2>/dev/null)"; then
+      echo "[OK] python3    : ${py_ver} ($(command -v python3))"
+      if python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+        echo "[OK] Python >= 3.12 requirement satisfied (upstream LeRobot requires >=3.12)."
+      else
+        echo "[WARN] Python < 3.12 detected; upstream LeRobot requires Python >= 3.12 (provision via uv venv --python 3.12)."
+        warn_count=$((warn_count + 1))
+      fi
+    else
+      echo "[WARN] python3 shim failed (install Xcode CLT or provision Python 3.12+ via uv)."
+      warn_count=$((warn_count + 1))
     fi
   else
     echo "[WARN] python3 not found on PATH."
+    warn_count=$((warn_count + 1))
   fi
 
+  local tool
   for tool in uv git ffmpeg; do
     if command -v "${tool}" >/dev/null 2>&1; then
       echo "[OK] ${tool}      : $(command -v "${tool}")"
@@ -66,29 +97,19 @@ check_env() {
     fi
   done
 
-  if [[ "${os_name}" == "Darwin" ]]; then
-    if xcode-select -p >/dev/null 2>&1; then
-      echo "[OK] Xcode CLT  : $(xcode-select -p)"
-    else
-      echo "[WARN] Xcode Command Line Tools not installed (run: xcode-select --install)."
-    fi
-  fi
-
   echo ""
   echo "--- USB Serial Ports (Waveshare Bus Servo Adapter A) ---"
   local found_ports=0
   local port
-  for pattern in /dev/tty.usbmodem* /dev/cu.usbmodem* /dev/tty.usbserial* /dev/cu.usbserial* /dev/ttyACM*; do
-    for port in ${pattern}; do
-      if [[ -e "${port}" ]]; then
-        found_ports=1
-        if [[ -r "${port}" && -w "${port}" ]]; then
-          echo "[OK] ${port} (readable & writable)"
-        else
-          echo "[WARN] ${port} exists but lacks rw permission for current user ($(id -un))"
-        fi
-      fi
-    done
+  for port in /dev/tty.usbmodem* /dev/cu.usbmodem* /dev/tty.usbserial* /dev/cu.usbserial* /dev/ttyACM*; do
+    [[ -e "${port}" ]] || continue
+    found_ports=1
+    if [[ -r "${port}" && -w "${port}" ]]; then
+      echo "[OK] ${port} (readable & writable)"
+    else
+      echo "[WARN] ${port} exists but lacks rw permission for current user ($(id -un))"
+      warn_count=$((warn_count + 1))
+    fi
   done
   if [[ "${found_ports}" -eq 0 ]]; then
     echo "[INFO] No USB serial servo adapters currently connected."
@@ -113,17 +134,22 @@ check_env() {
   fi
 
   echo ""
-  echo "Read-only check complete. Run '$0 --commands' for copy-paste SO-101 LeRobot workflow commands."
+  echo "Read-only check complete (warnings: ${warn_count}). Run '$0 --commands' for copy-paste SO-101 LeRobot workflow commands."
+  if [[ "${warn_count}" -gt 0 ]]; then
+    return 1
+  fi
+  return 0
 }
 
 print_commands() {
   cat <<'EOF'
 === SO-101 macOS LeRobot Copy-Paste Workflow ===
 
-# 0. Install LeRobot with Feetech STS3215 support (Python 3.11+ via uv)
+# 0. Install LeRobot with Feetech STS3215 support (Python 3.12+ via uv — upstream requires >=3.12)
+#    Optionally pin an upstream release tag first: export LEROBOT_REF="v0.4.x"
 git clone https://github.com/huggingface/lerobot.git "${LEROBOT_DIR:-$HOME/src/lerobot}"
 cd "${LEROBOT_DIR:-$HOME/src/lerobot}"
-uv venv --python 3.11
+uv venv --allow-existing --python 3.12
 source .venv/bin/activate
 uv pip install -e ".[feetech]"
 
@@ -133,7 +159,9 @@ export FOLLOWER_PORT="/dev/tty.usbmodemFOLLOWER"
 export LEADER_PORT="/dev/tty.usbmodemLEADER"
 
 # 2. Assign servo IDs — STRICTLY 1 MOTOR AT A TIME (all new servos ship as ID 1!)
-#    Verify 5V/5A PSU (NEVER 12V) and exact C001/C044/C046 variant sticker before plugging each servo.
+#    Verify 5V/5A PSU (NEVER 12V) and exact upstream so101.mdx variant sticker before plugging each servo:
+#      Follower J1-J6: C001 (1/345)
+#      Leader   J1 shoulder_pan: C044 (1/191) | J2 shoulder_lift: C001 (1/345) | J3 elbow_flex: C044 (1/191) | J4-J6: C046 (1/147)
 lerobot-setup-motors \
   --robot.type=so101_follower \
   --robot.port="${FOLLOWER_PORT}"
@@ -162,9 +190,13 @@ lerobot-teleoperate \
   --teleop.port="${LEADER_PORT}" \
   --teleop.id=so101_leader_1
 
-# 5. Discover USB UVC camera index & record ~50 demonstrations of a narrow task
+# 5. Discover USB UVC camera index, log into Hugging Face Hub, & record ~50 demonstrations
+#    (For offline/local-only recording without Hub upload, skip hf auth login, set HF_USER="local",
+#     and append --dataset.push_to_hub=false to lerobot-record.)
 lerobot-find-cameras opencv
-export HF_USER="<your_hf_username>"
+hf auth login
+HF_USER="$(NO_COLOR=1 hf auth whoami | awk -F': *' 'NR==1 {print $2}')"
+export HF_USER
 
 lerobot-record \
   --robot.type=so101_follower \
@@ -177,13 +209,18 @@ lerobot-record \
   --dataset.repo_id="${HF_USER}/so101_narrow_task" \
   --dataset.num_episodes=50 \
   --dataset.single_task="Pick up the target piece and place it on the goal square"
+# Offline/local alternative: add --dataset.push_to_hub=false
 
 # 6. Train ACT imitation-learning policy on Apple Silicon (MPS)
+#    Upstream lerobot-train pushes checkpoints by default and requires --policy.repo_id unless
+#    --policy.push_to_hub=false is passed for local-only training.
 lerobot-train \
   --dataset.repo_id="${HF_USER}/so101_narrow_task" \
   --policy.type=act \
+  --policy.repo_id="${HF_USER}/so101_act_narrow_task" \
   --output_dir="outputs/train/so101_act_narrow_task" \
   --policy.device=mps
+# Offline/local alternative: replace --policy.repo_id=... with --policy.push_to_hub=false
 EOF
 }
 
@@ -199,13 +236,17 @@ install_lerobot() {
 
   if [[ ! -d "${LEROBOT_DIR}/.git" ]]; then
     mkdir -p "$(dirname "${LEROBOT_DIR}")"
-    git clone https://github.com/huggingface/lerobot.git "${LEROBOT_DIR}"
+    if [[ -n "${LEROBOT_REF}" ]]; then
+      git clone --branch "${LEROBOT_REF}" https://github.com/huggingface/lerobot.git "${LEROBOT_DIR}"
+    else
+      git clone https://github.com/huggingface/lerobot.git "${LEROBOT_DIR}"
+    fi
   else
     echo "Using existing LeRobot clone at ${LEROBOT_DIR}"
   fi
 
   cd "${LEROBOT_DIR}"
-  uv venv --python 3.11
+  uv venv --allow-existing --python 3.12
   uv pip install --python "${LEROBOT_DIR}/.venv/bin/python" -e ".[feetech]"
   echo "LeRobot [feetech] installed in ${LEROBOT_DIR}/.venv"
   echo "Activate with: source \"${LEROBOT_DIR}/.venv/bin/activate\""
@@ -214,15 +255,15 @@ install_lerobot() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check-env)
-      MODE="check"
+      set_mode "check"
       shift
       ;;
     --commands)
-      MODE="commands"
+      set_mode "commands"
       shift
       ;;
     --install)
-      MODE="install"
+      set_mode "install"
       shift
       ;;
     --help|-h)
