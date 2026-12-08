@@ -1,0 +1,710 @@
+"""Stringman (Neufangled Arpeggio) build suite tests.
+
+Covers the shared 13-column BOM (exact $634.05 total, the Foxtech motor trap, no
+BNO085 IMU), the manual and order schedule, and the stdlib CDPR room calculator:
+exact statics with a force residual under 1e-9 N, min-max optimality, the 28 N
+brake near the ceiling, the ceiling-fan rule, cut lengths, and well-formed SVG.
+"""
+
+from __future__ import annotations
+
+import csv
+import importlib.util
+import io
+import itertools
+import json
+import math
+import random
+import re
+import sys
+import xml.etree.ElementTree as ET
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+BUILD_DIR = Path(__file__).resolve().parents[1]
+BOM_PATH = BUILD_DIR / "bom.csv"
+MANUAL_PATH = BUILD_DIR / "STRINGMAN-BUILD.md"
+SCHEDULE_PATH = BUILD_DIR / "ORDER_SCHEDULE.md"
+CALCULATOR_PATH = BUILD_DIR / "tools" / "room_calculator.py"
+EXAMPLE_SVG_PATH = BUILD_DIR / "examples" / "example-room-plan.svg"
+
+BOM_HEADERS = [
+    "id",
+    "category",
+    "item",
+    "part_number",
+    "qty",
+    "unit_usd",
+    "line_usd",
+    "vendor",
+    "url",
+    "lead_time_days",
+    "status",
+    "shared_with",
+    "trap_warning",
+]
+BOM_TOTAL = Decimal("634.05")
+VERIFIED_MAJOR_LINES = {
+    "4x DM-H6215 motors via the BOM's Foxtech link": (("SM-01",), Decimal("244.00")),
+    "cameras (2x Camera Module 3 + 1x Wide)": (("SM-05",), Decimal("97.00")),
+    "Pi boards (2x 3A+ + 1x Zero 2 W)": (("SM-03", "SM-04"), Decimal("65.00")),
+    "Neufangled custom PCBs and wires set": (("SM-02",), Decimal("55.00")),
+    "STS3215 gripper servos": (("SM-06",), Decimal("43.00")),
+    "two 24 V 5 A supplies": (("SM-07",), Decimal("39.40")),
+    "microSD cards": (("SM-08",), Decimal("32.40")),
+}
+REMAINDER_TOTAL = Decimal("58.25")
+WAVES = {
+    "0": ("SM-01", "SM-02", "SM-06", "SM-07", "SM-09", "SM-10", "SM-11", "SM-14"),
+    "1": ("SM-03", "SM-04", "SM-05", "SM-08", "SM-12", "SM-13"),
+}
+SVG_NS = "{http://www.w3.org/2000/svg}"
+EXAMPLE_ROOM = {"length_m": 4.27, "width_m": 3.66, "height_m": 2.44}
+TEST_ROOMS = (
+    EXAMPLE_ROOM,
+    {"length_m": 3.2, "width_m": 5.1, "height_m": 2.7},
+    {"length_m": 7.5, "width_m": 6.0, "height_m": 3.6, "ceiling_fan_blade_z_m": 3.0},
+)
+PERSONAL_PATH_NEEDLES = ("/" + "Users" + "/", "/" + "home" + "/", "C:" + "\\" + "Users")
+
+
+def _load_calculator():
+    name = "stringman_room_calculator"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, CALCULATOR_PATH)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses resolve their module through sys.modules
+    spec.loader.exec_module(module)
+    return module
+
+
+rc = _load_calculator()
+
+
+# --------------------------------------------------------------------------- fixtures
+
+
+@pytest.fixture(scope="module")
+def bom_rows() -> list[dict[str, str]]:
+    with BOM_PATH.open(newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle, strict=True))
+
+
+@pytest.fixture(scope="module")
+def bom_by_id(bom_rows: list[dict[str, str]]) -> dict[str, dict[str, str]]:
+    return {row["id"]: row for row in bom_rows}
+
+
+@pytest.fixture(scope="module")
+def manual() -> str:
+    return MANUAL_PATH.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def schedule() -> str:
+    return SCHEDULE_PATH.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def example_analysis():
+    return rc.analyze(rc.RoomSpec(**EXAMPLE_ROOM))
+
+
+def _interior_points(spec, count: int, seed: int) -> list[tuple[float, float, float]]:
+    """Seeded hub positions inside the room, from floor reach to 2 cm under the anchor plane."""
+    rng = random.Random(seed)
+    margin = 0.02
+    return [
+        (
+            rng.uniform(margin, spec.length_m - margin),
+            rng.uniform(margin, spec.width_m - margin),
+            rng.uniform(spec.floor_reach_z_m, spec.anchor_z_m - 0.02),
+        )
+        for _ in range(count)
+    ]
+
+
+def _independent_residual(hub, exits, tensions, weight_n: float) -> float:
+    """||sum T_i u_i - [0, 0, W]|| recomputed from raw geometry, not from the solver's matrix."""
+    force = [0.0, 0.0, -weight_n]
+    for exit_point, tension in zip(exits, tensions):
+        length = math.dist(exit_point, hub)
+        for axis in range(3):
+            force[axis] += tension * (exit_point[axis] - hub[axis]) / length
+    return math.hypot(*force)
+
+
+# --------------------------------------------------------------------------- BOM
+
+
+def test_bom_header_is_the_shared_13_column_schema(bom_rows: list[dict[str, str]]) -> None:
+    first_line = BOM_PATH.read_text(encoding="utf-8").split("\n", 1)[0]
+    assert first_line == ",".join(BOM_HEADERS)
+    assert list(bom_rows[0]) == BOM_HEADERS
+    assert len(BOM_HEADERS) == 13
+
+
+def test_bom_round_trips_as_strict_rfc4180_csv() -> None:
+    text = BOM_PATH.read_text(encoding="utf-8")
+    rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
+    assert all(len(row) == len(BOM_HEADERS) for row in rows)
+    rewritten = io.StringIO()
+    csv.writer(rewritten, quoting=csv.QUOTE_MINIMAL, lineterminator="\n").writerows(rows)
+    assert rewritten.getvalue() == text, "quoting or line endings drift from minimal RFC-4180"
+    assert any('"' in line for line in text.splitlines()), "fields with commas must be quoted"
+
+
+def test_bom_line_totals_are_exact_and_sum_to_634_05(bom_rows: list[dict[str, str]]) -> None:
+    total = Decimal(0)
+    for row in bom_rows:
+        assert re.fullmatch(r"\d+\.\d{2}", row["unit_usd"]), row["id"]
+        assert re.fullmatch(r"\d+\.\d{2}", row["line_usd"]), row["id"]
+        expected = f"{round(float(row['qty']) * float(row['unit_usd']), 2):.2f}"
+        assert row["line_usd"] == expected, row["id"]
+        exact = (Decimal(row["qty"]) * Decimal(row["unit_usd"])).quantize(Decimal("0.01"))
+        assert Decimal(row["line_usd"]) == exact, row["id"]
+        total += Decimal(row["line_usd"])
+    assert total == BOM_TOTAL
+
+
+def test_bom_matches_every_verified_major_line(bom_by_id: dict[str, dict[str, str]]) -> None:
+    major_ids: set[str] = set()
+    for label, (ids, amount) in VERIFIED_MAJOR_LINES.items():
+        assert sum(Decimal(bom_by_id[rid]["line_usd"]) for rid in ids) == amount, label
+        major_ids.update(ids)
+    remainder = [row for rid, row in bom_by_id.items() if rid not in major_ids]
+    assert sum(Decimal(row["line_usd"]) for row in remainder) == REMAINDER_TOTAL
+    labeled = [row for row in remainder if row["category"] == "remainder"]
+    assert sum(Decimal(row["line_usd"]) for row in labeled) == REMAINDER_TOTAL
+    items = " ".join(row["item"] for row in labeled).lower()
+    for part in ("slip ring", "vl53l1", "force-sensing resistor", "braided", "petg", "hardware"):
+        assert part in items, part
+
+
+def test_bom_rows_are_well_formed(bom_rows: list[dict[str, str]]) -> None:
+    ids = [row["id"] for row in bom_rows]
+    assert len(ids) == len(set(ids))
+    for row in bom_rows:
+        assert re.fullmatch(r"SM-\d{2}", row["id"])
+        assert float(row["qty"]) > 0
+        assert int(row["lead_time_days"]) >= 0
+        assert row["url"].startswith("https://")
+        assert row["item"]
+        assert row["vendor"]
+        assert row["status"] in {"not_ordered", "reused_from_so101"}
+        if row["status"] == "reused_from_so101":
+            assert row["unit_usd"] == "0.00"
+            assert row["line_usd"] == "0.00"
+            assert "so101" in row["shared_with"].split(";")
+
+
+def test_nothing_is_marked_as_bought(bom_rows: list[dict[str, str]]) -> None:
+    paid = [row for row in bom_rows if Decimal(row["line_usd"]) > 0]
+    assert paid
+    assert all(row["status"] == "not_ordered" for row in paid)
+
+
+def test_foxtech_motor_trap_is_flagged(bom_by_id: dict[str, dict[str, str]], manual: str) -> None:
+    motors = bom_by_id["SM-01"]
+    assert motors["part_number"] == "DM-H6215"
+    assert motors["qty"] == "4"
+    assert motors["unit_usd"] == "61.00"
+    assert motors["line_usd"] == "244.00"
+    assert "Foxtech" in motors["vendor"]
+    trap = motors["trap_warning"]
+    retail = re.search(r"~\$(\d+) each", trap)
+    assert retail is not None
+    extra = int(motors["qty"]) * (int(retail.group(1)) - 61)
+    assert extra == 120
+    assert f"+${extra}" in trap
+    assert "$61" in trap
+    for needle in ("Foxtech", "$61", "$91", "+$120", "$244"):
+        assert needle in manual, needle
+
+
+def test_bom_flags_known_hardware_traps(bom_by_id: dict[str, dict[str, str]]) -> None:
+    expected = {
+        "SM-02": "BNO085",
+        "SM-04": "Zero W",
+        "SM-05": "Wide",
+        "SM-06": "variant",
+        "SM-07": "12 V",
+        "SM-10": "VL53L0X",
+        "SM-12": "monofilament",
+        "SM-13": "PLA",
+        "SM-14": "drywall",
+    }
+    for rid, needle in expected.items():
+        assert needle in bom_by_id[rid]["trap_warning"], rid
+
+
+def test_arpeggio_bom_has_no_bno085_imu(bom_rows: list[dict[str, str]]) -> None:
+    for row in bom_rows:
+        bought = f"{row['category']} {row['item']} {row['part_number']}"
+        assert "BNO085" not in bought.upper(), row["id"]
+        assert not re.search(r"\bIMU\b", bought, flags=re.IGNORECASE), row["id"]
+    items = " ".join(row["item"] for row in bom_rows)
+    for sensor in ("VL53L1X", "Force-sensing resistor", "Camera Module 3 Wide", "AprilTag"):
+        assert sensor in items, sensor
+
+
+# --------------------------------------------------------------------------- documents
+
+
+def test_manual_records_route_sensing_correction_and_site_rules(manual: str) -> None:
+    for needle in (
+        "$634.05",
+        "$965",
+        "$795",
+        "$655",
+        "$55",
+        "BNO085",
+        "pilot",
+        "VL53L1",
+        "FSR",
+        "AprilTag",
+        "1080p",
+        "DM-H6215",
+        "28 N",
+        "Owen Hall",
+        "studs",
+        "guest",
+        "mDNS",
+        "13 cm",
+        "blade height",
+        "Dec 17",
+        "Jan 11",
+        "slip ring",
+        "30 AWG",
+        "FEP",
+        "Pi Zero 2 W",
+        "Pi 3A+",
+        "stringman-headless",
+        "Kalman",
+        "pendulum",
+        "LeRobot",
+        "MCP",
+        "MuJoCo",
+        "638 g",
+        "50 cm",
+        "2.2 kg",
+    ):
+        assert needle in manual, needle
+    assert "Nothing has been ordered" in manual
+
+
+def test_manual_quotes_current_calculator_numbers(manual: str, example_analysis) -> None:
+    a = example_analysis
+    for needle in (
+        f"{a.center.floor_payload_capacity_kg:.2f} kg",
+        f"{a.center.max_hub_z_m:.3f} m",
+        f"{a.braided_to_cut_m:.2f} m",
+        f"{a.power_line_min_direct_m:.2f} m",
+        f"{a.power_line_min_routed_m:.2f} m",
+        f"{a.pendulum_period_s:.2f} s",
+        f"{100 * a.floor.published_ok_fraction:.0f}%",
+    ):
+        assert needle in manual, needle
+
+
+def test_order_schedule_waves_cover_the_bom(
+    schedule: str, bom_by_id: dict[str, dict[str, str]]
+) -> None:
+    sections = {}
+    for chunk in re.split(r"^## ", schedule, flags=re.MULTILINE):
+        match = re.match(r"Wave (\d)", chunk)
+        if match:
+            sections[match.group(1)] = chunk
+    assert set(sections) == set(WAVES)
+    for wave, ids in WAVES.items():
+        for rid in ids:
+            assert rid in sections[wave], (wave, rid)
+        subtotal = sum(Decimal(bom_by_id[rid]["line_usd"]) for rid in ids)
+        assert f"${subtotal:,.2f}" in sections[wave], (wave, subtotal)
+    for rid in WAVES["0"]:
+        assert re.search(r"AliExpress|Foxtech|Neufangled", bom_by_id[rid]["vendor"]), rid
+    assigned = {rid for ids in WAVES.values() for rid in ids}
+    carried = {rid for rid, row in bom_by_id.items() if row["status"] == "reused_from_so101"}
+    assert assigned | carried == set(bom_by_id)
+    assert not assigned & carried
+    for rid in carried:
+        assert rid in schedule
+    for needle in ("$634.05", "Dec 17", "Jan 11", "Owen Hall", "estimate"):
+        assert needle in schedule, needle
+
+
+def test_no_personal_paths_in_build_files() -> None:
+    files = [
+        path
+        for path in BUILD_DIR.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+    ]
+    assert len(files) >= 8
+    for path in files:
+        data = path.read_bytes()
+        for needle in PERSONAL_PATH_NEEDLES:
+            assert needle.encode() not in data, path.name
+
+
+def test_manual_report_excerpt_matches_the_calculator(manual: str, example_analysis) -> None:
+    match = re.search(
+        r"Excerpt of the example-room report[^\n]*\n\n```text\n(.*?)\n```", manual, flags=re.DOTALL
+    )
+    assert match is not None
+    report_lines = set(rc.report_text(example_analysis).splitlines())
+    excerpt = [line for line in match.group(1).splitlines() if line.strip()]
+    assert len(excerpt) >= 20
+    missing = [line for line in excerpt if line not in report_lines]
+    assert not missing, missing
+
+
+# --------------------------------------------------------------------------- geometry
+
+
+def test_mount_coordinates_and_routing_for_a_4_by_3_room() -> None:
+    spec = rc.RoomSpec(length_m=4.0, width_m=3.0, height_m=2.5)
+    expected = {
+        "A": ("anchor", 0.0, 0.0),
+        "B": ("eyelet", 4.0, 0.0),
+        "C": ("anchor", 4.0, 3.0),
+        "D": ("eyelet", 0.0, 3.0),
+    }
+    mounts = rc.mounts(spec)
+    assert [m.label for m in mounts] == ["A", "B", "C", "D"]
+    for m in mounts:
+        role, x, y = expected[m.label]
+        assert (m.role, m.x_m, m.y_m) == (role, x, y)
+        assert m.z_m == pytest.approx(2.37, abs=1e-12)
+        assert m.below_ceiling_m == pytest.approx(0.13, abs=1e-12)
+    assert rc.routing(spec) == (("A", "A", 0.0), ("B", "C", 3.0), ("C", "C", 0.0), ("D", "A", 3.0))
+
+
+def test_routed_lines_follow_the_shorter_walls() -> None:
+    tall = rc.RoomSpec(length_m=3.0, width_m=5.0, height_m=2.5)
+    assert rc.routing(tall) == (("A", "A", 0.0), ("B", "A", 3.0), ("C", "C", 0.0), ("D", "C", 3.0))
+    for spec in (tall, rc.RoomSpec(length_m=5.0, width_m=3.0, height_m=2.5)):
+        spools = [spool for _, spool, _ in rc.routing(spec)]
+        assert spools.count("A") == 2
+        assert spools.count("C") == 2
+        assert min(spec.length_m, spec.width_m) == max(run for _, _, run in rc.routing(spec))
+
+
+def test_cut_lengths_match_hand_math() -> None:
+    spec = rc.RoomSpec(length_m=4.0, width_m=3.0, height_m=2.5)
+    plans = {p.name: p for p in rc.line_plans(spec)}
+    assert set(plans) == {"A-direct", "C-via-B", "C-direct", "A-via-D"}
+    direct = math.sqrt(5.0**2 + (2.37 - 0.50) ** 2)  # 5.33825 m: far floor corner from an exit
+    assert plans["A-direct"].max_working_m == pytest.approx(direct, abs=1e-12)
+    assert plans["C-via-B"].max_working_m == pytest.approx(3.0 + direct, abs=1e-12)
+    # + 1.00 m dead wraps + 0.30 m knots, rounded up to 0.10 m
+    assert plans["A-direct"].cut_length_m == pytest.approx(6.70)
+    assert plans["C-direct"].cut_length_m == pytest.approx(6.70)
+    assert plans["C-via-B"].cut_length_m == pytest.approx(9.70)
+    assert plans["A-via-D"].cut_length_m == pytest.approx(9.70)
+    analysis = rc.analyze(spec, nx=4, ny=4, nz=2, section_nz=2)
+    assert analysis.braided_to_cut_m == pytest.approx(9.70 + 9.70 + 6.70)
+    assert analysis.power_line_min_direct_m == pytest.approx(6.70)
+    assert analysis.power_line_min_routed_m == pytest.approx(9.70)
+
+
+def test_cut_length_rounds_up_without_float_creep() -> None:
+    spec = rc.RoomSpec(**EXAMPLE_ROOM)
+    assert rc.cut_length_m(spec, 5.4) == pytest.approx(6.7)  # 6.7 exactly, not 6.8
+    assert rc.cut_length_m(spec, 5.41) == pytest.approx(6.8)
+
+
+# --------------------------------------------------------------------------- statics
+
+
+def test_equilibrium_residual_below_1e9_newton_at_hundreds_of_points() -> None:
+    assert rc.RESIDUAL_TOLERANCE_N == 1e-9
+    residuals: list[float] = []
+    statuses: set[str] = set()
+    for i, room in enumerate(TEST_ROOMS):
+        for j, payload in enumerate((0.0, 1.0, 2.2)):
+            spec = rc.RoomSpec(**room, payload_kg=payload)
+            exits = rc.line_exits(spec)
+            for hub in _interior_points(spec, 40, seed=100 * i + j):
+                sol = rc.solve_hub(spec, *hub)
+                assert sol.residual_n < 1e-9
+                residuals.append(_independent_residual(hub, exits, sol.tensions_n, spec.weight_n))
+                statuses.add(sol.status)
+    assert len(residuals) >= 100
+    assert max(residuals) < 1e-9
+    assert statuses == {rc.STATUS_OK, rc.STATUS_SLACK, rc.STATUS_OVER_LIMIT}
+
+
+def test_nullspace_vector_spans_the_kernel() -> None:
+    spec = rc.RoomSpec(**EXAMPLE_ROOM)
+    exits = rc.line_exits(spec)
+    for hub in _interior_points(spec, 25, seed=11):
+        columns = rc.line_directions(hub, exits)
+        n = rc.nullspace_vector(columns)
+        assert math.hypot(*n) == pytest.approx(1.0, abs=1e-12)
+        assert math.hypot(*rc.columns_times(columns, n)) < 1e-12
+        assert n[0] > 0
+
+
+def test_min_max_split_is_optimal_inside_the_exact_interval() -> None:
+    spec = rc.RoomSpec(**EXAMPLE_ROOM, payload_kg=1.0)
+    exits = rc.line_exits(spec)
+    solutions = [
+        rc.solve_statics(hub, exits, spec.weight_n, spec.min_tension_n, spec.tension_limit_n)
+        for hub in _interior_points(spec, 80, seed=7)
+    ]
+    feasible = [sol for sol in solutions if sol.feasible]
+    assert len(feasible) >= 20
+    bounds = (spec.min_tension_n, spec.tension_limit_n)
+    for sol in feasible:
+        lo, hi = sol.alpha_lo, sol.alpha_hi
+        assert lo <= sol.alpha_star <= hi
+        assert all(bounds[0] - 1e-9 <= t <= bounds[1] + 1e-9 for t in sol.tensions_n)
+        for alpha in (lo, hi):  # each interval end puts some line exactly on a bound
+            ends = [p + alpha * n for p, n in zip(sol.particular_n, sol.nullspace)]
+            assert min(abs(t - b) for t in ends for b in bounds) < 1e-9
+        for k in range(2001):
+            alpha = lo + (hi - lo) * k / 2000
+            peak = max(p + alpha * n for p, n in zip(sol.particular_n, sol.nullspace))
+            assert peak >= sol.peak_tension_n - 1e-9
+
+
+def test_slack_split_never_pushes() -> None:
+    spec = rc.RoomSpec(**EXAMPLE_ROOM)
+    slack = [
+        rc.solve_hub(spec, *hub)
+        for hub in _interior_points(spec, 120, seed=3)
+        if rc.solve_hub(spec, *hub).status == rc.STATUS_SLACK
+    ]
+    assert slack
+    for sol in slack:
+        assert min(sol.tensions_n) >= -1e-9
+        assert min(sol.tensions_n) < spec.min_tension_n
+
+
+def test_room_center_matches_the_closed_form(example_analysis) -> None:
+    spec = example_analysis.spec
+    center = example_analysis.center
+    cx, cy, z = spec.length_m / 2, spec.width_m / 2, spec.floor_reach_z_m
+    sol = rc.solve_hub(spec, cx, cy, z)
+    drop = spec.anchor_z_m - z
+    s = drop / math.hypot(drop, spec.diagonal_m / 2)
+    assert center.floor_line_tension_n == pytest.approx(spec.weight_n / (4 * s), rel=1e-12)
+    for tension in sol.tensions_n:
+        assert tension == pytest.approx(center.floor_line_tension_n, rel=1e-9)
+    capacity = rc.max_supported_weight_n(
+        (cx, cy, z), rc.line_exits(spec), spec.min_tension_n, spec.tension_limit_n
+    )
+    assert capacity is not None
+    assert capacity / rc.G - spec.gripper_mass_kg == pytest.approx(
+        center.floor_payload_capacity_kg, abs=1e-6
+    )
+
+
+def test_28n_brake_makes_hubs_near_the_ceiling_infeasible(example_analysis) -> None:
+    spec = example_analysis.spec
+    top = example_analysis.center.max_hub_z_m
+    assert top is not None
+    assert spec.floor_reach_z_m < top < spec.anchor_z_m
+    cx, cy = spec.length_m / 2, spec.width_m / 2
+    below = rc.solve_hub(spec, cx, cy, top - 1e-6)
+    above = rc.solve_hub(spec, cx, cy, top + 1e-6)
+    assert below.status == rc.STATUS_OK
+    assert above.status == rc.STATUS_OVER_LIMIT
+    assert below.peak_tension_n <= 28.0 < above.peak_tension_n
+    assert rc.solve_hub(spec, cx, cy, top).peak_tension_n == pytest.approx(28.0, rel=1e-9)
+    column = [
+        rc.solve_hub(spec, cx, cy, spec.floor_reach_z_m + k * 0.01).status
+        for k in range(int((spec.anchor_z_m - 0.005 - spec.floor_reach_z_m) / 0.01) + 1)
+    ]
+    flips = sum(1 for a, b in itertools.pairwise(column) if a != b)
+    assert column[0] == rc.STATUS_OK
+    assert column[-1] == rc.STATUS_OVER_LIMIT
+    assert flips == 1
+    ws = example_analysis.workspace
+    assert ws.fraction(rc.STATUS_OVER_LIMIT, 0) == 0.0
+    assert ws.fraction(rc.STATUS_OVER_LIMIT, len(ws.levels_m) - 1) > 0.5
+
+
+def test_heavier_payload_lowers_the_safe_ceiling() -> None:
+    tops = [
+        rc.center_column(rc.RoomSpec(**EXAMPLE_ROOM, payload_kg=kg)).max_hub_z_m
+        for kg in (0.0, 0.5, 1.0, 2.2)
+    ]
+    assert all(t is not None for t in tops)
+    assert tops == sorted(tops, reverse=True)
+    assert len(set(tops)) == len(tops)
+
+
+def test_published_2_2_kg_lifts_at_the_room_center_floor(example_analysis) -> None:
+    spec = example_analysis.spec
+    sol = rc.solve_hub(
+        spec, spec.length_m / 2, spec.width_m / 2, spec.floor_reach_z_m, payload_kg=2.2
+    )
+    assert sol.feasible
+    assert example_analysis.center.floor_payload_capacity_kg > rc.PUBLISHED_FLOOR_PAYLOAD_KG
+    assert 0.5 < example_analysis.floor.published_ok_fraction <= 1.0
+
+
+def test_floor_lift_capacity_is_tight() -> None:
+    spec = rc.RoomSpec(**EXAMPLE_ROOM)
+    exits = rc.line_exits(spec)
+    rng = random.Random(5)
+    hubs = [
+        (rng.uniform(0.4, spec.length_m - 0.4), rng.uniform(0.4, spec.width_m - 0.4), 0.5)
+        for _ in range(20)
+    ]
+    limits = (spec.min_tension_n, spec.tension_limit_n)
+    for hub in hubs:
+        w_max = rc.max_supported_weight_n(hub, exits, *limits)
+        assert w_max is not None
+        assert rc.solve_statics(hub, exits, w_max * (1 - 1e-6), *limits).feasible
+        assert not rc.solve_statics(hub, exits, w_max * (1 + 1e-6), *limits).feasible
+
+
+def test_workspace_fractions_partition_every_level(example_analysis) -> None:
+    spec = example_analysis.spec
+    ws = example_analysis.workspace
+    statuses = (rc.STATUS_OK, rc.STATUS_SLACK, rc.STATUS_OVER_LIMIT)
+    assert len(ws.samples) == ws.nx * ws.ny * len(ws.levels_m)
+    for level in range(len(ws.levels_m)):
+        assert sum(ws.fraction(s, level) for s in statuses) == pytest.approx(1.0)
+    assert ws.levels_m[0] == pytest.approx(spec.floor_reach_z_m)
+    assert ws.levels_m[-1] < spec.anchor_z_m
+    assert ws.max_residual_n < 1e-9
+
+
+# --------------------------------------------------------------------------- ceiling fan
+
+
+def test_ceiling_fan_lowers_anchors_to_blade_height() -> None:
+    spec = rc.RoomSpec(**EXAMPLE_ROOM, ceiling_fan_blade_z_m=2.10)
+    assert spec.nominal_anchor_z_m == pytest.approx(2.31)
+    assert spec.anchor_z_m == pytest.approx(2.10)
+    assert spec.fan_lowers_anchors
+    assert all(m.z_m <= 2.10 for m in rc.mounts(spec))
+    assert all(exit_point[2] <= 2.10 for exit_point in rc.line_exits(spec))
+    assert any("fan" in w.lower() and "lowered" in w for w in rc.site_warnings(spec))
+    analysis = rc.analyze(spec, nx=6, ny=6, nz=4, section_nz=4)
+    assert max(analysis.workspace.levels_m) < 2.10
+    assert "ceiling fan blades at 2.10 m" in rc.report_text(analysis)
+    for blade in (0.9, 1.5, 2.0, 2.2, 2.3, 2.31, 2.35, 2.44):
+        s = rc.RoomSpec(**EXAMPLE_ROOM, ceiling_fan_blade_z_m=blade)
+        assert s.anchor_z_m <= blade
+        assert s.anchor_z_m == pytest.approx(min(blade, s.height_m - s.anchor_drop_m))
+
+
+def test_fan_above_the_anchor_plane_changes_nothing() -> None:
+    spec = rc.RoomSpec(**EXAMPLE_ROOM, ceiling_fan_blade_z_m=2.40)
+    assert spec.anchor_z_m == pytest.approx(2.31)
+    assert not spec.fan_lowers_anchors
+    assert not any("fan" in w.lower() for w in rc.site_warnings(spec))
+
+
+@pytest.mark.parametrize("blade", [2.5, 0.0, -1.0, 0.4, math.nan])
+def test_invalid_fan_heights_are_rejected(blade: float) -> None:
+    with pytest.raises(ValueError, match="ceiling|rod"):
+        rc.RoomSpec(**EXAMPLE_ROOM, ceiling_fan_blade_z_m=blade)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"length_m": -4.0},
+        {"height_m": math.inf},
+        {"payload_kg": -0.1},
+        {"min_tension_n": 30.0},
+        {"anchor_drop_m": 2.44},
+        {"height_m": 0.6},
+    ],
+)
+def test_invalid_room_specs_are_rejected(overrides: dict[str, float]) -> None:
+    with pytest.raises(ValueError):
+        rc.RoomSpec(**{**EXAMPLE_ROOM, **overrides})
+
+
+def test_site_warnings_flag_out_of_range_rooms() -> None:
+    small = rc.RoomSpec(length_m=2.0, width_m=1.5, height_m=2.0, payload_kg=3.0)
+    text = " ".join(rc.site_warnings(small))
+    assert "diagonal" in text
+    assert "Ceiling" in text
+    assert "Payload" in text
+    assert rc.site_warnings(rc.RoomSpec(**EXAMPLE_ROOM)) == ()
+
+
+# --------------------------------------------------------------------------- power line
+
+
+def test_power_line_budget_satisfies_the_load_equation() -> None:
+    budget = rc.power_line_budget(10.9)
+    resistance = 0.3386 * 10.9 * 2
+    assert budget.loop_resistance_ohm == pytest.approx(resistance)
+    assert budget.max_power_w == pytest.approx(24.0**2 / (4 * resistance))
+    for load, volts, amps in budget.loads:
+        assert volts is not None
+        assert amps is not None
+        assert volts * (24.0 - volts) / resistance == pytest.approx(load, rel=1e-12)
+        assert amps == pytest.approx(load / volts)
+        assert volts > 12.0  # the efficient high-voltage root
+    collapsed = rc.power_line_budget(10.9, loads_w=(budget.max_power_w * 1.01,))
+    assert collapsed.loads[0][1] is None
+
+
+# --------------------------------------------------------------------------- outputs
+
+
+def test_svg_is_well_formed_standalone_vector(example_analysis) -> None:
+    svg = rc.render_svg(example_analysis)
+    root = ET.fromstring(svg)
+    assert root.tag == f"{SVG_NS}svg"
+    assert root.get("viewBox", "").startswith("0 0 1100 ")
+    title = root.find(f"{SVG_NS}title")
+    assert title is not None
+    assert "Stringman" in (title.text or "")
+    ws, sec = example_analysis.workspace, example_analysis.section
+    rects = list(root.iter(f"{SVG_NS}rect"))
+    assert len(rects) >= ws.nx * ws.ny + sec.nx * sec.nz
+    fills = {el.get("fill") for el in root.iter() if el.get("fill") is not None}
+    assert all(re.fullmatch(r"#[0-9a-f]{6}|none|url\(#slack\)", f) for f in fills), fills
+    words = " ".join(el.text or "" for el in root.iter(f"{SVG_NS}text"))
+    for needle in ("28 N", "anchor", "eyelet", "stud", "Cut (m)", "Slack"):
+        assert needle in words, needle
+    assert not re.search(r"\b(nan|inf)\b", svg)
+    for banned in ("<script", "<image", "xlink", "monospace"):
+        assert banned not in svg
+
+
+def test_svg_shows_the_fan_line_when_one_is_entered() -> None:
+    spec = rc.RoomSpec(**EXAMPLE_ROOM, ceiling_fan_blade_z_m=2.10, payload_kg=2.2)
+    svg = rc.render_svg(rc.analyze(spec, nx=8, ny=8, nz=4, section_nz=6))
+    ET.fromstring(svg)
+    assert "ceiling fan blades, z 2.10 m" in svg
+
+
+def test_committed_example_svg_matches_the_calculator(example_analysis) -> None:
+    assert EXAMPLE_SVG_PATH.read_text(encoding="utf-8") == rc.render_svg(example_analysis)
+
+
+def test_cli_json_report_svg_and_errors(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    base = ["--length", "4.27", "--width", "3.66", "--height", "2.44", "--grid", "6"]
+    assert rc.main([*base, "--levels", "4", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["room"]["anchor_z_m"] == pytest.approx(2.31)
+    assert data["workspace"]["grid"] == [6, 6, 4]
+    assert data["workspace"]["max_residual_n"] < 1e-9
+    assert [m["label"] for m in data["mounts"]] == ["A", "B", "C", "D"]
+    assert rc.main([*base, "--fan-blade-z", "2.2", "--report"]) == 0
+    report = capsys.readouterr().out
+    for heading in ("Site survey", "Mounting points", "Lines", "Workspace", "Power line"):
+        assert heading in report, heading
+    assert "lowered from 2.31 m to 2.20 m" in report
+    svg_path = tmp_path / "room.svg"
+    assert rc.main([*base, "--svg", str(svg_path)]) == 0
+    assert ET.parse(svg_path).getroot().tag == f"{SVG_NS}svg"
+    capsys.readouterr()
+    assert rc.main(["--length", "-1", "--width", "3", "--height", "2.4"]) == 2
+    assert "error:" in capsys.readouterr().err
