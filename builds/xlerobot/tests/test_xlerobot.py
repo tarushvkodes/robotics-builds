@@ -9,14 +9,17 @@ import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from ..tools.omni_kinematics import (
+    DEFAULT_MAX_WHEEL_RPM,
     BatterySpec,
     ChassisTwist,
     OmniBaseGeometry,
     OmniOdometry,
+    Pose2D,
     PowerProfile,
     estimate_power_budget,
     forward_kinematics,
@@ -48,7 +51,14 @@ EXPECTED_BOM_HEADERS = [
     "trap_warning",
 ]
 
-OFFICIAL_SO101_PAIR_BOM_USD = Decimal("229.88")
+PHASE1_SO101_ALLIN_USD = Decimal("348.18")
+
+
+def _strict_json_loads(raw: str) -> Any:
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant: {token}")
+
+    return json.loads(raw, parse_constant=_reject_constant)
 
 
 # ---------------------------------------------------------------------------
@@ -75,17 +85,19 @@ def test_bom_schema_and_exact_penny_arithmetic() -> None:
 
     headers, rows = _load_bom_rows()
     assert headers == EXPECTED_BOM_HEADERS
-    assert len(rows) >= 10
+    assert len(rows) == 17
 
     seen_ids: set[str] = set()
     incremental_total = Decimal("0.00")
     reused_rows: list[dict[str, str]] = []
+    by_id: dict[str, dict[str, str]] = {}
 
     for row in rows:
         item_id = row["id"].strip()
         assert item_id, "BOM id must be non-empty"
         assert item_id not in seen_ids, f"Duplicate BOM id: {item_id}"
         seen_ids.add(item_id)
+        by_id[item_id] = row
 
         qty = Decimal(row["qty"])
         unit = Decimal(row["unit_usd"])
@@ -102,6 +114,13 @@ def test_bom_schema_and_exact_penny_arithmetic() -> None:
         lead_days = int(row["lead_time_days"])
         assert lead_days >= 0
 
+        # No unverified Seeed p-5757 URL and no placeholder Vector-Wangel repo URLs
+        assert "p-5757" not in row["url"], f"{item_id}: unverified Seeed p-5757 URL"
+        assert row["url"] != "https://github.com/Vector-Wangel/XLeRobot", (
+            f"{item_id}: placeholder GitHub repo URL instead of vendor listing/search"
+        )
+        assert row["url"].startswith("https://")
+
         status = row["status"]
         assert status in {"not_ordered", "reused_from_so101"}, (
             f"{item_id}: unexpected status '{status}'"
@@ -113,21 +132,30 @@ def test_bom_schema_and_exact_penny_arithmetic() -> None:
         else:
             incremental_total += line
 
-    assert len(reused_rows) >= 1, "BOM must include at least one $0.00 reused_from_so101 row"
-    assert Decimal("415.00") <= incremental_total <= Decimal("445.00"), (
-        f"Incremental BOM total ${incremental_total} outside ~$430 target band"
-    )
-    combined_total = OFFICIAL_SO101_PAIR_BOM_USD + incremental_total
-    assert Decimal("645.00") <= combined_total <= Decimal("675.00"), (
-        f"Combined BOM total ${combined_total} outside ~$660 target band"
-    )
+    assert len(reused_rows) == 1
+    assert incremental_total == Decimal("523.55")
+    laptop_incremental = incremental_total - Decimal(by_id["XLE-06"]["line_usd"])
+    assert laptop_incremental == Decimal("408.55")
+    assert PHASE1_SO101_ALLIN_USD + incremental_total == Decimal("871.73")
+    assert PHASE1_SO101_ALLIN_USD + laptop_incremental == Decimal("756.73")
 
 
 def test_bom_contains_required_xlerobot_components_and_trap_warnings() -> None:
     _, rows = _load_bom_rows()
     by_id = {row["id"]: row for row in rows}
 
-    # Verify core Phase-2 components exist with accurate specs.
+    # Unified part numbers & pricing with SO-101
+    assert by_id["XLE-03"]["part_number"] == "STS3215-C001"
+    assert Decimal(by_id["XLE-03"]["unit_usd"]) == Decimal("20.00")
+    assert int(by_id["XLE-03"]["qty"]) == 3
+    assert by_id["XLE-04"]["part_number"] == "STS3215-C001"
+    assert Decimal(by_id["XLE-04"]["unit_usd"]) == Decimal("20.00")
+    assert int(by_id["XLE-04"]["qty"]) == 2
+    assert by_id["XLE-05"]["part_number"] == "WS-25514"
+    assert Decimal(by_id["XLE-05"]["unit_usd"]) == Decimal("10.60")
+    assert by_id["XLE-05B"]["part_number"] == "USBC-DATA-1M"
+
+    # Cart & omni wheels
     cart_rows = [r for r in rows if "RASKOG" in r["item"].upper()]
     assert len(cart_rows) == 1
     assert Decimal(cart_rows[0]["unit_usd"]) == Decimal("40.00")
@@ -137,36 +165,64 @@ def test_bom_contains_required_xlerobot_components_and_trap_warnings() -> None:
     assert len(omni_rows) == 1
     assert int(omni_rows[0]["qty"]) == 3
 
-    base_servo_rows = [
-        r for r in rows if "sts3215" in r["item"].lower() and "omni" in r["item"].lower()
-    ]
-    assert len(base_servo_rows) == 1
-    assert int(base_servo_rows[0]["qty"]) == 3
+    # Dual 7.4V/10A servo bucks + dedicated 5V/5A Pi PD buck + powered 7-port hub
+    assert int(by_id["XLE-10A"]["qty"]) == 2
+    assert "7.4V" in by_id["XLE-10A"]["item"] and "10A" in by_id["XLE-10A"]["item"]
+    assert "15V" in by_id["XLE-10A"]["trap_warning"]
+    assert "multimeter" in by_id["XLE-10A"]["trap_warning"].lower()
+    assert int(by_id["XLE-10B"]["qty"]) == 1
+    assert "5V/5A" in by_id["XLE-10B"]["item"]
+    assert "7-Port" in by_id["XLE-12"]["item"]
 
-    head_servo_rows = [
-        r for r in rows if "sts3215" in r["item"].lower() and "pan/tilt" in r["item"].lower()
-    ]
-    assert len(head_servo_rows) == 1
-    assert int(head_servo_rows[0]["qty"]) == 2
-
-    # Ensure critical hardware traps (7.4V vs 12V, buck voltage verification) are explicit.
+    # Critical hardware traps
     assert "7.4V" in by_id["XLE-00"]["trap_warning"]
     assert "12V" in by_id["XLE-04"]["trap_warning"]
     assert "12V" in by_id["XLE-09"]["trap_warning"]
-    assert "multimeter" in by_id["XLE-10"]["trap_warning"].lower()
+    assert "servo branch" in by_id["XLE-11"]["trap_warning"].lower()
+
+
+def test_guide_fixes_torque_usb_power_and_totals() -> None:
+    guide = GUIDE_PATH.read_text(encoding="utf-8")
+    for token in (
+        "19.5 kg·cm",
+        "10.8 kg·cm",
+        "8.3 kg·cm",
+        "7-Port",
+        "Buck #1A",
+        "Buck #1B",
+        "usb_max_current_enable=1",
+        "$523.55",
+        "$871.73",
+        "$408.55",
+        "403 min",
+        "40 RPM",
+    ):
+        assert token in guide, f"Missing {token!r} in XLEROBOT-BUILD.md"
+
+    assert "C001 (1/345, ~30 kg·cm)" not in guide
+    assert "C044 (1/191, ~16.5 kg·cm)" not in guide
+    assert "C046 (1/147, ~12.8 kg·cm)" not in guide
+    assert "RFC-4180" not in guide
+    assert "Powered 4-Port USB" not in guide
 
 
 def test_no_personal_local_paths_in_committed_build_files() -> None:
-    slash = chr(47)
-    forbidden_prefix = f"{slash}Users{slash}"
+    forbidden_tokens = (
+        "/" + "Users/",
+        "/" + "home/",
+        "C:\\" + "Users",
+        "." + "t3/",
+        "tar" + "ush",
+    )
     for path in BUILD_DIR.rglob("*"):
         if path.is_file() and "__pycache__" not in path.parts:
             text = path.read_text(encoding="utf-8")
-            assert forbidden_prefix not in text, f"Found personal local path in {path.name}"
+            for token in forbidden_tokens:
+                assert token not in text, f"Forbidden local token {token!r} in {path.name}"
 
 
 # ---------------------------------------------------------------------------
-# 3-wheel omni kinematics (IK <-> FK round-trip & physical symmetry)
+# 3-wheel omni kinematics (IK <-> FK round-trip, symmetry, singularity, NaN/Inf)
 # ---------------------------------------------------------------------------
 
 
@@ -230,6 +286,7 @@ def test_fk_ik_round_trip_arbitrary_wheel_speeds(
 
 
 def test_canonical_kiwi_physical_symmetry() -> None:
+    assert DEFAULT_MAX_WHEEL_RPM == 40.0
     geom = OmniBaseGeometry.from_degrees(
         wheel_radius_m=0.050,
         base_radius_m=0.200,
@@ -249,15 +306,57 @@ def test_canonical_kiwi_physical_symmetry() -> None:
     assert w_fwd[1] < 0.0 and w_fwd[2] > 0.0
 
 
-def test_invalid_geometry_and_inputs_raise() -> None:
+def test_invalid_geometry_nan_inf_and_singularity_raise() -> None:
     with pytest.raises(ValueError, match="wheel_radius_m"):
         OmniBaseGeometry(wheel_radius_m=0.0)
     with pytest.raises(ValueError, match="base_radius_m"):
         OmniBaseGeometry(base_radius_m=-0.1)
     with pytest.raises(ValueError, match="max_wheel_rad_s"):
         OmniBaseGeometry(max_wheel_rad_s=0.0)
-    with pytest.raises(ValueError, match="Degenerate"):
-        OmniBaseGeometry.from_degrees(wheel_azimuths_deg=(0.0, 0.0, 120.0))
+
+    # B-5 / F1: NaN and Inf rejected everywhere
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            OmniBaseGeometry(wheel_radius_m=bad)
+        with pytest.raises(ValueError):
+            OmniBaseGeometry(base_radius_m=bad)
+        with pytest.raises(ValueError):
+            OmniBaseGeometry(max_wheel_rad_s=bad)
+        with pytest.raises(ValueError):
+            OmniBaseGeometry.from_degrees(max_wheel_rpm=bad)
+        with pytest.raises(ValueError):
+            OmniBaseGeometry.from_degrees(wheel_azimuths_deg=(bad, 120.0, 240.0))
+        with pytest.raises(ValueError):
+            ChassisTwist(bad, 0.0, 0.0)
+        with pytest.raises(ValueError):
+            ChassisTwist(0.0, bad, 0.0)
+        with pytest.raises(ValueError):
+            ChassisTwist(0.0, 0.0, bad)
+        with pytest.raises(ValueError):
+            forward_kinematics((bad, 0.0, 0.0))
+        with pytest.raises(ValueError):
+            wrap_angle(bad)
+        with pytest.raises(ValueError):
+            rpm_to_rad_s(bad)
+        with pytest.raises(ValueError):
+            rad_s_to_rpm(bad)
+        with pytest.raises(ValueError):
+            Pose2D(x_m=bad)
+
+    # M-5 / F5: Dimensionless, period-safe singularity & ill-conditioning rejection
+    for bad_az in (
+        (0.0, 0.0, 120.0),
+        (0.0, 360.0, 120.0),
+        (0.0, 720.0, 120.0),
+        (0.0, 3600.0, 120.0),
+        (0.0, 36000.0, 120.0),
+        (0.0, 1e-9, 120.0),
+        (0.0, 1e-5, 120.0),
+        (0.0, 120.0, 120.0 + 1e-9),
+    ):
+        with pytest.raises(ValueError, match="Degenerate"):
+            OmniBaseGeometry.from_degrees(wheel_radius_m=0.005, wheel_azimuths_deg=bad_az)
+
     with pytest.raises(ValueError, match="exactly 3"):
         forward_kinematics((1.0, 2.0))
 
@@ -283,7 +382,7 @@ def test_direction_preserving_saturation_preserves_heading_and_curvature(
     geom = OmniBaseGeometry.from_degrees(
         wheel_radius_m=0.050,
         base_radius_m=0.185,
-        max_wheel_rpm=50.0,
+        max_wheel_rpm=40.0,
     )
     res = saturate_wheel_speeds(twist, geom)
 
@@ -304,7 +403,7 @@ def test_direction_preserving_saturation_preserves_heading_and_curvature(
 
 
 def test_unsaturated_command_passes_through_unscaled() -> None:
-    geom = OmniBaseGeometry.from_degrees(max_wheel_rpm=50.0)
+    geom = OmniBaseGeometry.from_degrees(max_wheel_rpm=40.0)
     gentle = ChassisTwist(0.08, -0.05, 0.20)
     res = saturate_wheel_speeds(gentle, geom)
 
@@ -317,14 +416,12 @@ def test_unsaturated_command_passes_through_unscaled() -> None:
 
 
 def test_uniform_scaling_beats_naive_clamping_on_heading_preservation() -> None:
-    geom = OmniBaseGeometry.from_degrees(max_wheel_rpm=50.0)
+    geom = OmniBaseGeometry.from_degrees(max_wheel_rpm=40.0)
     cmd = ChassisTwist(0.35, 0.15, 0.90)
     raw = inverse_kinematics(cmd, geom)
 
     # Naive per-wheel clamping corrupts the heading angle.
-    naive = tuple(
-        max(-geom.max_wheel_rad_s, min(geom.max_wheel_rad_s, w)) for w in raw
-    )
+    naive = tuple(max(-geom.max_wheel_rad_s, min(geom.max_wheel_rad_s, w)) for w in raw)
     naive_twist = forward_kinematics(naive, geom)
     naive_heading_err = abs(wrap_angle(naive_twist.heading_rad - cmd.heading_rad))
     assert naive_heading_err > 1e-2
@@ -336,7 +433,7 @@ def test_uniform_scaling_beats_naive_clamping_on_heading_preservation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# SE(2) dead-reckoning odometry integration
+# SE(2) dead-reckoning odometry integration (M-6)
 # ---------------------------------------------------------------------------
 
 
@@ -370,12 +467,16 @@ def test_odometry_straight_strafe_spin_and_exact_circle_closure() -> None:
     assert abs(odom_circle.pose.y_m) < 1e-9
     assert abs(odom_circle.pose.yaw_rad) < 1e-9
 
-    with pytest.raises(ValueError, match="dt_s"):
-        odom_circle.step_wheels(w_arc, -0.1)
+    # M-6: negative, NaN, and Inf dt_s raise ValueError without corrupting pose
+    pose_before = odom_circle.pose
+    for bad_dt in (-0.1, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="dt_s"):
+            odom_circle.step_wheels(w_arc, bad_dt)
+        assert odom_circle.pose == pose_before
 
 
 # ---------------------------------------------------------------------------
-# Battery & runtime power budget sanity
+# Battery & runtime power budget validation (M-7, M-11, F5)
 # ---------------------------------------------------------------------------
 
 
@@ -385,7 +486,24 @@ def test_battery_power_budget_monotonicity_and_safety_warnings() -> None:
     heavy = estimate_power_budget("heavy_navigation")
 
     assert idle.battery_avg_power_w < chore.battery_avg_power_w < heavy.battery_avg_power_w
-    assert idle.estimated_runtime_hours > chore.estimated_runtime_hours > heavy.estimated_runtime_hours
+    assert (
+        idle.estimated_runtime_hours > chore.estimated_runtime_hours > heavy.estimated_runtime_hours
+    )
+
+    # Default dual 7.4V/10A servo bucks cover 11.75 A typical peak cleanly with zero warnings
+    assert idle.warnings == ()
+    assert chore.warnings == ()
+    assert heavy.warnings == ()
+
+    # Single 10A servo buck still warns on 11.75 A typical transient peak
+    single_buck = BatterySpec(servo_buck_count=1, servo_buck_max_a=10.0)
+    single_rep = estimate_power_budget("chore_teleop", single_buck)
+    assert any("buck" in w.lower() for w in single_rep.warnings)
+
+    # Logic buck peak overload warning (F5)
+    small_logic_buck = BatterySpec(logic_buck_max_a=3.5)
+    logic_rep = estimate_power_budget("chore_teleop", small_logic_buck)
+    assert any("logic" in w.lower() and "peak" in w.lower() for w in logic_rep.warnings)
 
     # Realistic runtime envelope for 12.8V 12Ah LiFePO4 (153.6 Wh).
     assert 1.5 <= chore.estimated_runtime_hours <= 6.0
@@ -410,18 +528,72 @@ def test_battery_power_budget_monotonicity_and_safety_warnings() -> None:
     with pytest.raises(ValueError, match="Unknown power profile"):
         estimate_power_budget("turbo_mode")
     with pytest.raises(ValueError, match="arm_duty"):
-        estimate_power_budget(
-            PowerProfile("bad", "invalid duty", arm_duty=1.5, base_duty=0.2, head_duty=0.1, sbc_load_w=5.0)
+        PowerProfile(
+            "bad", "invalid duty", arm_duty=1.5, base_duty=0.2, head_duty=0.1, sbc_load_w=5.0
         )
 
 
+def test_battery_and_power_profile_reject_impossible_inputs() -> None:
+    # M-7 / F5: zero, negative, NaN, and Inf rejected on every BatterySpec field
+    for field in (
+        "nominal_voltage_v",
+        "capacity_ah",
+        "bms_max_current_a",
+        "fuse_rating_a",
+        "servo_rail_v",
+        "servo_buck_max_a",
+        "logic_rail_v",
+        "logic_buck_max_a",
+    ):
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                BatterySpec(**{field: bad})
+
+    for bad_count in (0, -1):
+        with pytest.raises(ValueError):
+            BatterySpec(servo_buck_count=bad_count)
+    with pytest.raises(TypeError):
+        BatterySpec(servo_buck_count=True)  # type: ignore[arg-type]
+
+    for eff_field in ("usable_dod", "servo_buck_efficiency", "logic_buck_efficiency"):
+        for bad in (0.0, -0.5, 1.1, float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                BatterySpec(**{eff_field: bad})
+
+    # Negative / non-finite sbc_load_w and invalid camera_count rejected
+    for bad_w in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            PowerProfile("bad", "neg", arm_duty=0.1, base_duty=0.1, head_duty=0.1, sbc_load_w=bad_w)
+    with pytest.raises(ValueError):
+        PowerProfile(
+            "bad",
+            "cams",
+            arm_duty=0.1,
+            base_duty=0.1,
+            head_duty=0.1,
+            sbc_load_w=5.0,
+            camera_count=-1,
+        )
+    for bad_cams in (True, 1.5):
+        with pytest.raises(TypeError):
+            PowerProfile(
+                "bad",
+                "cams",
+                arm_duty=0.1,
+                base_duty=0.1,
+                head_duty=0.1,
+                sbc_load_w=5.0,
+                camera_count=bad_cams,  # type: ignore[arg-type]
+            )
+
+
 def test_rpm_rad_s_conversion_round_trip() -> None:
-    for rpm in (0.0, 25.0, 50.0, -62.5):
+    for rpm in (0.0, 25.0, 40.0, -62.5):
         assert math.isclose(rad_s_to_rpm(rpm_to_rad_s(rpm)), rpm, abs_tol=1e-12)
 
 
 # ---------------------------------------------------------------------------
-# CLI execution tests
+# CLI execution & strict error-code tests (B-5, F1, M-8, L-10)
 # ---------------------------------------------------------------------------
 
 
@@ -443,7 +615,7 @@ def test_cli_demo_text_and_json_execution() -> None:
         text=True,
     )
     assert proc_json.returncode == 0, proc_json.stderr
-    payload = json.loads(proc_json.stdout)
+    payload = _strict_json_loads(proc_json.stdout)
     assert set(payload.keys()) == {
         "geometry",
         "kinematics",
@@ -477,7 +649,56 @@ def test_cli_custom_twist_json_execution() -> None:
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
-    data = json.loads(proc.stdout)
+    data = _strict_json_loads(proc.stdout)
     assert len(data["wheel_rpm"]) == 3
     assert data["power_budget"]["subsystem_load_w"]["onboard_sbc_w"] == 0.0
     assert data["power_budget"]["estimated_runtime_hours"] > 2.5
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["--max-wheel-rpm", "nan", "--vx", "5"],
+        ["--max-wheel-rpm", "inf", "--vx", "5"],
+        ["--max-wheel-rpm", "0"],
+        ["--max-wheel-rpm", "-10"],
+        ["--vx", "nan", "--json"],
+        ["--vx", "inf", "--json"],
+        ["--vy", "-inf"],
+        ["--omega", "nan", "--json"],
+        ["--wheel-radius-m", "nan"],
+        ["--wheel-radius-m", "inf"],
+        ["--wheel-radius-m", "-0.05"],
+        ["--wheel-radius-m", "0"],
+        ["--base-radius-m", "inf"],
+        ["--base-radius-m", "0"],
+        ["--battery-ah", "nan"],
+        ["--battery-ah", "inf", "--json"],
+        ["--battery-ah", "0"],
+        ["--battery-ah", "-5"],
+        ["--demo", "--max-wheel-rpm", "nan", "--json"],
+    ],
+)
+def test_cli_rejects_invalid_numeric_args_with_exit_2(bad_args: list[str]) -> None:
+    proc = subprocess.run(
+        [sys.executable, str(TOOL_PATH), *bad_args],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 2, (
+        f"Expected exit 2 for {bad_args}, got {proc.returncode}: {proc.stderr}"
+    )
+    assert "Traceback" not in proc.stderr
+
+
+def test_cli_plausibility_warning_on_millimeter_typo_wheel_radius() -> None:
+    proc = subprocess.run(
+        [sys.executable, str(TOOL_PATH), "--wheel-radius-m", "50", "--json"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+    _ = _strict_json_loads(proc.stdout)
+    assert "plausibility" in proc.stderr.lower() or "outside" in proc.stderr.lower()

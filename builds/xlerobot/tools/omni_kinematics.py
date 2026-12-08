@@ -2,8 +2,8 @@
 """3-wheel 120-degree kiwi/omni-drive kinematics, odometry, and power budget tool.
 
 Designed for the XLeRobot Phase-2 mobile manipulator upgrade (IKEA RASKOG cart +
-3x 100 mm omni wheels driven by Feetech STS3215 servos + dual SO-101 arms + 2-DOF
-pan/tilt camera head). Uses Python 3.11+ standard library only.
+3x 100 mm omni wheels driven by 7.4V Feetech STS3215-C001 servos + dual SO-101 arms +
+2-DOF pan/tilt camera head). Uses Python 3.11+ standard library only.
 
 Coordinate convention (right-handed robot body frame):
   +x : forward
@@ -15,6 +15,10 @@ Wheel i sits at radial distance L from the chassis origin at azimuth theta_i
 traction along the CCW unit tangent t_i = (-sin(theta_i), cos(theta_i)):
 
     w_i = (1 / R) * (-sin(theta_i) * vx + cos(theta_i) * vy + L * omega)
+
+Note: This tool models planar kinematics, SE(2) dead-reckoning odometry, and
+analytical electrical power only; cart mass, rolling resistance, carpet traction,
+and tip-over dynamics are not modelled.
 """
 
 from __future__ import annotations
@@ -22,32 +26,94 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 
 DEFAULT_WHEEL_AZIMUTHS_DEG: tuple[float, float, float] = (0.0, 120.0, 240.0)
 DEFAULT_WHEEL_RADIUS_M: float = 0.050  # 100 mm (4-inch) omni wheel
 DEFAULT_BASE_RADIUS_M: float = 0.185  # RASKOG 35x45 cm sub-frame wheel radius
-DEFAULT_MAX_WHEEL_RPM: float = 50.0  # Loaded STS3215-C001 @ 7.4V continuous speed
+DEFAULT_MAX_WHEEL_RPM: float = (
+    40.0  # Conservative loaded STS3215-C001 @ 7.4V (~77% of ~52 RPM no-load)
+)
 _SINGULAR_DET_EPS: float = 1e-12
+_MIN_DIMENSIONLESS_DET: float = 0.25  # ~10% of ideal 120-deg |D| = 3*sqrt(3)/2 ~= 2.598
+_MAX_DIMENSIONLESS_COND: float = 100.0
+_PLAUSIBLE_WHEEL_RADIUS_M: tuple[float, float] = (0.02, 0.20)
+_PLAUSIBLE_BASE_RADIUS_M: tuple[float, float] = (0.05, 1.00)
+_STS3215_STALL_CURRENT_7V4_A: float = 2.7  # Datasheet approximation at 7.4V
+
+
+def _require_finite(name: str, value: float) -> float:
+    """Validate that a numeric input is a finite float (never bool, NaN, or Inf)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number (got {value!r}).")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite (got {value!r}).")
+    return val
+
+
+def _require_finite_positive(name: str, value: float) -> float:
+    """Validate that a numeric input is finite and strictly > 0."""
+    val = _require_finite(name, value)
+    if val <= 0.0:
+        raise ValueError(f"{name} must be finite and strictly positive (got {value!r}).")
+    return val
+
+
+def _require_finite_non_negative(name: str, value: float) -> float:
+    """Validate that a numeric input is finite and >= 0."""
+    val = _require_finite(name, value)
+    if val < 0.0:
+        raise ValueError(f"{name} must be finite and non-negative (got {value!r}).")
+    return val
+
+
+def _require_int_min(name: str, value: int, minimum: int) -> int:
+    """Validate that a count is a real integer >= minimum (rejecting bool and float)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer >= {minimum} (got {value!r}).")
+    if value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum} (got {value!r}).")
+    return value
+
+
+def _finite_float_arg(raw: str) -> float:
+    """Argparse type parser that rejects NaN, Inf, and non-numeric strings (exit 2)."""
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val):
+        raise argparse.ArgumentTypeError(f"value must be finite (got {raw!r})")
+    return val
 
 
 def rpm_to_rad_s(rpm: float) -> float:
     """Convert revolutions per minute to radians per second."""
-    return rpm * (2.0 * math.pi / 60.0)
+    val = _require_finite("rpm", rpm)
+    return val * (2.0 * math.pi / 60.0)
 
 
 def rad_s_to_rpm(rad_s: float) -> float:
     """Convert radians per second to revolutions per minute."""
-    return rad_s * (60.0 / (2.0 * math.pi))
+    val = _require_finite("rad_s", rad_s)
+    return val * (60.0 / (2.0 * math.pi))
 
 
 def wrap_angle(rad: float) -> float:
     """Wrap an angle in radians into the canonical interval (-pi, pi]."""
-    wrapped = (rad + math.pi) % (2.0 * math.pi) - math.pi
+    val = _require_finite("rad", rad)
+    wrapped = (val + math.pi) % (2.0 * math.pi) - math.pi
     if wrapped <= -math.pi:
         return math.pi
     return wrapped
+
+
+def _matrix_1norm_3x3(matrix: Sequence[Sequence[float]]) -> float:
+    """Compute the induced 1-norm (maximum absolute column sum) of a 3x3 matrix."""
+    return max(abs(matrix[0][col]) + abs(matrix[1][col]) + abs(matrix[2][col]) for col in range(3))
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +123,11 @@ class ChassisTwist:
     vx_m_s: float
     vy_m_s: float
     omega_rad_s: float
+
+    def __post_init__(self) -> None:
+        _require_finite("vx_m_s", self.vx_m_s)
+        _require_finite("vy_m_s", self.vy_m_s)
+        _require_finite("omega_rad_s", self.omega_rad_s)
 
     @property
     def linear_speed_m_s(self) -> float:
@@ -90,6 +161,13 @@ class Pose2D:
     distance_m: float = 0.0
     elapsed_s: float = 0.0
 
+    def __post_init__(self) -> None:
+        _require_finite("x_m", self.x_m)
+        _require_finite("y_m", self.y_m)
+        _require_finite("yaw_rad", self.yaw_rad)
+        _require_finite_non_negative("distance_m", self.distance_m)
+        _require_finite_non_negative("elapsed_s", self.elapsed_s)
+
 
 @dataclass(frozen=True, slots=True)
 class OmniBaseGeometry:
@@ -103,15 +181,32 @@ class OmniBaseGeometry:
     max_wheel_rad_s: float = rpm_to_rad_s(DEFAULT_MAX_WHEEL_RPM)
 
     def __post_init__(self) -> None:
-        if self.wheel_radius_m <= 0.0:
-            raise ValueError("wheel_radius_m must be strictly positive.")
-        if self.base_radius_m <= 0.0:
-            raise ValueError("base_radius_m must be strictly positive.")
-        if self.max_wheel_rad_s <= 0.0:
-            raise ValueError("max_wheel_rad_s must be strictly positive.")
+        _require_finite_positive("wheel_radius_m", self.wheel_radius_m)
+        _require_finite_positive("base_radius_m", self.base_radius_m)
+        _require_finite_positive("max_wheel_rad_s", self.max_wheel_rad_s)
         if len(self.wheel_azimuths_rad) != 3:
             raise ValueError("wheel_azimuths_rad must contain exactly 3 angles.")
-        # Validate non-singularity immediately so invalid bases fail fast.
+        for idx, angle in enumerate(self.wheel_azimuths_rad):
+            _require_finite(f"wheel_azimuths_rad[{idx}]", angle)
+
+        # Period-safe, scale-free geometric determinant |D| = |det(J) * R^3 / L|.
+        geom_det = self.dimensionless_determinant()
+        if not math.isfinite(geom_det) or abs(geom_det) < _MIN_DIMENSIONLESS_DET:
+            raise ValueError(
+                "Degenerate wheel azimuth configuration: dimensionless determinant "
+                f"|D|={abs(geom_det):.3e} < {_MIN_DIMENSIONLESS_DET:.2f} "
+                "(ideal 120-deg spacing gives 2.598)."
+            )
+
+        # Scale-free 1-norm condition number of the normalized Jacobian J_tilde.
+        cond1 = self.dimensionless_condition_number()
+        if not math.isfinite(cond1) or cond1 > _MAX_DIMENSIONLESS_COND:
+            raise ValueError(
+                "Degenerate wheel azimuth configuration: dimensionless Jacobian "
+                f"cond_1={cond1:.2f} exceeds limit {_MAX_DIMENSIONLESS_COND:.1f}."
+            )
+
+        # Also verify the physical Jacobian itself inverts cleanly in float64.
         _invert_3x3(self.jacobian())
 
     @classmethod
@@ -125,16 +220,48 @@ class OmniBaseGeometry:
         """Construct an OmniBaseGeometry using degree azimuths and RPM limits."""
         if len(wheel_azimuths_deg) != 3:
             raise ValueError("wheel_azimuths_deg must contain exactly 3 angles.")
+        deg_vals = tuple(
+            _require_finite(f"wheel_azimuths_deg[{idx}]", deg)
+            for idx, deg in enumerate(wheel_azimuths_deg)
+        )
+        rpm_val = _require_finite_positive("max_wheel_rpm", max_wheel_rpm)
         return cls(
             wheel_radius_m=wheel_radius_m,
             base_radius_m=base_radius_m,
             wheel_azimuths_rad=(
-                math.radians(wheel_azimuths_deg[0]),
-                math.radians(wheel_azimuths_deg[1]),
-                math.radians(wheel_azimuths_deg[2]),
+                math.radians(deg_vals[0]),
+                math.radians(deg_vals[1]),
+                math.radians(deg_vals[2]),
             ),
-            max_wheel_rad_s=rpm_to_rad_s(max_wheel_rpm),
+            max_wheel_rad_s=rpm_to_rad_s(rpm_val),
         )
+
+    def _wrapped_azimuths_rad(self) -> tuple[float, float, float]:
+        return (
+            wrap_angle(self.wheel_azimuths_rad[0]),
+            wrap_angle(self.wheel_azimuths_rad[1]),
+            wrap_angle(self.wheel_azimuths_rad[2]),
+        )
+
+    def dimensionless_determinant(self) -> float:
+        """Return scale-free, period-safe geometric determinant det(J) * R^3 / L."""
+        t0, t1, t2 = self._wrapped_azimuths_rad()
+        d10 = wrap_angle(t1 - t0)
+        d21 = wrap_angle(t2 - t1)
+        d02 = wrap_angle(t0 - t2)
+        return math.sin(d10) + math.sin(d21) + math.sin(d02)
+
+    def dimensionless_jacobian(self) -> tuple[tuple[float, float, float], ...]:
+        """Return the dimensionless Jacobian J_tilde with rows (-sin(t), cos(t), 1)."""
+        return tuple(
+            (-math.sin(theta), math.cos(theta), 1.0) for theta in self._wrapped_azimuths_rad()
+        )
+
+    def dimensionless_condition_number(self) -> float:
+        """Return the 1-norm condition number kappa_1(J_tilde) (independent of L and R)."""
+        j_dim = self.dimensionless_jacobian()
+        j_dim_inv = _invert_3x3(j_dim)
+        return _matrix_1norm_3x3(j_dim) * _matrix_1norm_3x3(j_dim_inv)
 
     def jacobian(self) -> tuple[tuple[float, float, float], ...]:
         """Return the 3x3 IK Jacobian J mapping (vx, vy, omega) -> (w1, w2, w3)."""
@@ -146,8 +273,25 @@ class OmniBaseGeometry:
                 math.cos(theta) * inv_r,
                 radius * inv_r,
             )
-            for theta in self.wheel_azimuths_rad
+            for theta in self._wrapped_azimuths_rad()
         )
+
+    def plausibility_warnings(self) -> tuple[str, ...]:
+        """Return non-fatal warnings when dimensions look like unit typos (e.g. mm vs m)."""
+        warnings: list[str] = []
+        r_lo, r_hi = _PLAUSIBLE_WHEEL_RADIUS_M
+        if not (r_lo <= self.wheel_radius_m <= r_hi):
+            warnings.append(
+                f"wheel_radius_m={self.wheel_radius_m} m is outside plausible omni-wheel "
+                f"range [{r_lo:.2f}, {r_hi:.2f}] m (verify meters vs millimeters)."
+            )
+        l_lo, l_hi = _PLAUSIBLE_BASE_RADIUS_M
+        if not (l_lo <= self.base_radius_m <= l_hi):
+            warnings.append(
+                f"base_radius_m={self.base_radius_m} m is outside plausible cart-base "
+                f"range [{l_lo:.2f}, {l_hi:.2f}] m (verify meters vs millimeters)."
+            )
+        return tuple(warnings)
 
 
 def _invert_3x3(
@@ -171,17 +315,20 @@ def _invert_3x3(
     c22 = a00 * a11 - a01 * a10
 
     det = a00 * c00 + a01 * c01 + a02 * c02
-    if abs(det) < _SINGULAR_DET_EPS:
+    if not math.isfinite(det) or abs(det) < _SINGULAR_DET_EPS:
         raise ValueError(
             f"Degenerate wheel azimuth configuration: Jacobian determinant is {det:.3e}."
         )
 
     inv_det = 1.0 / det
-    return (
+    inv = (
         (c00 * inv_det, c10 * inv_det, c20 * inv_det),
         (c01 * inv_det, c11 * inv_det, c21 * inv_det),
         (c02 * inv_det, c12 * inv_det, c22 * inv_det),
     )
+    if not all(math.isfinite(entry) for row in inv for entry in row):
+        raise ValueError("Degenerate Jacobian produced non-finite inverse entries.")
+    return inv
 
 
 def inverse_kinematics(
@@ -191,11 +338,14 @@ def inverse_kinematics(
     """Compute unconstrained wheel angular velocities (rad/s) for a chassis twist."""
     geom = geometry or OmniBaseGeometry()
     j_mat = geom.jacobian()
-    return (
+    wheels = (
         j_mat[0][0] * twist.vx_m_s + j_mat[0][1] * twist.vy_m_s + j_mat[0][2] * twist.omega_rad_s,
         j_mat[1][0] * twist.vx_m_s + j_mat[1][1] * twist.vy_m_s + j_mat[1][2] * twist.omega_rad_s,
         j_mat[2][0] * twist.vx_m_s + j_mat[2][1] * twist.vy_m_s + j_mat[2][2] * twist.omega_rad_s,
     )
+    if not all(math.isfinite(w) for w in wheels):
+        raise ValueError("Non-finite wheel velocity computed in inverse_kinematics.")
+    return wheels
 
 
 def forward_kinematics(
@@ -205,9 +355,11 @@ def forward_kinematics(
     """Compute chassis twist (vx, vy, omega) from 3 wheel angular velocities (rad/s)."""
     if len(wheel_rad_s) != 3:
         raise ValueError("wheel_rad_s must contain exactly 3 wheel speeds.")
+    w0 = _require_finite("wheel_rad_s[0]", wheel_rad_s[0])
+    w1 = _require_finite("wheel_rad_s[1]", wheel_rad_s[1])
+    w2 = _require_finite("wheel_rad_s[2]", wheel_rad_s[2])
     geom = geometry or OmniBaseGeometry()
     j_inv = _invert_3x3(geom.jacobian())
-    w0, w1, w2 = float(wheel_rad_s[0]), float(wheel_rad_s[1]), float(wheel_rad_s[2])
     return ChassisTwist(
         vx_m_s=j_inv[0][0] * w0 + j_inv[0][1] * w1 + j_inv[0][2] * w2,
         vy_m_s=j_inv[1][0] * w0 + j_inv[1][1] * w1 + j_inv[1][2] * w2,
@@ -228,7 +380,12 @@ def saturate_wheel_speeds(
     """
     geom = geometry or OmniBaseGeometry()
     raw = inverse_kinematics(twist, geom)
+    if not all(math.isfinite(w) for w in raw):
+        raise ValueError("Non-finite wheel command; refusing to saturate.")
     peak = max(abs(w) for w in raw)
+    if not math.isfinite(peak):
+        raise ValueError("Non-finite peak wheel speed; refusing to saturate.")
+
     if peak > geom.max_wheel_rad_s:
         scale = geom.max_wheel_rad_s / peak
         scaled = (raw[0] * scale, raw[1] * scale, raw[2] * scale)
@@ -261,12 +418,15 @@ class OmniOdometry:
 
     def step_twist(self, twist: ChassisTwist, dt_s: float) -> Pose2D:
         """Integrate one timestep using exact SE(2) constant-twist kinematics."""
-        if dt_s < 0.0:
-            raise ValueError("dt_s must be non-negative.")
-        if dt_s == 0.0:
+        dt = _require_finite_non_negative("dt_s", dt_s)
+        _require_finite("twist.vx_m_s", twist.vx_m_s)
+        _require_finite("twist.vy_m_s", twist.vy_m_s)
+        _require_finite("twist.omega_rad_s", twist.omega_rad_s)
+        if dt == 0.0:
             return self.pose
 
-        dtheta = twist.omega_rad_s * dt_s
+        dtheta = twist.omega_rad_s * dt
+        _require_finite("dtheta", dtheta)
         if abs(dtheta) > 1e-9:
             sin_dt = math.sin(dtheta)
             one_minus_cos = 1.0 - math.cos(dtheta)
@@ -275,22 +435,23 @@ class OmniOdometry:
         else:
             # Smooth Taylor expansion around dtheta = 0 avoids 0/0 cancellation.
             half_dtheta = 0.5 * dtheta
-            dx_body = (twist.vx_m_s - twist.vy_m_s * half_dtheta) * dt_s
-            dy_body = (twist.vy_m_s + twist.vx_m_s * half_dtheta) * dt_s
+            dx_body = (twist.vx_m_s - twist.vy_m_s * half_dtheta) * dt
+            dy_body = (twist.vy_m_s + twist.vx_m_s * half_dtheta) * dt
 
         cos_yaw = math.cos(self.pose.yaw_rad)
         sin_yaw = math.sin(self.pose.yaw_rad)
         dx_world = dx_body * cos_yaw - dy_body * sin_yaw
         dy_world = dx_body * sin_yaw + dy_body * cos_yaw
 
-        arc_step_m = twist.linear_speed_m_s * dt_s
-        self.pose = Pose2D(
+        arc_step_m = twist.linear_speed_m_s * dt
+        next_pose = Pose2D(
             x_m=self.pose.x_m + dx_world,
             y_m=self.pose.y_m + dy_world,
             yaw_rad=wrap_angle(self.pose.yaw_rad + dtheta),
             distance_m=self.pose.distance_m + arc_step_m,
-            elapsed_s=self.pose.elapsed_s + dt_s,
+            elapsed_s=self.pose.elapsed_s + dt,
         )
+        self.pose = next_pose
         return self.pose
 
     def step_wheels(self, wheel_rad_s: Sequence[float], dt_s: float) -> Pose2D:
@@ -321,6 +482,22 @@ class PowerProfile:
     sbc_load_w: float
     camera_count: int = 3
     include_onboard_sbc: bool = True
+
+    def __post_init__(self) -> None:
+        for label, duty in (
+            ("arm_duty", self.arm_duty),
+            ("base_duty", self.base_duty),
+            ("head_duty", self.head_duty),
+        ):
+            val = _require_finite(label, duty)
+            if not (0.0 <= val <= 1.0):
+                raise ValueError(f"{label} must be within [0.0, 1.0] (got {duty!r}).")
+        _require_finite_non_negative("sbc_load_w", self.sbc_load_w)
+        _require_int_min("camera_count", self.camera_count, 0)
+        if not isinstance(self.include_onboard_sbc, bool):
+            raise TypeError(
+                f"include_onboard_sbc must be a bool (got {self.include_onboard_sbc!r})."
+            )
 
 
 POWER_PROFILES: dict[str, PowerProfile] = {
@@ -353,7 +530,12 @@ POWER_PROFILES: dict[str, PowerProfile] = {
 
 @dataclass(frozen=True, slots=True)
 class BatterySpec:
-    """Onboard battery, converter efficiency, and protection ratings."""
+    """Onboard battery, converter efficiency, and protection ratings.
+
+    Default BOM configuration uses two independent 12V->7.4V/10A servo buck rails
+    (Buck #1A for dual SO-101 arms + Buck #1B for omni base & pan/tilt head) plus
+    a dedicated 12V->5V/5A USB-C PD buck for the Raspberry Pi 5.
+    """
 
     nominal_voltage_v: float = 12.8  # 4S LiFePO4 (12V 12Ah pack)
     capacity_ah: float = 12.0
@@ -362,20 +544,31 @@ class BatterySpec:
     fuse_rating_a: float = 15.0
     servo_rail_v: float = 7.4
     servo_buck_max_a: float = 10.0
+    servo_buck_count: int = 2
     servo_buck_efficiency: float = 0.88
     logic_rail_v: float = 5.0
     logic_buck_max_a: float = 5.0
     logic_buck_efficiency: float = 0.90
 
     def __post_init__(self) -> None:
-        if self.nominal_voltage_v <= 0.0 or self.capacity_ah <= 0.0:
-            raise ValueError("Battery nominal_voltage_v and capacity_ah must be positive.")
-        if not (0.0 < self.usable_dod <= 1.0):
-            raise ValueError("usable_dod must be in (0, 1].")
-        if not (0.0 < self.servo_buck_efficiency <= 1.0):
-            raise ValueError("servo_buck_efficiency must be in (0, 1].")
-        if not (0.0 < self.logic_buck_efficiency <= 1.0):
-            raise ValueError("logic_buck_efficiency must be in (0, 1].")
+        _require_finite_positive("nominal_voltage_v", self.nominal_voltage_v)
+        _require_finite_positive("capacity_ah", self.capacity_ah)
+        _require_finite_positive("bms_max_current_a", self.bms_max_current_a)
+        _require_finite_positive("fuse_rating_a", self.fuse_rating_a)
+        _require_finite_positive("servo_rail_v", self.servo_rail_v)
+        _require_finite_positive("servo_buck_max_a", self.servo_buck_max_a)
+        _require_int_min("servo_buck_count", self.servo_buck_count, 1)
+        _require_finite_positive("logic_rail_v", self.logic_rail_v)
+        _require_finite_positive("logic_buck_max_a", self.logic_buck_max_a)
+
+        for label, frac in (
+            ("usable_dod", self.usable_dod),
+            ("servo_buck_efficiency", self.servo_buck_efficiency),
+            ("logic_buck_efficiency", self.logic_buck_efficiency),
+        ):
+            val = _require_finite(label, frac)
+            if not (0.0 < val <= 1.0):
+                raise ValueError(f"{label} must be finite and in (0, 1] (got {frac!r}).")
 
     @property
     def nominal_wh(self) -> float:
@@ -400,7 +593,10 @@ class PowerBudgetReport:
     servo_rail_avg_current_a: float
     servo_rail_peak_current_a: float
     logic_rail_avg_current_a: float
+    logic_rail_peak_current_a: float
     battery_peak_current_a: float
+    stall_servo_current_a: float
+    stall_battery_current_a: float
     usable_energy_wh: float
     estimated_runtime_hours: float
     estimated_runtime_minutes: float
@@ -416,9 +612,10 @@ def estimate_power_budget(
     """Calculate analytical power budget and battery runtime for XLeRobot.
 
     Servo current baselines reflect 7.4V Feetech STS3215 serial-bus servos:
-      - Arm servo (x12): 0.06 A idle / 0.55 A active manipulation / 1.10 A burst peak
-      - Base wheel servo (x3): 0.06 A idle / 1.15 A driving / 1.80 A burst peak
-      - Head pan/tilt servo (x2): 0.05 A idle / 0.35 A active / 0.70 A burst peak
+      - Arm servo (x12): 0.06 A idle / 0.55 A active manipulation / 1.10 A typical burst
+      - Base wheel servo (x3): 0.06 A idle / 1.15 A driving / 1.80 A typical burst
+      - Head pan/tilt servo (x2): 0.05 A idle / 0.35 A active / 0.70 A typical burst
+      - Hard stall reference: ~2.7 A/servo at 7.4V (datasheet approximation)
     """
     if isinstance(profile, str):
         if profile not in POWER_PROFILES:
@@ -433,8 +630,11 @@ def estimate_power_budget(
         ("base_duty", prof.base_duty),
         ("head_duty", prof.head_duty),
     ):
-        if not (0.0 <= duty <= 1.0):
-            raise ValueError(f"{label} must be within [0.0, 1.0].")
+        val = _require_finite(label, duty)
+        if not (0.0 <= val <= 1.0):
+            raise ValueError(f"{label} must be within [0.0, 1.0] (got {duty!r}).")
+    _require_finite_non_negative("sbc_load_w", prof.sbc_load_w)
+    _require_int_min("camera_count", prof.camera_count, 0)
 
     bat = battery or BatterySpec()
     use_sbc = prof.include_onboard_sbc if include_onboard_sbc is None else include_onboard_sbc
@@ -461,8 +661,10 @@ def estimate_power_budget(
     battery_avg_power_w = battery_servo_w + battery_logic_w
     battery_avg_current_a = battery_avg_power_w / bat.nominal_voltage_v
 
-    # Concurrent transient peak: 4 arm joints under load + 3 omni base wheels + 1 head servo.
-    servo_rail_peak_a = (4 * 1.10 + 8 * 0.15) + (3 * 1.80) + (1 * 0.70 + 1 * 0.05)
+    # Typical concurrent transient peak: 4 loaded arm joints + 3 driving wheels + 1 active head.
+    arms_peak_a = 4 * 1.10 + 8 * 0.15  # 5.60 A on Buck #1A (arms)
+    base_head_peak_a = (3 * 1.80) + (1 * 0.70 + 1 * 0.05)  # 6.15 A on Buck #1B (base + head)
+    servo_rail_peak_a = arms_peak_a + base_head_peak_a  # 11.75 A combined typical transient peak
     servo_peak_w = servo_rail_peak_a * v_servo
     logic_peak_w = (12.0 if use_sbc else 0.0) + prof.camera_count * 2.0 + 2.0
     battery_peak_w = (
@@ -470,37 +672,63 @@ def estimate_power_budget(
     )
     battery_peak_current_a = battery_peak_w / bat.nominal_voltage_v
 
+    # Hard-stall reference: 6 gravity-loaded arm joints + 3 stalled omni wheels @ ~2.7 A each.
+    stall_servo_a = 9 * _STS3215_STALL_CURRENT_7V4_A
+    stall_battery_w = (
+        stall_servo_a * v_servo
+    ) / bat.servo_buck_efficiency + logic_peak_w / bat.logic_buck_efficiency
+    stall_battery_a = stall_battery_w / bat.nominal_voltage_v
+
     servo_rail_avg_a = servo_rail_w / v_servo
     logic_rail_avg_a = logic_rail_w / bat.logic_rail_v
+    logic_rail_peak_a = logic_peak_w / bat.logic_rail_v
 
     runtime_hours = bat.usable_wh / battery_avg_power_w
     runtime_minutes = runtime_hours * 60.0
 
     warnings: list[str] = []
-    if servo_rail_avg_a > bat.servo_buck_max_a:
+    total_servo_buck_a = bat.servo_buck_count * bat.servo_buck_max_a
+    if servo_rail_avg_a > total_servo_buck_a:
         warnings.append(
-            f"Average servo rail current ({servo_rail_avg_a:.2f} A) exceeds "
-            f"{bat.servo_buck_max_a:.1f} A buck rating."
+            f"Average servo rail current ({servo_rail_avg_a:.2f} A) exceeds combined "
+            f"{bat.servo_buck_count}x {bat.servo_buck_max_a:.1f} A buck rating."
         )
-    if servo_rail_peak_a > bat.servo_buck_max_a:
-        warnings.append(
-            f"Peak servo rail surge ({servo_rail_peak_a:.2f} A) exceeds single "
-            f"{bat.servo_buck_max_a:.1f} A buck; split base and arm rails onto separate bucks "
-            f"or add bulk capacitance."
-        )
+    if bat.servo_buck_count == 1:
+        if servo_rail_peak_a > bat.servo_buck_max_a:
+            warnings.append(
+                f"Typical peak servo rail surge ({servo_rail_peak_a:.2f} A) exceeds single "
+                f"{bat.servo_buck_max_a:.1f} A buck; split arms and omni-base onto two "
+                f"independent 7.4V/10A bucks."
+            )
+    else:
+        if servo_rail_peak_a > total_servo_buck_a:
+            warnings.append(
+                f"Typical peak servo rail surge ({servo_rail_peak_a:.2f} A) exceeds combined "
+                f"{bat.servo_buck_count}x {bat.servo_buck_max_a:.1f} A buck capacity."
+            )
+        elif max(arms_peak_a, base_head_peak_a) > bat.servo_buck_max_a:
+            warnings.append(
+                f"Single-branch servo peak ({max(arms_peak_a, base_head_peak_a):.2f} A) exceeds "
+                f"per-buck {bat.servo_buck_max_a:.1f} A rating."
+            )
     if logic_rail_avg_a > bat.logic_buck_max_a:
         warnings.append(
             f"Average 5V logic rail current ({logic_rail_avg_a:.2f} A) exceeds "
             f"{bat.logic_buck_max_a:.1f} A buck rating."
         )
+    if logic_rail_peak_a > bat.logic_buck_max_a:
+        warnings.append(
+            f"Peak 5V logic rail current ({logic_rail_peak_a:.2f} A) exceeds "
+            f"{bat.logic_buck_max_a:.1f} A buck rating; power USB hub from its own 12V feed."
+        )
     if battery_peak_current_a > bat.fuse_rating_a:
         warnings.append(
-            f"Peak battery draw ({battery_peak_current_a:.2f} A) exceeds "
+            f"Typical peak battery draw ({battery_peak_current_a:.2f} A) exceeds "
             f"{bat.fuse_rating_a:.1f} A fuse rating."
         )
     if battery_peak_current_a > bat.bms_max_current_a:
         warnings.append(
-            f"Peak battery draw ({battery_peak_current_a:.2f} A) exceeds "
+            f"Typical peak battery draw ({battery_peak_current_a:.2f} A) exceeds "
             f"{bat.bms_max_current_a:.1f} A BMS limit."
         )
 
@@ -520,7 +748,10 @@ def estimate_power_budget(
         servo_rail_avg_current_a=round(servo_rail_avg_a, 3),
         servo_rail_peak_current_a=round(servo_rail_peak_a, 3),
         logic_rail_avg_current_a=round(logic_rail_avg_a, 3),
+        logic_rail_peak_current_a=round(logic_rail_peak_a, 3),
         battery_peak_current_a=round(battery_peak_current_a, 3),
+        stall_servo_current_a=round(stall_servo_a, 3),
+        stall_battery_current_a=round(stall_battery_a, 3),
         usable_energy_wh=round(bat.usable_wh, 3),
         estimated_runtime_hours=round(runtime_hours, 3),
         estimated_runtime_minutes=round(runtime_minutes, 1),
@@ -559,9 +790,7 @@ def run_demo_payload(
 
     overspeed_cmd = ChassisTwist(0.40, -0.25, 1.20)
     sat = saturate_wheel_speeds(overspeed_cmd, geometry)
-    heading_error_rad = abs(
-        wrap_angle(sat.achieved_twist.heading_rad - overspeed_cmd.heading_rad)
-    )
+    heading_error_rad = abs(wrap_angle(sat.achieved_twist.heading_rad - overspeed_cmd.heading_rad))
 
     # Closed-loop square chore trajectory: 0.5 m forward, left, back, right + 360 deg spin.
     odom = OmniOdometry(geometry)
@@ -576,9 +805,7 @@ def run_demo_payload(
         wheels = inverse_kinematics(seg_twist, geometry)
         odom.step_wheels(wheels, duration_s)
 
-    power_budgets = {
-        name: asdict(estimate_power_budget(name, battery)) for name in POWER_PROFILES
-    }
+    power_budgets = {name: asdict(estimate_power_budget(name, battery)) for name in POWER_PROFILES}
 
     return {
         "geometry": {
@@ -587,6 +814,8 @@ def run_demo_payload(
             "wheel_azimuths_deg": [round(math.degrees(a), 3) for a in geometry.wheel_azimuths_rad],
             "max_wheel_rad_s": round(geometry.max_wheel_rad_s, 6),
             "max_wheel_rpm": round(rad_s_to_rpm(geometry.max_wheel_rad_s), 3),
+            "dimensionless_det": round(geometry.dimensionless_determinant(), 6),
+            "dimensionless_cond_1": round(geometry.dimensionless_condition_number(), 4),
         },
         "kinematics": kinematics_demo,
         "saturation": {
@@ -611,7 +840,8 @@ def _format_demo_text(payload: dict[str, object]) -> str:
         (
             f"Geometry: wheel_r={geom['wheel_radius_m']} m, base_L={geom['base_radius_m']} m, "
             f"azimuths={geom['wheel_azimuths_deg']} deg, max_wheel={geom['max_wheel_rpm']} RPM "
-            f"({geom['max_wheel_rad_s']} rad/s)"
+            f"({geom['max_wheel_rad_s']} rad/s), |D|={abs(geom['dimensionless_det']):.3f}, "
+            f"cond_1={geom['dimensionless_cond_1']:.2f}"
         ),
         "",
         "[1] IK / FK Round-Trip Verification",
@@ -665,7 +895,12 @@ def _format_demo_text(payload: dict[str, object]) -> str:
         ]
     )
 
-    lines.extend(["", "[4] Analytical Battery Power & Runtime Budget (12V 12Ah LiFePO4)"])
+    lines.extend(
+        [
+            "",
+            "[4] Analytical Battery Power & Runtime Budget (12V 12Ah LiFePO4, Dual 7.4V/10A Bucks)",
+        ]
+    )
     power = payload["power_budgets"]
     assert isinstance(power, dict)
     for prof_name, rep in power.items():
@@ -673,7 +908,8 @@ def _format_demo_text(payload: dict[str, object]) -> str:
         lines.append(
             f"  - {prof_name:16s}: load={rep['total_load_w']:5.1f} W, "
             f"batt={rep['battery_avg_power_w']:5.1f} W ({rep['battery_avg_current_a']:.2f} A avg, "
-            f"{rep['battery_peak_current_a']:.2f} A peak) -> "
+            f"{rep['battery_peak_current_a']:.2f} A typical peak, "
+            f"{rep['stall_battery_current_a']:.2f} A hard-stall ref) -> "
             f"{rep['estimated_runtime_hours']:.2f} h ({rep['estimated_runtime_minutes']:.0f} min)"
         )
         for warning in rep["warnings"]:
@@ -691,26 +927,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--demo", action="store_true", help="Run full verification demo suite.")
     parser.add_argument("--json", action="store_true", help="Emit JSON instead of text summary.")
-    parser.add_argument("--vx", type=float, default=0.20, help="Forward velocity in m/s.")
-    parser.add_argument("--vy", type=float, default=0.00, help="Left strafe velocity in m/s.")
-    parser.add_argument("--omega", type=float, default=0.00, help="CCW yaw rate in rad/s.")
+    parser.add_argument(
+        "--vx", type=_finite_float_arg, default=0.20, help="Forward velocity in m/s."
+    )
+    parser.add_argument(
+        "--vy", type=_finite_float_arg, default=0.00, help="Left strafe velocity in m/s."
+    )
+    parser.add_argument(
+        "--omega", type=_finite_float_arg, default=0.00, help="CCW yaw rate in rad/s."
+    )
     parser.add_argument(
         "--wheel-radius-m",
-        type=float,
+        type=_finite_float_arg,
         default=DEFAULT_WHEEL_RADIUS_M,
         help="Omni wheel radius in meters (default: 0.050 m for 100 mm wheels).",
     )
     parser.add_argument(
         "--base-radius-m",
-        type=float,
+        type=_finite_float_arg,
         default=DEFAULT_BASE_RADIUS_M,
         help="Wheel mounting radius from chassis center in meters (default: 0.185 m).",
     )
     parser.add_argument(
         "--max-wheel-rpm",
-        type=float,
+        type=_finite_float_arg,
         default=DEFAULT_MAX_WHEEL_RPM,
-        help="Maximum continuous wheel angular speed in RPM (default: 50.0 RPM).",
+        help="Maximum continuous loaded wheel speed in RPM (default: 40.0 RPM at 7.4V).",
     )
     parser.add_argument(
         "--profile",
@@ -720,7 +962,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--battery-ah",
-        type=float,
+        type=_finite_float_arg,
         default=12.0,
         help="12.8V LiFePO4 battery pack capacity in Ah (default: 12.0 Ah).",
     )
@@ -737,28 +979,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    geometry = OmniBaseGeometry.from_degrees(
-        wheel_radius_m=args.wheel_radius_m,
-        base_radius_m=args.base_radius_m,
-        max_wheel_rpm=args.max_wheel_rpm,
-    )
-    battery = BatterySpec(capacity_ah=args.battery_ah)
+    try:
+        geometry = OmniBaseGeometry.from_degrees(
+            wheel_radius_m=args.wheel_radius_m,
+            base_radius_m=args.base_radius_m,
+            max_wheel_rpm=args.max_wheel_rpm,
+        )
+        battery = BatterySpec(capacity_ah=args.battery_ah)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    for warn in geometry.plausibility_warnings():
+        print(f"Plausibility warning: {warn}", file=sys.stderr)
 
     if args.demo:
         payload = run_demo_payload(geometry, battery)
         if args.json:
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(payload, indent=2, allow_nan=False))
         else:
             print(_format_demo_text(payload))
         return 0
 
-    twist = ChassisTwist(args.vx, args.vy, args.omega)
-    sat = saturate_wheel_speeds(twist, geometry)
-    power = estimate_power_budget(
-        args.profile,
-        battery,
-        include_onboard_sbc=not args.no_sbc,
-    )
+    try:
+        twist = ChassisTwist(args.vx, args.vy, args.omega)
+        sat = saturate_wheel_speeds(twist, geometry)
+        power = estimate_power_budget(
+            args.profile,
+            battery,
+            include_onboard_sbc=not args.no_sbc,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
     output = {
         "command_twist": asdict(twist),
         "saturation": asdict(sat),
@@ -767,7 +1019,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
 
     if args.json:
-        print(json.dumps(output, indent=2))
+        print(json.dumps(output, indent=2, allow_nan=False))
     else:
         print(
             f"Command: vx={twist.vx_m_s:+.3f} m/s, vy={twist.vy_m_s:+.3f} m/s, "
