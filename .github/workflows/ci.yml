@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Lint, validate and test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # LeRobot needs Python 3.12 or newer, and the SO-101 setup check enforces it.
+        # 3.14 waits on the SO-101 test that expects 60,000-deep JSON to be rejected:
+        # 3.14 parses it.
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # The tools and tests use only the standard library; these are the dev tools.
+      - name: Install ruff and pytest
+        run: python3 -m pip install ruff==0.17.5 pytest==9.2.0
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Validate BOMs, links, pages, leaked paths and generated docs
+        run: python3 tools/validate_repo.py
+
+      - name: Test
+        run: pytest

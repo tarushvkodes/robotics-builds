@@ -1,0 +1,1181 @@
+"""Tests for the root tools: validate_repo.py, order_planner.py and sync_docs.py.
+
+Small repositories written to tmp_path pin down each rule. The live checks at the
+end run the same code on this checkout; strict validation needs every build merged.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+import subprocess
+import sys
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+
+import bom_schema as bs
+import order_planner as op
+import sync_docs
+import validate_repo as vr
+
+# Built by concatenation so this file does not trip the leak check it tests.
+USERS = "/" + "Users" + "/"
+HOME = "/" + "home" + "/"
+FOLDERS = "/" + "var" + "/" + "folders" + "/"
+FILE_URL = "file" + ":" + "///"
+
+TODAY = date(2026, 12, 8)
+CARRY = {
+    "id": "B01",
+    "status": "reused_from_alpha",
+    "qty": "1",
+    "unit_usd": "0.00",
+    "line_usd": "0.00",
+    "lead_time_days": "",
+}
+
+
+def make_row(**columns: str) -> dict[str, str]:
+    """A valid, not-yet-ordered BOM row; keyword arguments replace columns."""
+    data = {
+        "id": "A01",
+        "category": "Electronics",
+        "item": "USB-C cable",
+        "part_number": "CAB-1",
+        "qty": "2",
+        "unit_usd": "4.50",
+        "line_usd": "9.00",
+        "vendor": "Example Supply",
+        "url": "https://example.com/cable",
+        "lead_time_days": "5",
+        "status": "not_ordered",
+        "shared_with": "",
+        "trap_warning": "",
+    }
+    unknown = set(columns) - set(data)
+    assert not unknown, f"not BOM columns: {sorted(unknown)}"
+    data.update(columns)
+    return data
+
+
+def bom_text(*rows: dict[str, str]) -> str:
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(bs.BOM_COLUMNS)
+    for data in rows:
+        writer.writerow([data[column] for column in bs.BOM_COLUMNS])
+    return out.getvalue()
+
+
+def write(root: Path, rel: str, text: str) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def write_bom(root: Path, slug: str, *rows: dict[str, str]) -> Path:
+    return write(root, f"builds/{slug}/bom.csv", bom_text(*rows))
+
+
+def parse(root: Path, text: str) -> tuple[list[bs.BomRow], list[bs.Issue]]:
+    return bs.parse_bom(write(root, "builds/alpha/bom.csv", text), root, "alpha")
+
+
+def load(root: Path) -> list[bs.Build]:
+    builds, issues = bs.load_builds(root)
+    assert issues == [], [str(issue) for issue in issues]
+    return builds
+
+
+def relaxed(root: Path) -> vr.Report:
+    return vr.validate(root, allow_empty_builds=True)
+
+
+def messages(report: vr.Report, check: str) -> str:
+    return "\n".join(issue.message for issue in report.issues if issue.check == check)
+
+
+def quoted(issues: list[bs.Issue], check: str) -> set[str]:
+    """The first quoted value of each error message, e.g. the raw link target."""
+    return {issue.message.split("'")[1] for issue in issues if issue.check == check}
+
+
+def two_builds(root: Path) -> list[bs.Build]:
+    """alpha buys servos and a driver board; beta shares the servo variant and reuses
+    alpha's board. Totals: alpha $104.34, beta $50.28 (+$12.00 reused)."""
+    trap = "Order the 7.4 V C001; the 12 V C047 burns out on a 7.4 V bus"
+    servo = {
+        "category": "Actuators",
+        "item": "Feetech STS3215 servo 7.4 V",
+        "part_number": "STS3215-C001",
+        "unit_usd": "13.89",
+        "vendor": "Feetech / Alibaba",
+        "url": "https://example.com/sts3215-c001",
+        "lead_time_days": "21",
+        "trap_warning": trap,
+    }
+    write_bom(
+        root,
+        "alpha",
+        make_row(id="A01", qty="6", line_usd="83.34", **servo),
+        make_row(
+            id="A02",
+            item="Servo driver board",
+            part_number="BOARD-1",
+            qty="1",
+            unit_usd="12.00",
+            line_usd="12.00",
+            url="https://example.com/board",
+            lead_time_days="7",
+        ),
+        make_row(
+            id="A03",
+            category="Power",
+            item="5 V 4 A power supply",
+            part_number="PSU-5V4A",
+            qty="1",
+            unit_usd="9.00",
+            line_usd="9.00",
+            url="https://example.com/psu",
+            lead_time_days="3",
+        ),
+    )
+    write_bom(
+        root,
+        "beta",
+        make_row(id="B01", qty="2", line_usd="27.78", **servo),
+        make_row(
+            id="B02",
+            category="Actuators",
+            item="Feetech STS3215 servo 12 V",
+            part_number="STS3215-C047",
+            qty="1",
+            unit_usd="18.50",
+            line_usd="18.50",
+            url="https://example.com/sts3215-c047",
+            lead_time_days="21",
+            trap_warning="12 V variant <C047>: never mix it with C001 & never on the *7.4 V* bus",
+        ),
+        make_row(
+            **(CARRY | {"id": "B03", "item": "Servo driver board (reused)", "part_number": "BOARD-1"})
+        ),
+        make_row(
+            id="B04",
+            category="Fasteners",
+            item="M3 x 8 screws",
+            part_number="",
+            qty="1",
+            unit_usd="4.00",
+            line_usd="4.00",
+            vendor="Hardware store",
+            url="",
+            lead_time_days="0",
+        ),
+    )
+    return load(root)
+
+
+# BOM schema ---------------------------------------------------------------------------
+
+
+def test_valid_synthetic_repo_passes(tmp_path: Path) -> None:
+    write_bom(tmp_path, "alpha", make_row())
+    write(tmp_path, "README.md", "# Demo\n\nThe [alpha BOM](builds/alpha/bom.csv) is valid.\n")
+    report = relaxed(tmp_path)
+    assert report.ok, report.render()
+    assert report.status("schema") == "ok"
+    assert report.status("price") == "ok"
+    assert report.status("build") == "warn"  # alpha is not in the build catalog
+    assert report.status("sync") == "skip"
+    assert report.render().endswith("PASS: 0 error(s), 1 warning(s) (allow-empty-builds)")
+
+
+@pytest.mark.parametrize(
+    ("qty", "unit", "line"),
+    [
+        ("2", "4.50", "9.00"),
+        ("0.5", "19.99", "10.00"),
+        ("0.25", "24.99", "6.25"),
+        ("1", "0.125", "0.13"),
+        ("1", "0.125", "0.12"),
+        ("3", "0", "0.00"),
+    ],
+)
+def test_line_total_matches_qty_times_unit_to_the_cent(
+    tmp_path: Path, qty: str, unit: str, line: str
+) -> None:
+    rows, issues = parse(tmp_path, bom_text(make_row(qty=qty, unit_usd=unit, line_usd=line)))
+    assert issues == []
+    assert rows[0].line_usd == Decimal(line)
+
+
+@pytest.mark.parametrize(
+    ("qty", "unit", "line", "expected"),
+    [
+        ("3", "1.10", "3.31", "3.30"),
+        ("2", "4.50", "9.01", "9.00"),
+        ("1", "0.125", "0.11", "0.13"),
+        ("12", "15.49", "185.87", "185.88"),
+    ],
+)
+def test_line_total_mismatch_fails_the_price_check(
+    tmp_path: Path, qty: str, unit: str, line: str, expected: str
+) -> None:
+    _, issues = parse(tmp_path, bom_text(make_row(qty=qty, unit_usd=unit, line_usd=line)))
+    assert [(issue.check, issue.line) for issue in issues] == [("price", 2)]
+    assert f"line_usd {line} != qty {qty} x unit_usd {unit} = {expected}" in issues[0].message
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [("qty", "-2"), ("unit_usd", "-4.50"), ("line_usd", "-9.00")],
+)
+def test_negative_numbers_fail_and_drop_the_row(tmp_path: Path, column: str, value: str) -> None:
+    rows, issues = parse(tmp_path, bom_text(make_row(**{column: value})))
+    assert rows == []
+    assert [(issue.check, issue.line) for issue in issues] == [("price", 2)]
+    assert f"negative {column} {value}" in issues[0].message
+
+
+HIGH_RISK = [
+    ("Feetech STS3215 servo, 7.4 V", "STS3215-C001", "STS3215"),
+    ("Waveshare ST3215 serial bus servo", "ST3215", "STS3215"),
+    ("Feetech SCS0009 micro servo", "SCS0009", "SCS0009"),
+    ("Damiao gimbal motor", "DM-H6215", "DM-H6215"),
+    ("Damiao gimbal motor", "DM H6215", "DM-H6215"),
+    ("TowerPro metal-gear servo", "MG996R", "MG996R"),
+    ("MG996R metal-gear servo", "", "MG996R"),
+]
+
+
+@pytest.mark.parametrize(("item", "part", "label"), HIGH_RISK)
+def test_high_risk_part_without_a_trap_warning_fails(
+    tmp_path: Path, item: str, part: str, label: str
+) -> None:
+    _, issues = parse(tmp_path, bom_text(make_row(item=item, part_number=part)))
+    assert [issue.check for issue in issues] == ["trap"]
+    assert f"{label} is a known high-risk part" in issues[0].message
+
+
+@pytest.mark.parametrize(("item", "part", "label"), HIGH_RISK)
+def test_high_risk_part_with_a_trap_warning_passes(
+    tmp_path: Path, item: str, part: str, label: str
+) -> None:
+    text = bom_text(make_row(item=item, part_number=part, trap_warning="Check the variant code"))
+    rows, issues = parse(tmp_path, text)
+    assert issues == []
+    assert label in rows[0].high_risk
+
+
+@pytest.mark.parametrize(
+    ("item", "part"),
+    [("SG90 micro servo", "SG90"), ("Feetech STS3250 servo", "STS3250"), ("MG995 servo", "MG995")],
+)
+def test_other_parts_need_no_trap_warning(tmp_path: Path, item: str, part: str) -> None:
+    rows, issues = parse(tmp_path, bom_text(make_row(item=item, part_number=part)))
+    assert issues == []
+    assert rows[0].high_risk == ()
+
+
+@pytest.mark.parametrize(
+    ("columns", "check", "fragment"),
+    [
+        ({"status": "bought"}, "schema", "status 'bought' must be one of"),
+        ({"line_usd": "9.0"}, "schema", "must have exactly two decimals"),
+        ({"qty": "two"}, "schema", "qty 'two' is not a number"),
+        ({"unit_usd": ""}, "schema", "unit_usd '' is not a number"),
+        ({"lead_time_days": "2 weeks"}, "schema", "must be whole days"),
+        ({"lead_time_days": "14-7"}, "schema", "range '14-7' is reversed"),
+        ({"lead_time_days": ""}, "schema", "lead_time_days is empty"),
+        ({"url": "ftp://example.com/x"}, "schema", "is not an http(s) URL"),
+        ({"id": ""}, "schema", "empty id"),
+        ({"item": ""}, "schema", "A01: empty item"),
+        (
+            {"status": "reused_from_beta", "unit_usd": "4.50"},
+            "price",
+            "carry-over rows must have unit_usd 0.00",
+        ),
+    ],
+)
+def test_bad_fields_are_reported_once(
+    tmp_path: Path, columns: dict[str, str], check: str, fragment: str
+) -> None:
+    _, issues = parse(tmp_path, bom_text(make_row(**columns)))
+    assert [(issue.check, issue.line) for issue in issues] == [(check, 2)]
+    assert fragment in issues[0].message
+
+
+def test_lead_ranges_carry_overs_and_excel_byte_order_marks_parse(tmp_path: Path) -> None:
+    text = "\ufeff" + bom_text(
+        make_row(lead_time_days="7-14"),
+        make_row(**(CARRY | {"id": "A02", "lead_time_days": ""})),
+        make_row(**(CARRY | {"id": "A03", "status": "reused", "shared_with": "so101"})),
+    )
+    rows, issues = parse(tmp_path, text)
+    assert issues == []
+    assert [row.lead_time_days for row in rows] == [14, None, None]
+    assert [row.carry_source for row in rows] == [None, "alpha", "so101"]
+
+
+def test_header_must_match_exactly(tmp_path: Path) -> None:
+    columns = list(bs.BOM_COLUMNS)
+    columns[4], columns[5] = columns[5], columns[4]
+    rows, issues = parse(tmp_path, ",".join(columns) + "\n" + bom_text(make_row()))
+    assert rows == []
+    [issue] = issues
+    assert (issue.check, issue.line) == ("schema", 1)
+    assert issue.message.startswith("header must be exactly " + ",".join(bs.BOM_COLUMNS))
+    assert "columns out of order" in issue.message
+
+
+def test_header_names_missing_and_unexpected_columns(tmp_path: Path) -> None:
+    header = ",".join(bs.BOM_COLUMNS).replace("trap_warning", "notes")
+    _, issues = parse(tmp_path, header + "\n")
+    [issue] = issues
+    assert "missing trap_warning" in issue.message
+    assert "unexpected notes" in issue.message
+
+
+def test_field_count_duplicate_ids_and_empty_files(tmp_path: Path) -> None:
+    rows, issues = parse(tmp_path, bom_text(make_row(), make_row()) + "A03,Electronics,Short\n")
+    assert [row.id for row in rows] == ["A01", "A01"]
+    assert [(issue.line, issue.message) for issue in issues] == [
+        (3, "A01: duplicate id (first used on line 2)"),
+        (4, "expected 13 fields, found 3"),
+    ]
+    _, issues = parse(tmp_path, "")
+    assert [issue.message for issue in issues] == ["file is empty; expected the BOM header"]
+
+
+def test_validator_reports_bom_errors_by_file_and_line(tmp_path: Path) -> None:
+    write_bom(tmp_path, "alpha", make_row(), make_row(id="A02", qty="3"))
+    report = relaxed(tmp_path)
+    assert not report.ok
+    [issue] = report.errors
+    assert (issue.check, issue.path, issue.line) == ("price", "builds/alpha/bom.csv", 3)
+    assert report.status("price") == "FAIL"
+    assert "Fix the BOM errors first" in report.render()
+    assert report.render().endswith("FAIL: 1 error(s), 1 warning(s) (allow-empty-builds)")
+
+
+def test_extra_bom_files_are_validated_but_not_totalled(tmp_path: Path) -> None:
+    write_bom(tmp_path, "alpha", make_row())
+    spares = make_row(id="S01", qty="3", unit_usd="1.10", line_usd="3.31")
+    write(tmp_path, "builds/alpha/bom_spares.csv", bom_text(spares))
+    report = relaxed(tmp_path)
+    [issue] = report.errors
+    assert (issue.check, issue.path) == ("price", "builds/alpha/bom_spares.csv")
+    [build] = report.builds
+    assert build.total == Decimal("9.00")
+    assert report.stats["bom_files"] == 2
+
+
+# builds and references ----------------------------------------------------------------
+
+
+def test_empty_checkout_fails_strict_and_passes_allow_empty(tmp_path: Path) -> None:
+    write(tmp_path, "README.md", "# Demo\n")
+    strict = vr.validate(tmp_path)
+    assert not strict.ok
+    assert [issue.message for issue in strict.errors] == [
+        "no builds found; pass --allow-empty-builds for a partial checkout"
+    ]
+    report = relaxed(tmp_path)
+    assert report.ok, report.render()
+    assert report.cost_table() == ["No builds found under builds/."]
+    assert report.as_dict()["totals"] is None
+
+
+def test_strict_mode_requires_every_catalog_build(tmp_path: Path) -> None:
+    write_bom(tmp_path, "alpha", make_row())
+    strict = vr.validate(tmp_path)
+    missing = {issue.path for issue in strict.errors if issue.check == "build"}
+    assert missing == {f"builds/{info.slug}" for info in bs.CATALOG}
+    assert relaxed(tmp_path).stats["builds_absent"] == len(bs.CATALOG)
+
+
+def test_build_without_a_bom(tmp_path: Path) -> None:
+    write(tmp_path, "builds/alpha/NOTES.md", "# Notes\n")
+    strict = vr.validate(tmp_path)
+    assert ("builds/alpha", "build has no bom.csv") in {
+        (issue.path, issue.message) for issue in strict.errors
+    }
+    report = relaxed(tmp_path)
+    assert report.ok, report.render()
+    assert "build has no bom.csv" in {issue.message for issue in report.warnings}
+    assert report.cost_rows()[0]["status"] == "no bom.csv"
+
+
+def test_carry_over_sources_and_shared_with_tokens(tmp_path: Path) -> None:
+    write_bom(tmp_path, "alpha", make_row())
+    write_bom(
+        tmp_path,
+        "beta",
+        make_row(**CARRY),
+        make_row(**(CARRY | {"id": "B02", "status": "reused_from_ghost"})),
+        make_row(**(CARRY | {"id": "B03", "status": "reused_from_beta"})),
+        make_row(**(CARRY | {"id": "B04", "status": "reused"})),
+        make_row(id="B05", shared_with="tk1 zorblax"),
+        make_row(
+            **(CARRY | {"id": "B06", "item": "Mystery widget", "part_number": "", "url": ""}),
+            category="Misc",
+        ),
+    )
+    report = relaxed(tmp_path)
+    refs = messages(report, "refs")
+    assert "B01" not in refs
+    assert "B02: carry-over source 'ghost' is not a build in this repository" in refs
+    assert "B03: a build cannot reuse its own part" in refs
+    assert "B04: carry-over row names no source" in refs
+    assert "B05: shared_with names 'zorblax'" in refs
+    assert "'tk1'" not in refs
+    assert "B06: no line in alpha/bom.csv matches this carry-over" in refs
+    assert [issue.level for issue in report.issues if issue.check == "refs"].count("error") == 3
+
+
+def test_carry_over_from_an_absent_catalog_build(tmp_path: Path) -> None:
+    write_bom(tmp_path, "alpha", make_row(**(CARRY | {"status": "reused_from_so-101"})))
+    report = relaxed(tmp_path)
+    assert report.ok, report.render()
+    assert report.stats["refs_skipped"] == 1
+    strict = vr.validate(tmp_path)
+    assert "B01: carry-over source build so-101 is not in builds/" in messages(strict, "refs")
+
+
+# links ----------------------------------------------------------------------------------
+
+
+def test_markdown_links_and_anchors(tmp_path: Path) -> None:
+    write(tmp_path, "docs/guide.md", "# Guide\n\n## Wiring and power\n\nBack to [the top](#guide).\n")
+    lines = [
+        "# Demo",
+        "",
+        "Good: [guide](docs/guide.md), [part](docs/guide.md#wiring-and-power), [top](#demo).",
+        "Bad: [missing](docs/nope.md) and [anchor](docs/guide.md#no-such-heading).",
+        "![diagram](img/missing.png)",
+        '<a href="docs/also-missing.md">html link</a>',
+        "[ref]: docs/missing-ref.md",
+        "[outside](../outside.md)",
+        "External: [site](https://example.com/nope.md) and <mailto:someone@example.com>.",
+        "Inline code `[x](in-code-span.md)` is not a link.",
+        "<!-- [x](in-comment.md) -->",
+        "```",
+        "[x](in-fence.md)",
+        "```",
+    ]
+    write(tmp_path, "README.md", "\n".join(lines) + "\n")
+    report = relaxed(tmp_path)
+    flagged = {(i.line, i.message.split("'")[1]) for i in report.errors if i.check == "link"}
+    assert flagged == {
+        (4, "docs/nope.md"),
+        (4, "docs/guide.md#no-such-heading"),
+        (5, "img/missing.png"),
+        (6, "docs/also-missing.md"),
+        (7, "docs/missing-ref.md"),
+        (8, "../outside.md"),
+    }
+    assert "'../outside.md' points outside the repository" in messages(report, "link")
+
+
+def test_partial_checkout_skips_links_into_absent_builds_and_study(tmp_path: Path) -> None:
+    write_bom(tmp_path, "alpha", make_row())
+    write(
+        tmp_path,
+        "README.md",
+        "# Demo\n\n[zeta](builds/zeta/GUIDE.md) [arm](builds/so-101/SO101-BUILD.md) "
+        "[study](study/NOTES.md#intro)\n\n[typo](builds/alpha/MISSING.md)\n",
+    )
+    report = relaxed(tmp_path)
+    assert report.stats["links_skipped"] == 3
+    assert "3 into absent directories skipped" in report.detail("link")
+    assert quoted(report.errors, "link") == {"builds/alpha/MISSING.md"}
+    assert quoted(vr.validate(tmp_path).errors, "link") == {
+        "builds/zeta/GUIDE.md",
+        "builds/so-101/SO101-BUILD.md",
+        "study/NOTES.md#intro",
+        "builds/alpha/MISSING.md",
+    }
+
+
+@pytest.mark.parametrize(
+    ("heading", "slug"),
+    [
+        ("Wiring and power", "wiring-and-power"),
+        ("Step 3: flash the `ESP32-S3`", "step-3-flash-the-esp32-s3"),
+        ("SO-101 (leader + follower)", "so-101-leader--follower"),
+        ("**Bold** and _emphasis_", "bold-and-emphasis"),
+        ("[Linked](https://example.com) heading", "linked-heading"),
+        ("snake_case_name stays", "snake_case_name-stays"),
+    ],
+)
+def test_github_slug(heading: str, slug: str) -> None:
+    assert vr.github_slug(heading) == slug
+
+
+def test_markdown_anchors_number_duplicates_and_skip_code() -> None:
+    lines = (
+        "# Setup",
+        "## Setup",
+        "Parts list",
+        "----------",
+        "```",
+        "# not a heading",
+        "```",
+        '<a id="Wiring-Diagram"></a>',
+        "### Setup",
+    )
+    assert vr.markdown_anchors("\n".join(lines)) == {
+        "setup",
+        "setup-1",
+        "setup-2",
+        "parts-list",
+        "wiring-diagram",
+    }
+
+
+# leaks ----------------------------------------------------------------------------------
+
+
+def test_leak_needles() -> None:
+    assert vr.LEAK_NEEDLES == (USERS, HOME, FOLDERS)
+    assert vr.FILE_URL == FILE_URL
+
+
+@pytest.mark.parametrize(
+    ("line", "needle"),
+    [
+        ("see " + USERS + "someone/robot/README.md", USERS),
+        ("cd " + HOME + "pi/robot", HOME),
+        ("temp dir /private" + FOLDERS + "xy/T/", FOLDERS),
+        ("open " + FILE_URL + "tmp/page.html", FILE_URL),
+    ],
+)
+def test_leak_in_flags_local_paths(line: str, needle: str) -> None:
+    assert vr.leak_in(line) == needle
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "https://example.com" + HOME + "page",
+        "https://github.com/someone" + USERS + "file",
+        "~/robot/builds",
+        "builds/so-101/SO101-BUILD.md",
+        "/dev/ttyACM0 and /etc/udev/rules.d",
+    ],
+)
+def test_leak_in_ignores_web_urls_and_portable_paths(line: str) -> None:
+    assert vr.leak_in(line) is None
+
+
+def test_leaked_paths_fail_the_leak_check(tmp_path: Path) -> None:
+    write(tmp_path, "notes/setup.txt", "fine\nport: " + HOME + "pi/dev\n")
+    write(tmp_path, "notes/many.md", "".join(f"line {n}: {USERS}x/{n}\n" for n in range(25)))
+    (tmp_path / "notes" / "blob.bin").write_bytes(b"\0" + USERS.encode())
+    report = relaxed(tmp_path)
+    leaks = [issue for issue in report.errors if issue.check == "leak"]
+    assert ("notes/setup.txt", 2) in {(issue.path, issue.line) for issue in leaks}
+    many = [issue for issue in leaks if issue.path == "notes/many.md"]
+    assert len(many) == vr.MAX_LEAKS_PER_FILE + 1
+    assert many[0].message == "5 more line(s) with local paths"
+    assert all(issue.path != "notes/blob.bin" for issue in leaks)
+
+
+# html -----------------------------------------------------------------------------------
+
+PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Test page</title>
+<style>.bar { fill: url(#fade); }</style>
+</head>
+<body>
+<a href="https://example.com/">External links are fine</a>
+<a href="../README.md#demo">Back to the README</a>
+<label for="q">Search</label> <input id="q">
+<svg><defs><linearGradient id="fade"></linearGradient></defs><rect fill="url(#fade)"/></svg>
+<script type="application/json" id="data">{"builds": [{"guide": "README.md"}]}</script>
+<script>document.getElementById("q").focus();</script>
+EXTRA
+</body>
+</html>
+"""
+
+
+def page_report(root: Path, extra: str = "") -> vr.Report:
+    write(root, "README.md", "# Demo\n")
+    write(root, "docs/page.html", PAGE.replace("EXTRA", extra))
+    return relaxed(root)
+
+
+def test_self_contained_page_passes(tmp_path: Path) -> None:
+    report = page_report(tmp_path)
+    assert report.ok, report.render()
+    assert report.stats["html_files"] == 1
+
+
+@pytest.mark.parametrize(
+    ("extra", "fragment"),
+    [
+        (
+            '<script src="https://cdn.example.com/lib.js"></script>',
+            "<script src> loads 'https://cdn.example.com/lib.js' from the network",
+        ),
+        ('<img src="//cdn.example.com/x.png" alt="">', "loads '//cdn.example.com/x.png'"),
+        ('<link rel="stylesheet" href="https://cdn.example.com/x.css">', "<link href> loads"),
+        ('<a href="missing.html">Broken</a>', "broken link 'missing.html'"),
+        ('<a href="../README.md#nope">Bad anchor</a>', "broken anchor '../README.md#nope'"),
+        ('<a href="/README.md">Root-relative</a>', "'/README.md' is root-relative"),
+        ('<button aria-controls="nowhere">Toggle</button>', 'aria-controls="nowhere"> names'),
+        ('<svg><rect fill="url(#nogradient)"/></svg>', "references missing #nogradient"),
+        ('<div id="q"></div>', "duplicate id 'q' on 2 elements"),
+        ('<script type="application/json" id="x">{"a": 1,}</script>', "#x block is not valid JSON"),
+        (
+            '<script type="application/json" id="x">{"tool": "tools/missing.py"}</script>',
+            "broken link 'tools/missing.py'",
+        ),
+        ('<script>fetch("data.json").then((r) => r.json());</script>', "script calls 'fetch('"),
+        ('<script>import("./extra.js");</script>', "script calls 'import('"),
+        ("<style>@import url(theme.css);</style>", "CSS @import"),
+        (
+            '<div style="background: url(https://cdn.example.com/bg.png)"></div>',
+            "CSS url(https://cdn.example.com/bg.png) loads from the network",
+        ),
+    ],
+)
+def test_page_problems_fail_the_html_check(tmp_path: Path, extra: str, fragment: str) -> None:
+    report = page_report(tmp_path, extra)
+    assert report.status("html") == "FAIL"
+    assert fragment in messages(report, "html")
+
+
+# command line ---------------------------------------------------------------------------
+
+
+def run_tool(name: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(ROOT / "tools" / name), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+
+def test_validator_cli_exit_codes_and_json(tmp_path: Path) -> None:
+    write_bom(tmp_path, "alpha", make_row())
+    passed = run_tool("validate_repo.py", "--root", str(tmp_path), "--allow-empty-builds")
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+    assert passed.stdout.rstrip().splitlines()[-1].startswith("PASS:")
+
+    strict = run_tool("validate_repo.py", "--root", str(tmp_path))
+    assert strict.returncode == 1
+    assert "catalog build SO-101 leader + follower arms is missing" in strict.stdout
+
+    as_json = run_tool("validate_repo.py", "--root", str(tmp_path), "--allow-empty-builds", "--json")
+    data = json.loads(as_json.stdout)
+    assert (data["ok"], data["mode"], data["errors"]) == (True, "allow-empty-builds", 0)
+    assert list(data["checks"]) == list(vr.CHECKS)
+
+    write_bom(tmp_path, "alpha", make_row(qty="3"))
+    failed = run_tool("validate_repo.py", "--root", str(tmp_path), "--allow-empty-builds")
+    assert failed.returncode == 1
+    assert failed.stdout.rstrip().splitlines()[-1].startswith("FAIL: 1 error(s)")
+
+
+def test_planner_and_sync_run_as_scripts(tmp_path: Path) -> None:
+    two_builds(tmp_path)
+    plan = run_tool("order_planner.py", "--root", str(tmp_path), "--deadline", "2026-12-17")
+    assert plan.returncode == 0, plan.stderr
+    assert "Wave 1: Long lead, 14+ days: order first" in plan.stdout
+
+    unknown = run_tool("order_planner.py", "--root", str(tmp_path), "--builds", "zzz")
+    assert unknown.returncode == 2
+    assert "unknown build 'zzz' (known: alpha, beta)" in unknown.stderr
+
+    stale = run_tool("sync_docs.py", "--root", str(tmp_path), "--check")
+    assert stale.returncode == 1
+    assert "README.md" in stale.stderr
+
+
+# order planner --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("lead", "wave"), [(21, 1), (14, 1), (13, 2), (1, 2), (0, 3)])
+def test_wave_for(lead: int, wave: int) -> None:
+    assert op.wave_for(lead) == wave
+
+
+@pytest.mark.parametrize(
+    ("vendor", "primary"),
+    [
+        ("US Retail (eSUN / Hatchbox)", "US Retail"),
+        ("Seeed Studio / Waveshare", "Seeed Studio"),
+        ("", "Unspecified vendor"),
+    ],
+)
+def test_primary_vendor(vendor: str, primary: str) -> None:
+    assert op.primary_vendor(vendor) == primary
+
+
+@pytest.mark.parametrize(
+    ("columns", "key"),
+    [
+        ({"item": "Feetech STS3215 servo", "part_number": "STS3215-C001"}, "STS3215-C001"),
+        ({"item": "Feetech STS3215 servo", "part_number": "STS3215 C047 12V"}, "STS3215-C047"),
+        ({"item": "Waveshare ST3215 servo 12 V", "part_number": "ST3215"}, "STS3215@12V"),
+        (
+            {"item": "MG996R metal-gear servo", "part_number": "", "category": "Actuators"},
+            "MG996R",
+        ),
+        ({"item": "Driver board", "part_number": "BOARD-1 (rev B)"}, "BOARD1"),
+        ({"item": "M3 x 8 screws", "part_number": ""}, "ITEM:M3X8SCREWS"),
+    ],
+)
+def test_cart_key(tmp_path: Path, columns: dict[str, str], key: str) -> None:
+    rows, issues = parse(tmp_path, bom_text(make_row(trap_warning="checked", **columns)))
+    assert issues == []
+    assert op.cart_key(rows[0]) == key
+
+
+def test_same_servo_variant_merges_across_builds_and_c047_stays_apart(tmp_path: Path) -> None:
+    plan = op.build_plan(two_builds(tmp_path), today=TODAY)
+    lines = {line.key: line for line in plan.cart}
+    c001 = lines["STS3215-C001"]
+    assert (c001.qty, c001.total, c001.builds) == (Decimal(8), Decimal("111.12"), ["alpha", "beta"])
+    assert (c001.wave, c001.high_risk) == (1, ("STS3215",))
+    assert lines["STS3215-C047"].builds == ["beta"]
+    assert lines["ITEM:M3X8SCREWS"].wave == 3
+
+
+def test_plan_totals_count_reused_parts_once(tmp_path: Path) -> None:
+    plan = op.build_plan(two_builds(tmp_path), today=TODAY)
+    assert plan.listed == Decimal("154.62")
+    assert plan.standalone("alpha") == Decimal("104.34")
+    assert plan.standalone("beta") == Decimal("62.28")
+    assert plan.standalone_total == Decimal("166.62")
+    assert plan.cash_out == Decimal("154.62")
+    assert plan.savings == Decimal("12.00")
+    [carry] = plan.carryovers
+    assert carry.match is not None
+    assert (carry.method, carry.match.id, carry.value, carry.covered) == (
+        "same part number",
+        "A02",
+        Decimal("12.00"),
+        True,
+    )
+    assert [len(plan.wave_lines(wave)) for wave in (1, 2, 3)] == [2, 2, 1]
+    assert [c.row.id for c in plan.reused()] == ["B03"]
+
+
+def test_shared_page_note_only_flags_lines_from_different_builds(tmp_path: Path) -> None:
+    index = "https://example.com/project-bom"
+    hub = "https://example.com/hub"
+    write_bom(
+        tmp_path,
+        "alpha",
+        make_row(id="A01", part_number="ROD-1", url=index),
+        make_row(id="A02", part_number="ROD-2", url=index),
+        make_row(id="A03", part_number="HUB-1", url=hub),
+    )
+    write_bom(tmp_path, "beta", make_row(id="B01", part_number="HUB-2", url=hub + "/"))
+    notes = op.build_plan(load(tmp_path), today=TODAY).notes
+    [note] = [note for note in notes if note.startswith("Same product page")]
+    assert "HUB1 (alpha)" in note
+    assert "HUB2 (beta)" in note
+    assert "ROD" not in note
+    assert note.endswith(", kept as separate lines: check whether one order covers both.")
+
+
+@pytest.mark.parametrize(
+    ("items", "joined"),
+    [([], ""), (["a"], "a"), (["a", "b"], "a and b"), (["a", "b", "c"], "a, b and c")],
+)
+def test_join_names(items: list[str], joined: str) -> None:
+    assert bs.join_names(items) == joined
+
+
+def test_planning_one_build_buys_the_parts_it_reuses(tmp_path: Path) -> None:
+    plan = op.build_plan(two_builds(tmp_path), selected=["beta"], today=TODAY)
+    [carry] = plan.carryovers
+    assert not carry.covered
+    assert [(line.key, line.total) for line in plan.cart if line.kind == "carry"] == [
+        ("BOARD1", Decimal("12.00"))
+    ]
+    assert plan.cash_out == plan.standalone_total == Decimal("62.28")
+    assert plan.savings == 0
+
+
+SOURCE_ROWS = (
+    make_row(
+        id="A01",
+        item="Servo driver board",
+        part_number="BOARD-1",
+        qty="1",
+        unit_usd="12.00",
+        line_usd="12.00",
+        url="https://example.com/board",
+    ),
+    make_row(
+        id="A02",
+        category="Power",
+        item="5 V 4 A power supply",
+        part_number="PSU-5V4A",
+        qty="1",
+        unit_usd="9.00",
+        line_usd="9.00",
+        url="https://example.com/psu",
+    ),
+    make_row(
+        id="A03",
+        category="Fasteners",
+        item="M3 screw assortment",
+        part_number="M3-KIT",
+        qty="1",
+        unit_usd="7.00",
+        line_usd="7.00",
+        url="https://example.com/m3",
+    ),
+    make_row(
+        id="A04",
+        category="Fasteners",
+        item="M2 screw assortment",
+        part_number="M2-KIT",
+        qty="1",
+        unit_usd="6.00",
+        line_usd="6.00",
+        url="https://example.com/m2",
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("columns", "method", "matched", "value"),
+    [
+        ({"part_number": "BOARD-1 (spare)", "qty": "2"}, "same part number", "A01", "24.00"),
+        ({"part_number": "", "url": "https://EXAMPLE.com/psu/"}, "same URL", "A02", "9.00"),
+        ({"part_number": "", "url": "", "item": "Alpha arm, whole"}, "whole build", None, "34.00"),
+        (
+            {"part_number": "", "url": "", "item": "Bench supply", "category": "Power"},
+            "same category",
+            "A02",
+            "9.00",
+        ),
+        (
+            {"part_number": "", "url": "", "item": "M3 screw assortment leftovers"},
+            "similar name",
+            "A03",
+            "7.00",
+        ),
+        (
+            {"part_number": "", "url": "", "item": "Mystery widget", "category": "Misc"},
+            "no match",
+            None,
+            "0.00",
+        ),
+    ],
+)
+def test_match_carryover(
+    tmp_path: Path, columns: dict[str, str], method: str, matched: str | None, value: str
+) -> None:
+    write_bom(tmp_path, "alpha", *SOURCE_ROWS)
+    write_bom(tmp_path, "beta", make_row(**(CARRY | {"category": "Hardware"} | columns)))
+    alpha, beta = load(tmp_path)
+    found, hit, worth = op.match_carryover(beta.rows[0], alpha)
+    assert found == method
+    assert (hit.id if hit else None) == matched
+    assert worth == Decimal(value)
+
+
+def test_whole_build_carry_over_covers_the_other_reused_parts(tmp_path: Path) -> None:
+    write_bom(tmp_path, "alpha", *SOURCE_ROWS)
+    write_bom(
+        tmp_path,
+        "beta",
+        make_row(**(CARRY | {"part_number": "", "url": "", "item": "Alpha arm, whole"})),
+        make_row(**(CARRY | {"id": "B02", "part_number": "BOARD-1"})),
+        make_row(id="B03", item="Gripper tips", part_number="TIP-1", qty="1", unit_usd="3.00",
+                 line_usd="3.00"),
+    )
+    plan = op.build_plan(load(tmp_path), selected=["beta"], today=TODAY)
+    carry = {c.row.id: c for c in plan.carryovers}
+    assert (carry["B01"].method, carry["B01"].covered) == ("whole build", False)
+    assert carry["B02"].covered
+    assert [line.key for line in plan.cart if line.kind == "carry"] == ["build:alpha"]
+    assert plan.cash_out == Decimal("37.00")
+
+
+@pytest.mark.parametrize(
+    ("lead", "arrival"),
+    [
+        (0, "on time"),
+        (9, "on time"),
+        (10, "late, in break"),
+        (34, "late, in break"),
+        (35, "misses break"),
+    ],
+)
+def test_arrival_against_the_winter_break(lead: int, arrival: str) -> None:
+    plan = op.build_plan([], today=TODAY)
+    assert plan.arrival(lead) == arrival
+    assert plan.order_by(21) == date(2026, 11, 26)
+
+
+def test_planner_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    two_builds(tmp_path)
+    assert op.main(["--root", str(tmp_path), "--today", "2026-12-08", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["totals"] == {
+        "listed_usd": "154.62",
+        "standalone_usd": "166.62",
+        "cash_out_usd": "154.62",
+        "savings_usd": "12.00",
+    }
+    first = data["waves"][0]
+    assert (first["lines"], first["usd"], first["order_by"]) == (2, "129.62", "2026-11-26")
+    assert {item["arrival"] for item in first["items"]} == {"late, in break"}
+    assert data["waves"][2]["reused"] == 1
+    assert data["carryovers"][0]["matched_id"] == "A02"
+    assert data["bom_errors"] == []
+
+
+def test_planner_text_for_one_build(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    two_builds(tmp_path)
+    assert op.main(["--root", str(tmp_path), "--today", "2026-12-08", "--builds", "beta"]) == 0
+    assert capsys.readouterr().out.startswith("Order plan for 1 build(s): beta")
+
+
+def test_dashboard_payload_lists_dependencies_and_traps(tmp_path: Path) -> None:
+    payload = op.dashboard_payload(two_builds(tmp_path))
+    builds = {entry["slug"]: entry for entry in payload["builds"]}
+    assert builds["beta"]["depends_on"] == ["alpha"]
+    assert builds["beta"]["standalone_usd"] == "62.28"
+    assert {(trap["build"], trap["id"]) for trap in payload["traps"]} == {
+        ("alpha", "A01"),
+        ("beta", "B01"),
+        ("beta", "B02"),
+    }
+    assert (payload["deadline"], payload["window_end"]) == ("2026-12-17", "2027-01-11")
+
+
+# generated docs -------------------------------------------------------------------------
+
+README_STUB = f"# Demo\n\nIntro.\n\n{sync_docs.README_START}\n{sync_docs.README_END}\n\nFooter.\n"
+DASHBOARD_STUB = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Dashboard</title></head>
+<body>
+<script type="application/json" id="bom-data">{}</script>
+</body>
+</html>
+"""
+
+
+def test_readme_block_round_trips(tmp_path: Path) -> None:
+    builds = two_builds(tmp_path)
+    once = sync_docs.update_readme(README_STUB, builds)
+    assert sync_docs.update_readme(once, builds) == once
+    assert once.startswith("# Demo\n\nIntro.\n\n" + sync_docs.README_START)
+    assert once.endswith(sync_docs.README_END + "\n\nFooter.\n")
+    assert "| **All builds** | | **$154.62** | $166.62 | | 21 days | | | |" in once
+    assert (
+        "Ordered together, the 2 builds cost **$154.62**. Bought one at a time they would "
+        "cost $166.62, because beta reuses parts from alpha; sharing saves $12.00."
+    ) in once
+    with pytest.raises(ValueError, match="missing the generated-matrix markers"):
+        sync_docs.update_readme("# Demo\n", builds)
+
+
+def test_dashboard_json_is_escaped_and_round_trips(tmp_path: Path) -> None:
+    builds = two_builds(tmp_path)
+    block = sync_docs.dashboard_json(builds)
+    assert not set(block) & set("<>&*")
+    assert json.loads(block) == op.dashboard_payload(builds)
+    once = sync_docs.update_dashboard(DASHBOARD_STUB, builds)
+    assert sync_docs.update_dashboard(once, builds) == once
+    with pytest.raises(ValueError, match="bom-data"):
+        sync_docs.update_dashboard("<p>no data block</p>", builds)
+
+
+def test_priced_skips_builds_without_a_bom(tmp_path: Path) -> None:
+    write_bom(tmp_path, "alpha", make_row())
+    (tmp_path / "builds" / "beta").mkdir()
+    builds, _ = bs.load_builds(tmp_path)
+    assert [build.slug for build in builds] == ["alpha", "beta"]
+    assert [build.slug for build in sync_docs.priced(builds)] == ["alpha"]
+
+
+def test_sync_reports_missing_stale_and_fresh_files(tmp_path: Path) -> None:
+    builds = two_builds(tmp_path)
+    assert sync_docs.readme_problem(tmp_path, builds) == "file is missing; it must hold the build matrix"
+    write(tmp_path, "README.md", "# Demo\n")
+    assert "missing the generated-matrix markers" in str(sync_docs.readme_problem(tmp_path, builds))
+    write(tmp_path, "README.md", README_STUB)
+    write(tmp_path, "docs/dashboard.html", DASHBOARD_STUB)
+    stale = "is out of date; run python3 tools/sync_docs.py"
+    assert sync_docs.readme_problem(tmp_path, builds) == "the build matrix " + stale
+    assert sync_docs.dashboard_problem(tmp_path, builds) == "the bom-data block " + stale
+    assert sync_docs.main(["--root", str(tmp_path), "--check"]) == 1
+    assert sync_docs.main(["--root", str(tmp_path)]) == 0
+    assert sync_docs.readme_problem(tmp_path, builds) is None
+    assert sync_docs.dashboard_problem(tmp_path, builds) is None
+    assert sync_docs.main(["--root", str(tmp_path), "--check"]) == 0
+
+
+def test_sync_refuses_to_publish_broken_boms(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_bom(tmp_path, "alpha", make_row(qty="3"))
+    write(tmp_path, "README.md", README_STUB)
+    assert sync_docs.main(["--root", str(tmp_path)]) == 1
+    assert "before syncing" in capsys.readouterr().err
+    assert (tmp_path / "README.md").read_text(encoding="utf-8") == README_STUB
+
+
+def catalog_repo(root: Path) -> None:
+    """Every catalog build with a guide, a tool and a one-line BOM. AmazingHand reuses
+    the SO-101 driver board, so the repo lists $132.00 and costs $144.00 bought apart."""
+    for info in bs.CATALOG:
+        write(root, info.guide, f"# {info.name}\n")
+        write(root, info.tool, "print('demo')\n")
+        code = info.slug[:2].upper()
+        frame = make_row(
+            id=f"{code}01",
+            item=f"{info.short} frame parts",
+            part_number=f"FRAME-{code}",
+            qty="1",
+            unit_usd="20.00",
+            line_usd="20.00",
+        )
+        extra = []
+        if info.slug == "so-101":
+            extra = [make_row(id="SO02", item="Servo driver board", part_number="BOARD-1",
+                              qty="1", unit_usd="12.00", line_usd="12.00")]
+        elif info.slug == "amazinghand":
+            extra = [make_row(**(CARRY | {"id": "AM02", "status": "reused_from_so-101",
+                                          "item": "Servo driver board", "part_number": "BOARD-1"}))]
+        write_bom(root, info.slug, frame, *extra)
+    write(root, "README.md", README_STUB)
+    write(root, "docs/dashboard.html", DASHBOARD_STUB)
+
+
+def test_full_catalog_repo_passes_strict_once_synced(tmp_path: Path) -> None:
+    catalog_repo(tmp_path)
+    assert vr.validate(tmp_path).status("sync") == "FAIL"
+    assert sync_docs.main(["--root", str(tmp_path)]) == 0
+
+    report = vr.validate(tmp_path)
+    assert report.ok, report.render()
+    assert report.status("sync") == "ok"
+    assert report.totals() == {
+        "listed_usd": "132.00",
+        "standalone_usd": "144.00",
+        "cash_out_usd": "132.00",
+        "savings_usd": "12.00",
+    }
+    readme = (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert "because AmazingHand reuses parts from SO-101; sharing saves $12.00." in readme
+    for info in bs.CATALOG:
+        assert f"]({info.guide})" in readme
+        assert f"]({info.tool})" in readme
+
+
+def test_full_catalog_repo_flags_docs_that_drift_from_the_boms(tmp_path: Path) -> None:
+    catalog_repo(tmp_path)
+    assert sync_docs.main(["--root", str(tmp_path)]) == 0
+    write_bom(tmp_path, "stringman", make_row(id="ST01", qty="1", unit_usd="25.00", line_usd="25.00"))
+    report = vr.validate(tmp_path)
+    assert report.status("sync") == "FAIL"
+    assert {issue.path for issue in report.errors} == {"README.md", "docs/dashboard.html"}
+
+    write_bom(tmp_path, "stringman", make_row(qty="3"))
+    blocked = vr.validate(tmp_path)
+    assert blocked.status("sync") == "skip"
+    assert blocked.detail("sync") == "skipped while a build has BOM errors or no bom.csv"
+
+
+# live checks on this checkout -----------------------------------------------------------
+
+
+def test_live_repo_passes_allow_empty_validation() -> None:
+    report = relaxed(ROOT)
+    assert report.ok, report.render()
+
+
+def test_live_repo_passes_strict_validation_once_every_build_is_merged() -> None:
+    absent = [info.slug for info in bs.CATALOG if not (ROOT / "builds" / info.slug).is_dir()]
+    if absent:
+        pytest.skip("partial checkout without builds/" + ", builds/".join(absent))
+    report = vr.validate(ROOT)
+    assert report.ok, report.render()
+
+
+def test_live_order_plan(capsys: pytest.CaptureFixture[str]) -> None:
+    assert op.main(["--today", "2026-12-08", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert (data["deadline"], data["window_end"]) == ("2026-12-17", "2027-01-11")
+    assert len(data["waves"]) == 3
+    assert data["bom_errors"] == []
+
+
+def test_live_dashboard_data_parses_and_page_has_no_comment_openers() -> None:
+    text = (ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+    pattern = r'<script type="application/json" id="([^"]+)">(.*?)</script>'
+    blocks = dict(re.findall(pattern, text, re.DOTALL))
+    assert {"bom-data", "portfolio-data"} <= set(blocks)
+    for body in blocks.values():
+        json.loads(body)
+    assert "/" + "*" not in text
+
+
+def test_live_readme_links_every_guide_and_tool() -> None:
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert sync_docs.README_START in text
+    assert sync_docs.README_END in text
+    for info in bs.CATALOG:
+        assert f"]({info.guide})" in text, info.guide
+        assert f"]({info.tool})" in text, info.tool
+    for rel in (
+        "ROADMAP.md",
+        "docs/dashboard.html",
+        "tools/validate_repo.py",
+        "tools/order_planner.py",
+        "tools/sync_docs.py",
+    ):
+        assert f"]({rel})" in text, rel
+
+
+def test_live_roadmap_names_every_build_in_sequence() -> None:
+    text = (ROOT / "ROADMAP.md").read_text(encoding="utf-8")
+    for name in ("SO-101", "Stringman", "AmazingHand", "XLeRobot", "Rocky", "Hexapods", "TK1"):
+        assert name in text, name
+
+
+def test_live_license_and_ci_workflow() -> None:
+    license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert license_text.startswith("MIT License")
+    assert "Copyright (c) 2026 Tarushv Kosgi" in license_text
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    for needle in (
+        "push:",
+        "pull_request:",
+        "contents: read",
+        "ruff check .",
+        "pytest",
+        "python3 tools/validate_repo.py",
+    ):
+        assert needle in ci, needle
+    actions = re.findall(r"uses:\s*(\S+)", ci)
+    assert actions
+    for action in actions:
+        assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", action), action
