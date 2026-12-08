@@ -277,9 +277,13 @@ class CartLine:
         if len(counts) == 1:
             only = next(iter(counts))
             return bs.STATUS_LABELS.get(only, only)
-        return ", ".join(
+        parts = [
             f"{counts[st]} {label}" for st, label in bs.STATUS_LABELS.items() if counts[st]
-        )
+        ]
+        for st, count in counts.items():
+            if st not in bs.STATUS_LABELS:
+                parts.append(f"{count} {st}")
+        return ", ".join(parts)
 
     def add(self, row: bs.BomRow) -> None:
         self.qty += row.qty
@@ -478,12 +482,19 @@ def build_plan(
                     sum((r.line_usd for r in remaining_rows), bs.ZERO) * c.row.qty
                 )
                 lead = max(r.lead for r in remaining_rows)
+                if len(remaining_rows) < len(source.purchases):
+                    item = f"{source.name}, remaining ({len(remaining_rows)}/{len(source.purchases)} rows)"
+                    status = bs.summarize_statuses(remaining_rows)
+                else:
+                    item = f"{source.name}, whole build"
+                    status = source.status_summary()
             else:
                 carry_value = c.value
                 lead = source.max_lead
-            key, item = f"build:{source.slug}", f"{source.name}, whole build"
+                item = f"{source.name}, whole build"
+                status = source.status_summary()
+            key = f"build:{source.slug}"
             vendor, url, part, category = f"see builds/{source.slug}/bom.csv", "", "", "build"
-            status = source.status_summary()
         else:
             hit = c.match
             carry_value = c.value

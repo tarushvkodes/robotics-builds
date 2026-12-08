@@ -407,6 +407,13 @@ def validate_supply_voltage(voltage_v: float) -> float:
     return v
 
 
+def _safe_int_str(value: int) -> str:
+    """Format arbitrary-size ints safely without hitting Python's 4300-digit int-to-str limit."""
+    if value.bit_length() > 64:
+        return f"<int({value.bit_length()} bits)>"
+    return str(value)
+
+
 def allocate_hand_ids(
     side: HandSide,
     start_id: int | None = None,
@@ -426,7 +433,8 @@ def allocate_hand_ids(
     end_id = base + SERVOS_PER_HAND - 1
     if base < 1 or end_id > SCS_MAX_SERVO_ID:
         raise ValueError(
-            f"Hand ID range {base}..{end_id} is outside valid Feetech bus IDs 1..{SCS_MAX_SERVO_ID}."
+            f"Hand ID range {_safe_int_str(base)}..{_safe_int_str(end_id)} is outside valid "
+            f"Feetech bus IDs 1..{SCS_MAX_SERVO_ID}."
         )
     allocation: dict[FingerName, tuple[int, int]] = {}
     for idx, finger in enumerate(FINGER_NAMES):
@@ -453,7 +461,7 @@ def validate_bus_topology(
         arm_id = _require_int("arm_sts_id", sid)
         if not (0 <= arm_id <= SCS_MAX_SERVO_ID):
             raise ValueError(
-                f"arm_sts_id {arm_id} is outside valid Feetech bus ID range 0..{SCS_MAX_SERVO_ID}."
+                f"arm_sts_id {_safe_int_str(arm_id)} is outside valid Feetech bus ID range 0..{SCS_MAX_SERVO_ID}."
             )
         if arm_id in seen_arm_ids:
             raise ValueError(f"Duplicate arm_sts_id {arm_id} in arm_sts_ids.")

@@ -302,14 +302,21 @@ class Build:
         )
 
     def status_summary(self) -> str:
-        counts = Counter(row.status for row in self.purchases)
-        if not counts:
-            return "no purchase lines"
-        if set(counts) == {"not_ordered"}:
-            return "not yet ordered"
-        return ", ".join(
-            f"{counts[status]} {label}" for status, label in STATUS_LABELS.items() if counts[status]
-        )
+        return summarize_statuses(self.purchases)
+
+
+def summarize_statuses(rows: Sequence[BomRow]) -> str:
+    """Summarize BOM row statuses consistently across full or filtered row sets."""
+    counts = Counter(row.status for row in rows)
+    if not counts:
+        return "no purchase lines"
+    if set(counts) == {"not_ordered"}:
+        return "not yet ordered"
+    parts = [f"{counts[status]} {label}" for status, label in STATUS_LABELS.items() if counts[status]]
+    for status, count in counts.items():
+        if status not in STATUS_LABELS:
+            parts.append(f"{count} {status}")
+    return ", ".join(parts)
 
 
 def compact(text: str) -> str:

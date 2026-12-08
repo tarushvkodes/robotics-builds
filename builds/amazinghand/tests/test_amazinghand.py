@@ -947,4 +947,13 @@ def test_r5_hand_bus_voltage_mismatch_overflow_hints_unused_ids_and_r4_8_mutants
     assert res_pose.any_clamped is True
     assert res_pose.finger_poses["index"].flex_deg == pytest.approx(95.0)
 
+    # CARBON-R4-5: 5000-digit start_id / arm_sts_id must raise clean ValueError (not 4300-digit str error)
+    with pytest.raises(ValueError, match="outside valid Feetech bus IDs"):
+        allocate_hand_ids("right", start_id=10**5000)
+    with pytest.raises(ValueError, match="outside valid Feetech bus ID range"):
+        validate_bus_topology(
+            [HandConfig(side="right", start_id=1)],
+            arm_sts_ids=[10**5000],
+        )
+
 

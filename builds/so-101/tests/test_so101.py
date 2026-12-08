@@ -1801,4 +1801,37 @@ def test_r5_setup_script_zsh_and_failglob_plus_r4_8_mutants(tmp_path: Path) -> N
     assert any(i.code == "MISCATEGORIZED_ROW" for i in rep_m13.issues), rep_m13.issues
 
 
+def test_r5_carbon_passive_splitter_zero_psu_and_usbc_pd_cable(tmp_path: Path) -> None:
+    # CARBON-R4-2: passive 5V 5A barrel splitter under category="power" must NOT count as a 5V PSU
+    rows_no_psu = _load_repo_bom_rows()
+    for row in rows_no_psu:
+        if row[1] == "power":
+            row[2] = "DC Barrel Splitter Cable 5V 5A (5.5x2.1mm Y-cord)"
+            row[3] = "CABLE-5V-5A"
+    rep_no_psu = vs.validate_bom_csv(_write_bom_csv(tmp_path / "no_psu.csv", rows_no_psu))
+    assert not rep_no_psu.ok
+    assert rep_no_psu.summary["power_supplies_5v"] == 0
+    assert any(i.code == "MISSING_POWER_SUPPLY" for i in rep_no_psu.issues), (
+        rep_no_psu.issues
+    )
+
+    # CARBON-R4-2: 20V 5A 100W PD-rated USB-C data cable under category="wiring" must PASS cleanly
+    rows_pd = _load_repo_bom_rows()
+    for row in rows_pd:
+        if row[0] == "SO101-WIR-01":
+            row[2] = "USB-C Data Cable (1 m, 20V 5A 100W PD rated, data-capable)"
+    rep_pd = vs.validate_bom_csv(_write_bom_csv(tmp_path / "pd_cable.csv", rows_pd))
+    assert rep_pd.ok, rep_pd.issues
+
+    # Guard: a USB-C PD wall charger under wiring MUST still fail as a wrong-voltage miscategorized PSU
+    rows_charger = _load_repo_bom_rows()
+    for row in rows_charger:
+        if row[0] == "SO101-WIR-01":
+            row[2] = "USB-C PD 20V 5A 100W Wall Charger"
+    rep_charger = vs.validate_bom_csv(_write_bom_csv(tmp_path / "pd_charger.csv", rows_charger))
+    assert not rep_charger.ok
+    codes = {i.code for i in rep_charger.issues}
+    assert "MISCATEGORIZED_ROW" in codes and "WRONG_PSU_VOLTAGE" in codes, codes
+
+
 

@@ -1883,4 +1883,48 @@ def test_r5_order_planner_carry_vendor_and_oneshot_iterator(
     assert plan_iter.savings == plan_list.savings == Decimal("0.00")
 
 
+def test_r5_carbon_remaining_whole_build_carry_status_and_composite_cartline(
+    tmp_path: Path,
+) -> None:
+    # CARBON-R4-6: partial-receipt whole-build carryover under --remaining must report ONLY remaining rows
+    rem_root = tmp_path / "rem_carry"
+    write_bom(
+        rem_root,
+        "alpha",
+        make_row(id="A01", part_number="P1", qty="1", unit_usd="20.00", line_usd="20.00", status="received"),
+        make_row(id="A02", part_number="P2", qty="1", unit_usd="30.00", line_usd="30.00", status="received"),
+        make_row(id="A03", part_number="P3", qty="1", unit_usd="15.00", line_usd="15.00", status="not_ordered"),
+        make_row(id="A04", part_number="P4", qty="1", unit_usd="25.00", line_usd="25.00", status="not_ordered"),
+    )
+    write_bom(
+        rem_root,
+        "beta",
+        make_row(**(CARRY | {"part_number": "", "url": "", "item": "Alpha kit, whole build"})),
+        make_row(id="B02", part_number="B-PART", qty="1", unit_usd="10.00", line_usd="10.00", status="not_ordered"),
+    )
+    plan = op.build_plan(load(rem_root), selected=["beta"], today=TODAY, remaining_only=True)
+    carry_line = next(line for line in plan.cart if line.key == "build:alpha")
+    assert carry_line.total == Decimal("40.00")
+    assert "remaining (2/4 rows)" in carry_line.item
+    assert "whole build" not in carry_line.item
+    assert carry_line.status_summary == "not yet ordered"
+    assert "received" not in carry_line.status_summary
+
+    # CARBON-R4-6: CartLine.status_summary must NOT drop custom/composite status strings when merging
+    merged = op.CartLine(
+        key="build:alpha",
+        kind="carry",
+        item="Alpha",
+        part_number="",
+        category="build",
+        url="",
+        lead=3,
+        qty=Decimal(1),
+        total=Decimal("40.00"),
+        statuses=[("beta", "B01", "not_ordered"), ("gamma", "G01", "2 not ordered, 1 shipped")],
+    )
+    summary = merged.status_summary
+    assert "1 not ordered" in summary and "1 2 not ordered, 1 shipped" in summary, summary
+
+
 

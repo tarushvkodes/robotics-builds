@@ -142,6 +142,22 @@ _DRIVER_BOARD_PHRASES = (
 )
 _DRIVER_BOARD_EXCLUDE = ("cable", "wire", "harness", "extension", "hub", "splitter", "cord")
 _PSU_BARE_VOLT_EXCLUDE = ("cable", "wire", "cord", "webcam", "camera")
+_PSU_PASSIVE_ACCESSORY_EXCLUDE = (
+    "usb-c",
+    "usb c",
+    "data cable",
+    "splitter",
+    "y-cable",
+    "y-cord",
+    "extension cord",
+    "extension cable",
+    "pigtail",
+    "wire harness",
+    "wiring harness",
+    "fuse",
+    "inline switch",
+    "multimeter",
+)
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -1156,6 +1172,15 @@ def _is_servo_row(item: str, part_number: str) -> bool:
     return bool(re.search(r"\bservos?\b", low))
 
 
+def _is_passive_wiring_accessory(item: str, part_number: str) -> bool:
+    """Detect passive cables/splitters/cords/fuses that are not active AC/DC power supplies."""
+    combined = f"{part_number} {item}".strip()
+    if _PSU_CONTENT_RE.search(combined):
+        return False
+    low = combined.lower()
+    return any(excl in low for excl in _PSU_PASSIVE_ACCESSORY_EXCLUDE)
+
+
 def _is_psu_row(item: str, part_number: str) -> bool:
     """Detect power-supply/brick rows by content regardless of BOM category."""
     if _is_driver_board_row(item, part_number) or _is_servo_row(item, part_number):
@@ -1163,6 +1188,8 @@ def _is_psu_row(item: str, part_number: str) -> bool:
     combined = f"{part_number} {item}".strip()
     if _PSU_CONTENT_RE.search(combined):
         return True
+    if _is_passive_wiring_accessory(item, part_number):
+        return False
     clean = _strip_ac_mains_voltages(_strip_negated_voltages(combined))
     if _VOLT_RE.search(clean) and _AMP_RE.search(clean):
         return True
@@ -1304,6 +1331,9 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                             ),
                         )
             elif category == "power" or _is_psu_row(item, part_number):
+                is_passive_power_acc = (
+                    category == "power" and _is_passive_wiring_accessory(item, part_number)
+                )
                 if category != "power":
                     _add_issue(
                         bom_issues,
@@ -1319,6 +1349,22 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                 volts_found = [float(v) for v in _VOLT_RE.findall(clean_power)]
                 amps_found = [float(a) for a in _AMP_RE.findall(clean_power)]
                 row_bad = False
+                if is_passive_power_acc:
+                    if any(not math.isclose(v, 5.0, abs_tol=0.25) for v in volts_found):
+                        row_bad = True
+                        _add_issue(
+                            bom_issues,
+                            "ERROR",
+                            "WRONG_PSU_VOLTAGE",
+                            row_loc,
+                            (
+                                f"Power accessory row {row_id!r} specifies non-5 V rating {volts_found} V; "
+                                "SO-101 requires 5 V DC (never 12 V or 24 V)."
+                            ),
+                        )
+                    if row_bad:
+                        seen_bad_psu = True
+                    continue
                 if not volts_found:
                     row_bad = True
                     _add_issue(
@@ -1381,9 +1427,15 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                         row_loc,
                         f"Forbidden 12 V C047 token found on row {row_id!r} ({category!r}).",
                     )
+                low_other = combined_other.lower()
+                is_usb_data_cable = (
+                    category == "wiring"
+                    and _is_passive_wiring_accessory(item, part_number)
+                    and ("usb-c" in low_other or "usb c" in low_other or "data cable" in low_other)
+                )
                 clean_other = _strip_ac_mains_voltages(_strip_negated_voltages(combined_other))
                 other_volts = [float(v) for v in _VOLT_RE.findall(clean_other)]
-                if any(
+                if not is_usb_data_cable and any(
                     not (
                         math.isclose(v, 5.0, abs_tol=0.25)
                         or math.isclose(v, 3.3, abs_tol=0.15)
