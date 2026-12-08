@@ -1,0 +1,699 @@
+#!/usr/bin/env python3
+"""Host-side voice intent router, expressive head simulator, and cost model for Rocky.
+
+Zero external runtime dependencies (Python 3.11+ stdlib only).
+Emits `rocky.head.v1` JSON frames for the ESP32-S3 head firmware (`firmware/rocky_eyes.h`)
+and models monthly operating costs for Casey G's ~$2.25/month cloud voice loop versus
+a $0.00/month fully local Whisper + Gemma + XTTS stack.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import asdict, dataclass
+from enum import Enum
+from typing import Any
+
+PAN_MIN_DEG = -60.0
+PAN_MAX_DEG = 60.0
+TILT_MIN_DEG = -25.0
+TILT_MAX_DEG = 35.0
+
+DEFAULT_LOOK_PAN_DEG = 45.0
+DEFAULT_LOOK_UP_DEG = 25.0
+DEFAULT_LOOK_DOWN_DEG = -20.0
+SLEEP_TILT_DEG = -20.0
+
+FRAME_SCHEMA = "rocky.head.v1"
+
+
+class EyeState(str, Enum):
+    """Mirror of `rocky::EyeState` in `firmware/rocky_eyes.h`."""
+
+    IDLE = "IDLE"
+    LISTENING = "LISTENING"
+    THINKING = "THINKING"
+    SPEAKING = "SPEAKING"
+    SLEEPING = "SLEEPING"
+    CURIOUS = "CURIOUS"
+
+
+class Intent(str, Enum):
+    """Supported Rocky voice intents plus safe unknown fallback."""
+
+    LOOK_LEFT = "look_left"
+    LOOK_RIGHT = "look_right"
+    LOOK_UP = "look_up"
+    LOOK_DOWN = "look_down"
+    CENTER = "center"
+    SLEEP = "go_to_sleep"
+    WAKE = "wake_up"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class ParsedIntent:
+    """Normalized voice intent and optional parsed angle magnitude."""
+
+    intent: Intent
+    raw_text: str
+    normalized_text: str
+    requested_angle_deg: float | None = None
+    confidence: float = 1.0
+
+
+@dataclass(frozen=True)
+class HeadFrame:
+    """Crisp JSON-serializable command frame emitted to the ESP32-S3 head."""
+
+    schema: str
+    intent: str
+    state: str
+    pan_deg: float
+    tilt_deg: float
+    pupil_x: float
+    pupil_y: float
+    eyelid_openness: float
+    blink: bool
+    spoken_reply: str
+    sleeping_gated: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-ready dictionary matching the `rocky.head.v1` schema."""
+        return asdict(self)
+
+    def to_esp32_json(self, *, indent: int | None = None) -> str:
+        """Serialize frame as compact or pretty JSON for serial/WebSocket transport."""
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=False)
+
+
+@dataclass(frozen=True)
+class CostProfile:
+    """Parametric pricing model for a voice-enabled desk companion."""
+
+    name: str
+    mode: str  # "cloud" or "local"
+    stt_usd_per_min: float
+    llm_input_usd_per_1m: float
+    llm_output_usd_per_1m: float
+    tts_usd_per_1m_chars: float
+    notes: str
+
+
+CLOUD_DEFAULT_PROFILE = CostProfile(
+    name="Casey-style Cloud Voice Loop (Whisper/4o-mini STT + compact LLM + cloud TTS)",
+    mode="cloud",
+    stt_usd_per_min=0.006,
+    llm_input_usd_per_1m=0.15,
+    llm_output_usd_per_1m=0.60,
+    tts_usd_per_1m_chars=15.00,
+    notes="TTS dominates (~71%); STT ~24%; compact LLM + sparse camera snaps <5%.",
+)
+
+LOCAL_DEFAULT_PROFILE = CostProfile(
+    name="Fully Local Stack (Whisper + Gemma + XTTS on Mac / RTX 3060 12 GB)",
+    mode="local",
+    stt_usd_per_min=0.0,
+    llm_input_usd_per_1m=0.0,
+    llm_output_usd_per_1m=0.0,
+    tts_usd_per_1m_chars=0.0,
+    notes="$0.00/mo API cost; requires local GPU or Apple Silicon host (~12 GB unified/VRAM).",
+)
+
+
+@dataclass(frozen=True)
+class MonthlyCostEstimate:
+    """Itemized monthly operating cost breakdown (USD)."""
+
+    profile_name: str
+    mode: str
+    interactions_per_day: float
+    days_per_month: int
+    monthly_interactions: float
+    stt_usd: float
+    llm_usd: float
+    vision_usd: float
+    tts_usd: float
+    total_usd: float
+    notes: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def clamp_pan(pan_deg: float) -> float:
+    """Clamp pan angle strictly to [-60, +60] degrees."""
+    return max(PAN_MIN_DEG, min(PAN_MAX_DEG, float(pan_deg)))
+
+
+def clamp_tilt(tilt_deg: float) -> float:
+    """Clamp tilt angle strictly to [-25, +35] degrees."""
+    return max(TILT_MIN_DEG, min(TILT_MAX_DEG, float(tilt_deg)))
+
+
+def _normalize_text(text: str) -> str:
+    lowered = text.strip().lower()
+    # Replace punctuation with spaces while preserving decimal numbers.
+    cleaned = re.sub(r"[^a-z0-9.\s]+", " ", lowered)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _extract_angle_deg(normalized: str) -> float | None:
+    match = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:deg|degs|degree|degrees)?\b", normalized)
+    if not match:
+        return None
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return None
+    return value if value >= 0.0 else None
+
+
+# Ordered intent patterns: explicit wake/sleep first so phrases like
+# "wake up and look centered" or "goodnight" resolve unambiguously.
+_INTENT_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
+    (
+        Intent.WAKE,
+        (
+            r"\bwake\s*up\b",
+            r"\bwake\b",
+            r"\bgood\s+morning\b",
+            r"\brise\s+and\s+shine\b",
+            r"\bopen\s+(?:your\s+)?eyes\b",
+            r"\bget\s+up\b",
+        ),
+    ),
+    (
+        Intent.SLEEP,
+        (
+            r"\bgo\s+to\s+sleep\b",
+            r"\bsleep(?:\s+mode)?\b",
+            r"\bgood\s*night\b",
+            r"\btake\s+a\s+nap\b",
+            r"\bnap\s+time\b",
+            r"\bshut\s+(?:your\s+)?eyes\b",
+            r"\bpower\s+down\b",
+            r"\bbed\s*time\b",
+        ),
+    ),
+    (
+        Intent.CENTER,
+        (
+            r"\bcenter(?:\s+(?:head|yourself|up))?\b",
+            r"\brecenter\b",
+            r"\blook\s+(?:straight|forward|ahead|at\s+me)\b",
+            r"\bface\s+(?:forward|front|me|straight)\b",
+            r"\breset\s+(?:head|pose|gaze)\b",
+            r"\bstraight\s+ahead\b",
+        ),
+    ),
+    (
+        Intent.LOOK_LEFT,
+        (
+            r"\b(?:look|turn|glance|pan|face|check)\b.*\bleft\b",
+            r"\bleft\s+(?:side|please|now)\b",
+            r"^left$",
+        ),
+    ),
+    (
+        Intent.LOOK_RIGHT,
+        (
+            r"\b(?:look|turn|glance|pan|face|check)\b.*\bright\b",
+            r"\bright\s+(?:side|please|now)\b",
+            r"^right$",
+        ),
+    ),
+    (
+        Intent.LOOK_UP,
+        (
+            r"\b(?:look|tilt|glance|point|face)\b.*\b(?:up|upward|upwards|ceiling|sky)\b",
+            r"^up$",
+        ),
+    ),
+    (
+        Intent.LOOK_DOWN,
+        (
+            r"\b(?:look|tilt|glance|point|face)\b.*\b(?:down|downward|downwards|desk|floor)\b",
+            r"^down$",
+        ),
+    ),
+)
+
+
+def parse_voice_intent(transcript: str) -> ParsedIntent:
+    """Parse a voice transcript into a canonical Rocky `Intent` with fuzzy matching."""
+    raw = transcript or ""
+    normalized = _normalize_text(raw)
+    if not normalized:
+        return ParsedIntent(
+            intent=Intent.UNKNOWN,
+            raw_text=raw,
+            normalized_text="",
+            requested_angle_deg=None,
+            confidence=0.0,
+        )
+
+    angle_deg = _extract_angle_deg(normalized)
+    for intent, patterns in _INTENT_PATTERNS:
+        for idx, pattern in enumerate(patterns):
+            if re.search(pattern, normalized):
+                confidence = 1.0 if idx == 0 else 0.85
+                return ParsedIntent(
+                    intent=intent,
+                    raw_text=raw,
+                    normalized_text=normalized,
+                    requested_angle_deg=angle_deg,
+                    confidence=confidence,
+                )
+
+    return ParsedIntent(
+        intent=Intent.UNKNOWN,
+        raw_text=raw,
+        normalized_text=normalized,
+        requested_angle_deg=None,
+        confidence=0.0,
+    )
+
+
+class RockyBrain:
+    """Stateful voice-command router and expressive head simulator for Rocky."""
+
+    def __init__(self, *, allow_wake_on_command: bool = False) -> None:
+        self.allow_wake_on_command = allow_wake_on_command
+        self.state: EyeState = EyeState.IDLE
+        self.pan_deg: float = 0.0
+        self.tilt_deg: float = 0.0
+        self.pupil_x: float = 0.0
+        self.pupil_y: float = 0.0
+        self.eyelid_openness: float = 1.0
+
+    def _pupil_from_pose(self, pan_deg: float, tilt_deg: float) -> tuple[float, float]:
+        px = max(-1.0, min(1.0, pan_deg / PAN_MAX_DEG))
+        tilt_span = TILT_MAX_DEG if tilt_deg >= 0.0 else abs(TILT_MIN_DEG)
+        py = max(-1.0, min(1.0, tilt_deg / tilt_span))
+        return round(px, 3), round(py, 3)
+
+    def on_wake_word(self) -> HeadFrame:
+        """Transition into attentive `LISTENING` state when wake word is heard."""
+        if self.state == EyeState.SLEEPING:
+            self.eyelid_openness = 0.0
+            return self._build_frame(
+                Intent.UNKNOWN,
+                spoken_reply="Still asleep — say 'wake up' to wake me.",
+                blink=False,
+                sleeping_gated=True,
+            )
+        self.state = EyeState.LISTENING
+        self.eyelid_openness = 1.0
+        return self._build_frame(Intent.UNKNOWN, spoken_reply="Listening.", blink=False)
+
+    def on_thinking(self) -> HeadFrame:
+        """Transition into `THINKING` state while STT/LLM runs."""
+        if self.state != EyeState.SLEEPING:
+            self.state = EyeState.THINKING
+            self.eyelid_openness = 0.78
+        return self._build_frame(Intent.UNKNOWN, spoken_reply="Thinking...", blink=False)
+
+    def _build_frame(
+        self,
+        intent: Intent,
+        *,
+        spoken_reply: str,
+        blink: bool = False,
+        sleeping_gated: bool = False,
+    ) -> HeadFrame:
+        return HeadFrame(
+            schema=FRAME_SCHEMA,
+            intent=intent.value,
+            state=self.state.value,
+            pan_deg=round(clamp_pan(self.pan_deg), 2),
+            tilt_deg=round(clamp_tilt(self.tilt_deg), 2),
+            pupil_x=round(max(-1.0, min(1.0, self.pupil_x)), 3),
+            pupil_y=round(max(-1.0, min(1.0, self.pupil_y)), 3),
+            eyelid_openness=round(max(0.0, min(1.0, self.eyelid_openness)), 3),
+            blink=blink,
+            spoken_reply=spoken_reply,
+            sleeping_gated=sleeping_gated,
+        )
+
+    def handle_command(self, transcript: str) -> HeadFrame:
+        """Route a voice command, update Rocky's pose/eyes, and return an ESP32 frame."""
+        parsed = parse_voice_intent(transcript)
+        intent = parsed.intent
+
+        # Sleep gating: keep servos still and eyelids closed until explicitly woken up.
+        if (
+            self.state == EyeState.SLEEPING
+            and intent not in (Intent.WAKE, Intent.SLEEP)
+            and not self.allow_wake_on_command
+        ):
+            return self._build_frame(
+                intent,
+                spoken_reply="Zzz... I am asleep. Say 'wake up' first.",
+                blink=False,
+                sleeping_gated=True,
+            )
+
+        if intent == Intent.WAKE:
+            self.state = EyeState.IDLE
+            self.pan_deg = 0.0
+            self.tilt_deg = 0.0
+            self.pupil_x, self.pupil_y = 0.0, 0.0
+            self.eyelid_openness = 1.0
+            return self._build_frame(intent, spoken_reply="Good morning! I'm awake.", blink=True)
+
+        if intent == Intent.SLEEP:
+            self.state = EyeState.SLEEPING
+            self.pan_deg = 0.0
+            self.tilt_deg = clamp_tilt(SLEEP_TILT_DEG)
+            self.pupil_x, self.pupil_y = 0.0, -0.2
+            self.eyelid_openness = 0.0
+            return self._build_frame(intent, spoken_reply="Going to sleep. Goodnight.", blink=False)
+
+        if intent == Intent.LOOK_LEFT:
+            mag = (
+                DEFAULT_LOOK_PAN_DEG
+                if parsed.requested_angle_deg is None
+                else parsed.requested_angle_deg
+            )
+            self.pan_deg = clamp_pan(-abs(mag))
+            self.tilt_deg = 0.0
+            self.state = EyeState.CURIOUS
+            self.pupil_x, self.pupil_y = self._pupil_from_pose(self.pan_deg, self.tilt_deg)
+            self.eyelid_openness = 1.0
+            return self._build_frame(
+                intent,
+                spoken_reply=f"Looking left ({self.pan_deg:+.0f} deg).",
+            )
+
+        if intent == Intent.LOOK_RIGHT:
+            mag = (
+                DEFAULT_LOOK_PAN_DEG
+                if parsed.requested_angle_deg is None
+                else parsed.requested_angle_deg
+            )
+            self.pan_deg = clamp_pan(abs(mag))
+            self.tilt_deg = 0.0
+            self.state = EyeState.CURIOUS
+            self.pupil_x, self.pupil_y = self._pupil_from_pose(self.pan_deg, self.tilt_deg)
+            self.eyelid_openness = 1.0
+            return self._build_frame(
+                intent,
+                spoken_reply=f"Looking right ({self.pan_deg:+.0f} deg).",
+            )
+
+        if intent == Intent.LOOK_UP:
+            mag = (
+                DEFAULT_LOOK_UP_DEG
+                if parsed.requested_angle_deg is None
+                else parsed.requested_angle_deg
+            )
+            self.pan_deg = 0.0
+            self.tilt_deg = clamp_tilt(abs(mag))
+            self.state = EyeState.CURIOUS
+            self.pupil_x, self.pupil_y = self._pupil_from_pose(self.pan_deg, self.tilt_deg)
+            self.eyelid_openness = 1.0
+            return self._build_frame(
+                intent,
+                spoken_reply=f"Looking up ({self.tilt_deg:+.0f} deg).",
+            )
+
+        if intent == Intent.LOOK_DOWN:
+            mag = (
+                abs(DEFAULT_LOOK_DOWN_DEG)
+                if parsed.requested_angle_deg is None
+                else parsed.requested_angle_deg
+            )
+            self.pan_deg = 0.0
+            self.tilt_deg = clamp_tilt(-abs(mag))
+            self.state = EyeState.CURIOUS
+            self.pupil_x, self.pupil_y = self._pupil_from_pose(self.pan_deg, self.tilt_deg)
+            self.eyelid_openness = 0.85
+            return self._build_frame(
+                intent,
+                spoken_reply=f"Looking down ({self.tilt_deg:+.0f} deg).",
+            )
+
+        if intent == Intent.CENTER:
+            self.pan_deg = 0.0
+            self.tilt_deg = 0.0
+            self.state = EyeState.IDLE
+            self.pupil_x, self.pupil_y = 0.0, 0.0
+            self.eyelid_openness = 1.0
+            return self._build_frame(intent, spoken_reply="Centered and ready.")
+
+        # Safe fallback for unknown / unparsed speech: hold current pose, do not actuate.
+        self.state = EyeState.THINKING
+        self.eyelid_openness = 0.78
+        return self._build_frame(
+            Intent.UNKNOWN,
+            spoken_reply=(
+                "I did not catch a head command. Try: look left, look right, "
+                "look up, look down, center, go to sleep, or wake up."
+            ),
+            blink=False,
+        )
+
+
+def render_ascii_face(frame: HeadFrame) -> str:
+    """Render a compact ASCII eye-screen & telemetry preview for a `HeadFrame`."""
+    if frame.state == EyeState.SLEEPING.value or frame.eyelid_openness <= 0.05:
+        eye = " ___ "
+        brow = "     "
+    elif frame.state == EyeState.THINKING.value:
+        eye = " ~o~ "
+        brow = " \\ / "
+    elif frame.state == EyeState.LISTENING.value:
+        eye = " (O) "
+        brow = " / \\ "
+    elif frame.state == EyeState.SPEAKING.value:
+        eye = " ^o^ "
+        brow = "  -  "
+    else:
+        if frame.pupil_x <= -0.35:
+            eye = " o   "
+        elif frame.pupil_x >= 0.35:
+            eye = "   o "
+        elif frame.pupil_y >= 0.35:
+            eye = "  ^  "
+        elif frame.pupil_y <= -0.35:
+            eye = "  v  "
+        else:
+            eye = "  o  "
+        brow = " / \\ " if frame.state == EyeState.CURIOUS.value else "     "
+
+    pose_row = (
+        f"| [{eye}] [{eye}] |  pan={frame.pan_deg:+.1f} deg  tilt={frame.tilt_deg:+.1f} deg"
+        f"  lids={frame.eyelid_openness:.2f}"
+    )
+    lines = [
+        "+-----------------+",
+        f"|  {brow}   {brow}  |  state={frame.state} intent={frame.intent}",
+        pose_row,
+        f"+-----------------+  reply: {frame.spoken_reply}",
+    ]
+    return "\n".join(lines)
+
+
+def estimate_monthly_cost(
+    interactions_per_day: float = 30.0,
+    *,
+    days_per_month: int = 30,
+    avg_user_audio_sec: float = 6.0,
+    avg_input_tokens: int = 400,
+    avg_output_tokens: int = 80,
+    vision_fraction: float = 0.10,
+    vision_tokens_per_frame: int = 800,
+    avg_reply_chars: int = 120,
+    profile: CostProfile = CLOUD_DEFAULT_PROFILE,
+) -> MonthlyCostEstimate:
+    """Estimate monthly operating API spend (USD) for Rocky's voice+vision loop.
+
+    Default cloud parameters (30 interactions/day x 30 days = 900 turns/month,
+    6 s STT audio, 400 in / 80 out tokens, 10% camera snaps, 120-char TTS reply)
+    reproduce Casey G's ~$2.25/month cloud benchmark (~$2.27/mo with vision,
+    ~$2.26/mo audio-only), while `LOCAL_DEFAULT_PROFILE` (Whisper+Gemma+XTTS)
+    evaluates to $0.00/month API spend.
+    """
+    if interactions_per_day < 0:
+        raise ValueError("interactions_per_day must be non-negative")
+    if days_per_month <= 0:
+        raise ValueError("days_per_month must be positive")
+    if avg_user_audio_sec < 0:
+        raise ValueError("avg_user_audio_sec must be non-negative")
+    if avg_input_tokens < 0 or avg_output_tokens < 0 or avg_reply_chars < 0:
+        raise ValueError("token and character counts must be non-negative")
+    if not (0.0 <= vision_fraction <= 1.0):
+        raise ValueError("vision_fraction must be between 0.0 and 1.0")
+    if vision_tokens_per_frame < 0:
+        raise ValueError("vision_tokens_per_frame must be non-negative")
+
+    monthly_interactions = float(interactions_per_day) * float(days_per_month)
+    stt_minutes = monthly_interactions * (avg_user_audio_sec / 60.0)
+    stt_usd = stt_minutes * profile.stt_usd_per_min
+
+    llm_in_usd = (monthly_interactions * avg_input_tokens / 1_000_000.0) * (
+        profile.llm_input_usd_per_1m
+    )
+    llm_out_usd = (monthly_interactions * avg_output_tokens / 1_000_000.0) * (
+        profile.llm_output_usd_per_1m
+    )
+    llm_usd = llm_in_usd + llm_out_usd
+
+    vision_tokens = monthly_interactions * vision_fraction * vision_tokens_per_frame
+    vision_usd = (vision_tokens / 1_000_000.0) * profile.llm_input_usd_per_1m
+
+    tts_usd = (monthly_interactions * avg_reply_chars / 1_000_000.0) * (
+        profile.tts_usd_per_1m_chars
+    )
+
+    total_usd = stt_usd + llm_usd + vision_usd + tts_usd
+    return MonthlyCostEstimate(
+        profile_name=profile.name,
+        mode=profile.mode,
+        interactions_per_day=float(interactions_per_day),
+        days_per_month=days_per_month,
+        monthly_interactions=monthly_interactions,
+        stt_usd=round(stt_usd, 4),
+        llm_usd=round(llm_usd, 4),
+        vision_usd=round(vision_usd, 4),
+        tts_usd=round(tts_usd, 4),
+        total_usd=round(total_usd, 4),
+        notes=profile.notes,
+    )
+
+
+def compare_cloud_vs_local(
+    interactions_per_day: float = 30.0,
+    **kwargs: Any,
+) -> dict[str, MonthlyCostEstimate]:
+    """Compare cloud voice-loop cost against $0.00/mo local Whisper+Gemma+XTTS."""
+    cloud = estimate_monthly_cost(
+        interactions_per_day,
+        profile=CLOUD_DEFAULT_PROFILE,
+        **kwargs,
+    )
+    local = estimate_monthly_cost(
+        interactions_per_day,
+        profile=LOCAL_DEFAULT_PROFILE,
+        **kwargs,
+    )
+    return {"cloud": cloud, "local": local}
+
+
+def _format_cost_report(comparison: dict[str, MonthlyCostEstimate]) -> str:
+    cloud = comparison["cloud"]
+    local = comparison["local"]
+    header = (
+        f"Rocky Monthly Operating Cost ({cloud.interactions_per_day:.0f} turns/day, "
+        f"{cloud.monthly_interactions:.0f} turns/month):"
+    )
+    cloud_line = (
+        f"  Cloud API stack : ${cloud.total_usd:.2f}/mo "
+        f"(STT ${cloud.stt_usd:.2f} | LLM ${cloud.llm_usd:.2f} | "
+        f"Vision ${cloud.vision_usd:.2f} | TTS ${cloud.tts_usd:.2f})"
+    )
+    lines = [
+        header,
+        cloud_line,
+        f"  Local stack     : ${local.total_usd:.2f}/mo (Whisper + Gemma + XTTS; $0 API)",
+        f"  Cloud note      : {cloud.notes}",
+        f"  Local note      : {local.notes}",
+    ]
+    return "\n".join(lines)
+
+
+def _run_demo(*, as_json: bool = False) -> list[HeadFrame]:
+    brain = RockyBrain()
+    script = [
+        "look left",
+        "look right",
+        "look up",
+        "look down",
+        "center",
+        "go to sleep",
+        "look left",
+        "wake up",
+        "make me espresso",
+    ]
+    frames: list[HeadFrame] = []
+    for line in script:
+        frame = brain.handle_command(line)
+        frames.append(frame)
+        if as_json:
+            print(frame.to_esp32_json())
+        else:
+            print(f">>> {line}")
+            print(render_ascii_face(frame))
+            print(f"    JSON: {frame.to_esp32_json()}")
+    return frames
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Rocky desk companion voice-intent router & monthly cost calculator.",
+    )
+    parser.add_argument(
+        "--command",
+        type=str,
+        help="Route a single voice command and print the ESP32 JSON frame.",
+    )
+    parser.add_argument(
+        "--ascii",
+        action="store_true",
+        help="Include an ASCII eye-screen preview alongside JSON output.",
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run a scripted tour of all documented voice commands + sleep gating + fallback.",
+    )
+    parser.add_argument(
+        "--cost",
+        action="store_true",
+        help="Print cloud (~$2.25/mo) vs local ($0/mo Whisper+Gemma+XTTS) cost comparison.",
+    )
+    parser.add_argument(
+        "--interactions-per-day",
+        type=float,
+        default=30.0,
+        help="Average daily voice interactions for --cost (default: 30).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_only",
+        help="Emit machine-readable JSON output.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.cost:
+        comparison = compare_cloud_vs_local(args.interactions_per_day)
+        if args.json_only:
+            payload = {k: v.to_dict() for k, v in comparison.items()}
+            print(json.dumps(payload, indent=2))
+        else:
+            print(_format_cost_report(comparison))
+        return 0
+
+    if args.demo:
+        _run_demo(as_json=args.json_only)
+        return 0
+
+    if args.command is not None:
+        brain = RockyBrain()
+        frame = brain.handle_command(args.command)
+        if args.ascii and not args.json_only:
+            print(render_ascii_face(frame))
+        print(frame.to_esp32_json())
+        return 0
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

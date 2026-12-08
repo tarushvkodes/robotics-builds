@@ -1,0 +1,499 @@
+"""Comprehensive test suite for the Rocky desk companion build.
+
+Covers:
+1. Voice intent routing (canonical + fuzzy phrasing + safe unknown fallback).
+2. Pan/tilt mechanical bounds, sleep/wake transitions, JSON schema, and ASCII previews.
+3. Parametric monthly operating cost model (~$2.25/mo cloud vs $0.00/mo local).
+4. Strict RFC-4180 BOM CSV schema, penny-exact math, and zero local-path hygiene.
+5. Real host C++17 compilation (`clang++ -std=c++17 -Wall -Wextra -Werror`) and
+   behavioral verification of `firmware/rocky_eyes.h`.
+"""
+
+from __future__ import annotations
+
+import csv
+import importlib.util
+import json
+import math
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+BUILD_DIR = Path(__file__).resolve().parent.parent
+BOM_PATH = BUILD_DIR / "bom.csv"
+FIRMWARE_DIR = BUILD_DIR / "firmware"
+FIRMWARE_HEADER = FIRMWARE_DIR / "rocky_eyes.h"
+HOST_BRAIN_PATH = BUILD_DIR / "host" / "rocky_brain.py"
+
+EXPECTED_BOM_HEADERS = [
+    "id",
+    "category",
+    "item",
+    "part_number",
+    "qty",
+    "unit_usd",
+    "line_usd",
+    "vendor",
+    "url",
+    "lead_time_days",
+    "status",
+    "shared_with",
+    "trap_warning",
+]
+
+
+def _load_rocky_brain() -> Any:
+    module_name = "rocky_desk_host_brain"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    spec = importlib.util.spec_from_file_location(module_name, HOST_BRAIN_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+rocky_brain = _load_rocky_brain()
+
+
+# ---------------------------------------------------------------------------
+# 1. Voice intent parsing & fuzzy phrasing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("utterance", "expected_intent"),
+    [
+        ("look left", rocky_brain.Intent.LOOK_LEFT),
+        ("look right", rocky_brain.Intent.LOOK_RIGHT),
+        ("look up", rocky_brain.Intent.LOOK_UP),
+        ("look down", rocky_brain.Intent.LOOK_DOWN),
+        ("center", rocky_brain.Intent.CENTER),
+        ("go to sleep", rocky_brain.Intent.SLEEP),
+        ("wake up", rocky_brain.Intent.WAKE),
+        ("Hey Rocky, can you turn to your left please?", rocky_brain.Intent.LOOK_LEFT),
+        ("Glance over to the right side!", rocky_brain.Intent.LOOK_RIGHT),
+        ("Tilt upward at the ceiling", rocky_brain.Intent.LOOK_UP),
+        ("Look downward at the desk", rocky_brain.Intent.LOOK_DOWN),
+        ("Face forward and reset head", rocky_brain.Intent.CENTER),
+        ("Goodnight Rocky, take a nap", rocky_brain.Intent.SLEEP),
+        ("Good morning Rocky, rise and shine!", rocky_brain.Intent.WAKE),
+    ],
+)
+def test_voice_intent_routing_canonical_and_fuzzy(
+    utterance: str,
+    expected_intent: Any,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(utterance)
+    assert parsed.intent == expected_intent
+    assert parsed.confidence > 0.0
+
+
+@pytest.mark.parametrize("utterance", ["", "   ", "make me espresso", "launch rockets", "12345"])
+def test_unknown_command_safe_fallback(utterance: str) -> None:
+    brain = rocky_brain.RockyBrain()
+    brain.handle_command("look right")
+    prev_pan, prev_tilt = brain.pan_deg, brain.tilt_deg
+
+    frame = brain.handle_command(utterance)
+    assert frame.intent == rocky_brain.Intent.UNKNOWN.value
+    assert frame.state == rocky_brain.EyeState.THINKING.value
+    assert frame.pan_deg == prev_pan
+    assert frame.tilt_deg == prev_tilt
+    assert "look left" in frame.spoken_reply.lower()
+
+
+# ---------------------------------------------------------------------------
+# 2. Head bounds, sleep/wake transitions, JSON frames, and ASCII preview
+# ---------------------------------------------------------------------------
+
+
+def test_pan_tilt_bounds_and_angle_overrides() -> None:
+    brain = rocky_brain.RockyBrain()
+
+    left_max = brain.handle_command("look left 150 degrees")
+    assert left_max.pan_deg == rocky_brain.PAN_MIN_DEG == -60.0
+    assert left_max.tilt_deg == 0.0
+
+    right_max = brain.handle_command("look right 95 degrees")
+    assert right_max.pan_deg == rocky_brain.PAN_MAX_DEG == 60.0
+
+    up_max = brain.handle_command("look up 90 degrees")
+    assert up_max.tilt_deg == rocky_brain.TILT_MAX_DEG == 35.0
+
+    down_max = brain.handle_command("look down 80 degrees")
+    assert down_max.tilt_deg == rocky_brain.TILT_MIN_DEG == -25.0
+
+    center = brain.handle_command("center")
+    assert center.pan_deg == 0.0
+    assert center.tilt_deg == 0.0
+    assert center.state == rocky_brain.EyeState.IDLE.value
+
+
+def test_sleep_wake_transitions_and_gating() -> None:
+    brain = rocky_brain.RockyBrain()
+
+    asleep = brain.handle_command("go to sleep")
+    assert asleep.state == rocky_brain.EyeState.SLEEPING.value
+    assert asleep.eyelid_openness == 0.0
+    assert asleep.pan_deg == 0.0
+    assert asleep.tilt_deg == -20.0
+    assert asleep.sleeping_gated is False
+
+    # Motion commands while asleep must stay safely gated until wake up.
+    gated = brain.handle_command("look left")
+    assert gated.state == rocky_brain.EyeState.SLEEPING.value
+    assert gated.eyelid_openness == 0.0
+    assert gated.pan_deg == 0.0
+    assert gated.tilt_deg == -20.0
+    assert gated.sleeping_gated is True
+
+    awake = brain.handle_command("wake up")
+    assert awake.state == rocky_brain.EyeState.IDLE.value
+    assert awake.eyelid_openness == 1.0
+    assert awake.pan_deg == 0.0
+    assert awake.tilt_deg == 0.0
+    assert awake.blink is True
+
+    # After waking, look commands actuate normally.
+    moved = brain.handle_command("look left")
+    assert moved.pan_deg == -45.0
+    assert moved.state == rocky_brain.EyeState.CURIOUS.value
+
+
+def test_esp32_json_frame_and_ascii_preview() -> None:
+    brain = rocky_brain.RockyBrain()
+    for cmd in ("look left", "look right", "look up", "look down", "center", "go to sleep", "wake"):
+        frame = brain.handle_command(cmd)
+        payload = json.loads(frame.to_esp32_json())
+        assert payload["schema"] == "rocky.head.v1"
+        assert rocky_brain.PAN_MIN_DEG <= payload["pan_deg"] <= rocky_brain.PAN_MAX_DEG
+        assert rocky_brain.TILT_MIN_DEG <= payload["tilt_deg"] <= rocky_brain.TILT_MAX_DEG
+        assert 0.0 <= payload["eyelid_openness"] <= 1.0
+        assert -1.0 <= payload["pupil_x"] <= 1.0
+        assert -1.0 <= payload["pupil_y"] <= 1.0
+
+        preview = rocky_brain.render_ascii_face(frame)
+        assert "+-----------------+" in preview
+        assert frame.state in preview
+
+
+def test_cli_smoke(capsys: pytest.CaptureFixture[str]) -> None:
+    assert rocky_brain.main(["--cost", "--interactions-per-day", "30", "--json"]) == 0
+    cost_payload = json.loads(capsys.readouterr().out)
+    assert 2.00 <= cost_payload["cloud"]["total_usd"] <= 2.50
+    assert cost_payload["local"]["total_usd"] == 0.0
+
+    assert rocky_brain.main(["--command", "look left", "--ascii"]) == 0
+    out = capsys.readouterr().out
+    assert "rocky.head.v1" in out
+    assert "CURIOUS" in out
+
+
+# ---------------------------------------------------------------------------
+# 3. Monthly operating cost model (~$2.25/mo cloud vs $0/mo local)
+# ---------------------------------------------------------------------------
+
+
+def test_monthly_cost_model_cloud_vs_local() -> None:
+    comp = rocky_brain.compare_cloud_vs_local(interactions_per_day=30.0)
+    cloud = comp["cloud"]
+    local = comp["local"]
+
+    assert cloud.monthly_interactions == 900.0
+    assert 2.10 <= cloud.total_usd <= 2.40
+    assert math.isclose(
+        cloud.stt_usd + cloud.llm_usd + cloud.vision_usd + cloud.tts_usd,
+        cloud.total_usd,
+        abs_tol=1e-3,
+    )
+    # TTS dominates cloud cost; LLM + vision stays well below $0.25/mo.
+    assert cloud.tts_usd > cloud.stt_usd > cloud.llm_usd
+    assert local.total_usd == 0.0
+    assert local.stt_usd == 0.0
+    assert local.llm_usd == 0.0
+    assert local.tts_usd == 0.0
+
+    # Linear scaling check.
+    double_cloud = rocky_brain.estimate_monthly_cost(interactions_per_day=60.0)
+    assert math.isclose(double_cloud.total_usd, cloud.total_usd * 2.0, abs_tol=1e-3)
+
+
+def test_monthly_cost_model_rejects_invalid_inputs() -> None:
+    with pytest.raises(ValueError):
+        rocky_brain.estimate_monthly_cost(interactions_per_day=-1.0)
+    with pytest.raises(ValueError):
+        rocky_brain.estimate_monthly_cost(days_per_month=0)
+    with pytest.raises(ValueError):
+        rocky_brain.estimate_monthly_cost(vision_fraction=1.5)
+
+
+# ---------------------------------------------------------------------------
+# 4. BOM RFC-4180 schema, penny-exact sum, and zero local-path hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_bom_csv_schema_and_exact_penny_sum() -> None:
+    assert BOM_PATH.exists(), "bom.csv must exist under builds/rocky-desk/"
+    with BOM_PATH.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        assert reader.fieldnames == EXPECTED_BOM_HEADERS
+        rows = list(reader)
+
+    assert len(rows) >= 10
+    seen_ids: set[str] = set()
+    total_usd = 0.0
+
+    for row in rows:
+        row_id = row["id"]
+        assert row_id and row_id not in seen_ids
+        seen_ids.add(row_id)
+
+        qty = float(row["qty"])
+        unit_usd = float(row["unit_usd"])
+        line_usd = float(row["line_usd"])
+        expected_line = round(qty * unit_usd, 2)
+
+        assert qty > 0
+        assert unit_usd >= 0.0
+        assert row["line_usd"] == f"{expected_line:.2f}", (
+            f"{row_id}: expected line_usd {expected_line:.2f}, got {row['line_usd']}"
+        )
+        assert math.isclose(line_usd, expected_line, abs_tol=1e-9)
+        assert row["status"] in {"not_ordered", "reused_from_so101"}
+        if row["status"] == "reused_from_so101":
+            assert unit_usd == 0.0
+        assert int(row["lead_time_days"]) > 0
+        total_usd += expected_line
+
+    # Verify Rocky stays the lowest-cost build (<$100) and matches ROCKY-BUILD.md ($75.52).
+    assert round(total_usd, 2) == 75.52
+
+
+def test_no_personal_local_paths_committed() -> None:
+    forbidden_prefix = "/" + "Users" + "/"
+    for path in BUILD_DIR.rglob("*"):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert forbidden_prefix not in text, f"Personal local path found in {path}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Real host C++17 compile & behavioral verification of firmware/rocky_eyes.h
+# ---------------------------------------------------------------------------
+
+
+CPP_HARNESS = r"""
+#include "rocky_eyes.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+
+void require(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "ASSERTION FAILED: %s\n", msg);
+        std::exit(1);
+    }
+}
+
+bool approx(float a, float b, float tol = 0.05f) {
+    return std::fabs(a - b) <= tol;
+}
+
+}  // namespace
+
+int main() {
+    using namespace rocky;
+
+    // 1. Angle clamping & PWM helper sanity.
+    require(angle_to_pwm_us(0.0f) == 1500U, "0 deg must map to 1500 us");
+    require(angle_to_pwm_us(180.0f) == 2500U, "PWM must clamp at 2500 us");
+    require(angle_to_pwm_us(-180.0f) == 500U, "PWM must clamp at 500 us");
+
+    RockyHeadController ctrl(0x12345678U);
+
+    // 2. Hard pan [-60, +60] and tilt [-25, +35] clamping + slew-rate clamping.
+    ctrl.set_pose_target(180.0f, 90.0f);
+    require(approx(ctrl.motion().pan_target_deg(), 60.0f, 1e-3f), "pan max clamp");
+    require(approx(ctrl.motion().tilt_target_deg(), 35.0f, 1e-3f), "tilt max clamp");
+
+    float prev_pan = ctrl.motion().pan_deg();
+    float prev_tilt = ctrl.motion().tilt_deg();
+    const float dt = 0.02f;
+    const float max_pan_step = ctrl.motion().pan_max_slew_deg_per_sec() * dt + 1e-3f;
+    const float max_tilt_step = ctrl.motion().tilt_max_slew_deg_per_sec() * dt + 1e-3f;
+
+    for (int i = 0; i < 150; ++i) {
+        RockyFrame f = ctrl.update(dt);
+        require(std::fabs(f.pan_deg - prev_pan) <= max_pan_step, "pan slew clamp exceeded");
+        require(std::fabs(f.tilt_deg - prev_tilt) <= max_tilt_step, "tilt slew clamp exceeded");
+        require(f.pan_deg >= kPanMinDeg && f.pan_deg <= kPanMaxDeg, "pan out of range");
+        require(f.tilt_deg >= kTiltMinDeg && f.tilt_deg <= kTiltMaxDeg, "tilt out of range");
+        // Critically damped from rest -> no overshoot past +60 / +35.
+        require(f.pan_deg <= 60.001f, "pan overshot target");
+        require(f.tilt_deg <= 35.001f, "tilt overshot target");
+        prev_pan = f.pan_deg;
+        prev_tilt = f.tilt_deg;
+    }
+    require(approx(ctrl.motion().pan_deg(), 60.0f, 0.05f), "pan failed to converge to +60");
+    require(approx(ctrl.motion().tilt_deg(), 35.0f, 0.05f), "tilt failed to converge to +35");
+
+    // Test negative mechanical bounds too.
+    ctrl.set_pose_target(-150.0f, -90.0f);
+    require(approx(ctrl.motion().pan_target_deg(), -60.0f, 1e-3f), "pan min clamp");
+    require(approx(ctrl.motion().tilt_target_deg(), -25.0f, 1e-3f), "tilt min clamp");
+    prev_pan = ctrl.motion().pan_deg();
+    for (int i = 0; i < 150; ++i) {
+        RockyFrame f = ctrl.update(dt);
+        require(std::fabs(f.pan_deg - prev_pan) <= max_pan_step, "negative pan slew exceeded");
+        prev_pan = f.pan_deg;
+    }
+    require(approx(ctrl.motion().pan_deg(), -60.0f, 0.05f), "pan failed to converge to -60");
+    require(approx(ctrl.motion().tilt_deg(), -25.0f, 0.05f), "tilt failed to converge to -25");
+
+    // 3. Look-left / look-right / look-up / look-down / center commands + pupil tracking.
+    ctrl.look_left();
+    RockyFrame frame{};
+    for (int i = 0; i < 120; ++i) frame = ctrl.update(dt);
+    require(approx(frame.pan_deg, -45.0f, 0.05f), "look_left pan target");
+    require(approx(frame.tilt_deg, 0.0f, 0.05f), "look_left tilt target");
+    require(frame.eyes.pupil_x < -0.6f, "look_left pupil should look left");
+    require(frame.eyes.state == EyeState::CURIOUS, "look_left state CURIOUS");
+
+    ctrl.look_right();
+    for (int i = 0; i < 120; ++i) frame = ctrl.update(dt);
+    require(approx(frame.pan_deg, 45.0f, 0.05f), "look_right pan target");
+    require(frame.eyes.pupil_x > 0.6f, "look_right pupil should look right");
+
+    ctrl.look_up();
+    for (int i = 0; i < 120; ++i) frame = ctrl.update(dt);
+    require(approx(frame.pan_deg, 0.0f, 0.05f), "look_up pan target");
+    require(approx(frame.tilt_deg, 25.0f, 0.05f), "look_up tilt target");
+    require(frame.eyes.pupil_y > 0.6f, "look_up pupil should look up");
+
+    ctrl.look_down();
+    for (int i = 0; i < 120; ++i) frame = ctrl.update(dt);
+    require(approx(frame.tilt_deg, -20.0f, 0.05f), "look_down tilt target");
+    require(frame.eyes.pupil_y < -0.6f, "look_down pupil should look down");
+
+    ctrl.center();
+    for (int i = 0; i < 120; ++i) frame = ctrl.update(dt);
+    require(approx(frame.pan_deg, 0.0f, 0.05f), "center pan");
+    require(approx(frame.tilt_deg, 0.0f, 0.05f), "center tilt");
+    require(approx(frame.eyes.pupil_x, 0.0f, 0.05f), "center pupil_x");
+    require(approx(frame.eyes.pupil_y, 0.0f, 0.05f), "center pupil_y");
+    require(frame.eyes.state == EyeState::IDLE, "center state IDLE");
+
+    // 4. Natural blink timing in IDLE over 6 seconds.
+    bool saw_blink = false;
+    float min_blink_openness = 1.0f;
+    for (int i = 0; i < 300; ++i) {
+        frame = ctrl.update(dt);
+        if (frame.eyes.blinking) {
+            saw_blink = true;
+            if (frame.eyes.eyelid_openness < min_blink_openness) {
+                min_blink_openness = frame.eyes.eyelid_openness;
+            }
+        }
+    }
+    require(saw_blink, "natural blink must trigger within 6 seconds of IDLE");
+    require(min_blink_openness < 0.25f, "blink must noticeably close eyelids");
+
+    // 5. Sleep closes eyelids smoothly to 0.0, suppresses blinks, parks head at (0, -20).
+    ctrl.go_to_sleep();
+    for (int i = 0; i < 150; ++i) {
+        frame = ctrl.update(dt);
+        require(!frame.eyes.blinking, "blinking must be suppressed while sleeping");
+    }
+    require(frame.eyes.state == EyeState::SLEEPING, "sleep state");
+    require(frame.eyes.eyelid_openness < 0.01f, "sleep eyelids must close to ~0.0");
+    require(frame.eyes.upper_lid_ratio > 0.99f, "sleep upper lid must cover eye");
+    require(approx(frame.pan_deg, 0.0f, 0.05f), "sleep pan 0");
+    require(approx(frame.tilt_deg, -20.0f, 0.05f), "sleep tilt -20");
+
+    // 6. Wake up restores open eyes and centered pose.
+    ctrl.wake_up();
+    for (int i = 0; i < 150; ++i) {
+        frame = ctrl.update(dt);
+    }
+    require(frame.eyes.state == EyeState::IDLE, "wake state IDLE");
+    require(frame.eyes.eyelid_openness > 0.95f, "wake eyelids must reopen");
+    require(approx(frame.pan_deg, 0.0f, 0.05f), "wake pan 0");
+    require(approx(frame.tilt_deg, 0.0f, 0.05f), "wake tilt 0");
+
+    // 7. Cycle remaining expressive states (LISTENING, THINKING, SPEAKING, CURIOUS).
+    const EyeState states[] = {
+        EyeState::LISTENING,
+        EyeState::THINKING,
+        EyeState::SPEAKING,
+        EyeState::CURIOUS,
+    };
+    for (EyeState st : states) {
+        ctrl.set_state(st);
+        require(eye_state_name(st)[0] != '\0', "state name non-empty");
+        for (int i = 0; i < 30; ++i) {
+            frame = ctrl.update(dt);
+            require(std::isfinite(frame.eyes.eyelid_openness), "finite openness");
+            require(frame.eyes.eyelid_openness >= 0.0f && frame.eyes.eyelid_openness <= 1.0f,
+                    "openness in [0,1]");
+            require(frame.eyes.pupil_x >= -1.0f && frame.eyes.pupil_x <= 1.0f, "pupil_x in [-1,1]");
+            require(frame.eyes.pupil_y >= -1.0f && frame.eyes.pupil_y <= 1.0f, "pupil_y in [-1,1]");
+        }
+    }
+
+    std::printf("ROCKY_CPP_OK\n");
+    return 0;
+}
+"""
+
+
+def test_firmware_rocky_eyes_compiles_and_passes_host_cpp17(tmp_path: Path) -> None:
+    assert FIRMWARE_HEADER.exists()
+    compiler = shutil.which("clang++") or shutil.which("g++")
+    assert compiler is not None, "C++17 host compiler (clang++ or g++) is required"
+
+    src_file = tmp_path / "test_rocky_eyes.cpp"
+    bin_file = tmp_path / "test_rocky_eyes"
+    src_file.write_text(CPP_HARNESS, encoding="utf-8")
+
+    compile_cmd = [
+        compiler,
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wpedantic",
+        f"-I{FIRMWARE_DIR}",
+        str(src_file),
+        "-o",
+        str(bin_file),
+    ]
+    compile_res = subprocess.run(
+        compile_cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert compile_res.returncode == 0, (
+        f"C++17 compile failed:\nSTDOUT:\n{compile_res.stdout}\nSTDERR:\n{compile_res.stderr}"
+    )
+
+    run_res = subprocess.run(
+        [str(bin_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run_res.returncode == 0, (
+        f"C++17 behavioral test failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
+    )
+    assert "ROCKY_CPP_OK" in run_res.stdout
