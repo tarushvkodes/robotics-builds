@@ -1,0 +1,1265 @@
+"""pytest suite for the hexapod build.
+
+Covers the simulator (kinematics, gaits, stability, statics), the electrical pre-flight, the SVG
+output and the CLI, the BOM arithmetic, and the simulator numbers HEXAPOD-GUIDE.md quotes.
+Run from the repository root::
+
+    pytest builds/hexapods/tests/test_hexapods.py
+"""
+
+from __future__ import annotations
+
+import ast
+import csv
+import dataclasses
+import functools
+import io
+import itertools
+import json
+import math
+import random
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from collections import Counter
+from decimal import Decimal
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ..tools import hexapod_sim as hs
+
+BUILD_DIR = Path(__file__).resolve().parents[1]
+TOOL = BUILD_DIR / "tools" / "hexapod_sim.py"
+BOM_PATH = BUILD_DIR / "bom.csv"
+GUIDE_PATH = BUILD_DIR / "HEXAPOD-GUIDE.md"
+DOCS_DIR = BUILD_DIR / "docs"
+SVG = "{http://www.w3.org/2000/svg}"
+BOM_HEADER = [
+    "id", "category", "item", "part_number", "qty", "unit_usd", "line_usd", "vendor", "url",
+    "lead_time_days", "status", "shared_with", "trap_warning",
+]
+HEX = hs.default_hexapod()
+GAIT_NAMES = list(hs.GAITS)
+GAIT_OBJS = list(hs.GAITS.values())
+DEG = "\u00b0"
+MINUS = "\u2212"
+REGENERATE = (
+    "stale docs SVG; regenerate with: python builds/hexapods/tools/hexapod_sim.py "
+    "--gait all --svg builds/hexapods/docs/hexapod.svg"
+)
+
+
+# --------------------------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------------------------
+
+
+def _grid(lo: float, hi: float, n: int) -> list[float]:
+    return [lo + (hi - lo) * i / (n - 1) for i in range(n)]
+
+
+def _q(coxa: float, femur: float, tibia: float) -> hs.JointAngles:
+    return hs.JointAngles.from_degrees(coxa, femur, tibia)
+
+
+def _local(leg: hs.Leg, x: float, y: float, z: float) -> hs.Vec3:
+    """A target given in the leg frame, expressed in the body frame."""
+    return hs.leg_to_body(leg, (x, y, z))
+
+
+def _angles_close(a: hs.JointAngles, b: hs.JointAngles, tol: float = 1e-9) -> bool:
+    return all(abs(u - v) <= tol for u, v in zip(a, b, strict=True))
+
+
+@functools.cache
+def _sim(
+    gait: str = "tripod",
+    *,
+    steps: int = hs.DEFAULT_STEPS,
+    stride: float = hs.DEFAULT_STRIDE_MM,
+    heading: float = 0.0,
+    mass: float = hs.BODY_MASS_KG,
+    com: tuple[float, float] = (0.0, 0.0),
+    neutral_radius: float = hs.NEUTRAL_RADIUS_MM,
+    stance_height: float = hs.STANCE_HEIGHT_MM,
+) -> hs.GaitReport:
+    hexapod = hs.default_hexapod(
+        mass_kg=mass, com_offset=com, neutral_radius=neutral_radius, stance_height=stance_height
+    )
+    return hs.simulate_gait(hexapod, gait, steps=steps, stride_mm=stride, heading_deg=heading)
+
+
+@functools.cache
+def _svg(gait: str) -> str:
+    return hs.render_svg(HEX, _sim(gait))
+
+
+@functools.cache
+def _guide() -> str:
+    return GUIDE_PATH.read_text(encoding="utf-8")
+
+
+@functools.cache
+def _guide_flat() -> str:
+    """Guide text with whitespace runs collapsed, for phrases that wrap across lines."""
+    return " ".join(_guide().split())
+
+
+def _table(header_start: str) -> list[list[str]]:
+    """Body rows (cells) of the first Markdown table whose header starts with ``header_start``."""
+    lines = _guide().splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith(header_start):
+            rows = []
+            for row in lines[i + 2 :]:
+                if not row.startswith("|"):
+                    break
+                rows.append([cell.strip() for cell in row.strip().strip("|").split("|")])
+            return rows
+    raise AssertionError(f"table {header_start!r} not found in {GUIDE_PATH.name}")
+
+
+def _expand(cell: str, n: int) -> list[str]:
+    """Split an ``a / b`` table cell; a single value stands for all ``n`` variants."""
+    parts = [part.strip() for part in cell.split(" / ")]
+    return parts * n if len(parts) == 1 else parts
+
+
+def _close(cell: str, values: list[float], tol: float) -> bool:
+    """Whether a rounded table cell (``67.8``, ``53%``, ``5.3° / 15.8°``) matches ``values``."""
+    parts = [float(part.rstrip("%" + DEG)) for part in _expand(cell, len(values))]
+    return len(parts) == len(values) and all(
+        abs(p - v) <= tol + 1e-6 for p, v in zip(parts, values, strict=True)
+    )
+
+
+def _bom_rows() -> list[dict[str, str]]:
+    with BOM_PATH.open(newline="", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh, strict=True))
+
+
+def _severities(report: hs.PreflightReport, check: str) -> dict[str, str]:
+    """{subject: severity} for one check; ``gpio.pin`` subjects are keyed by pin."""
+    return {
+        (f.subject.split()[0] if check == "gpio.pin" else f.subject): f.severity
+        for f in report.by_check(check)
+    }
+
+
+def _flagged(report: hs.PreflightReport, severity: str) -> set[tuple[str, str]]:
+    return {(f.check, f.subject) for f in report.findings if f.severity == severity}
+
+
+def _counts(report: hs.PreflightReport) -> tuple[int, int, int]:
+    return report.count("FAIL"), report.count("WARN"), report.count("PASS")
+
+
+def _replace_rail(design: hs.PowerDesign, name: str, **changes: Any) -> hs.PowerDesign:
+    rails = tuple(
+        dataclasses.replace(rail, **changes) if rail.name == name else rail
+        for rail in design.rails
+    )
+    return dataclasses.replace(design, rails=rails)
+
+
+def _area(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+    return 0.5 * abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+
+
+# --------------------------------------------------------------------------------------------
+# Kinematics
+# --------------------------------------------------------------------------------------------
+
+JOINT_GRID = [
+    _q(c, f, t)
+    for c in _grid(-45.0, 45.0, 9)
+    for f in _grid(-60.0, 90.0, 16)
+    for t in _grid(-150.0, -20.0, 14)
+]
+
+
+@pytest.mark.parametrize("leg", HEX.legs, ids=lambda leg: leg.name)
+def test_fk_ik_round_trip_on_every_leg(leg: hs.Leg) -> None:
+    usable = [q for q in JOINT_GRID if not hs.configuration_issues(leg, q)]
+    assert len(usable) >= 1000
+    worst_mm = 0.0
+    for q in usable:
+        foot = hs.forward_kinematics(leg, q)
+        solution = hs.inverse_kinematics(leg, foot)
+        assert _angles_close(solution, q), (q.degrees(), solution.degrees())
+        worst_mm = max(worst_mm, math.dist(hs.forward_kinematics(leg, solution), foot))
+    assert worst_mm < 1e-6
+
+
+def test_ik_accepts_exactly_the_usable_configurations() -> None:
+    """Beyond the joint limits too: IK(FK(q)) returns q exactly when q has no issues."""
+    leg = HEX.leg("RF")
+    checked = rejected = 0
+    for c in _grid(-65.0, 65.0, 14):
+        for f in _grid(-85.0, 115.0, 21):
+            for t in _grid(-175.0, -5.0, 18):
+                q = _q(c, f, t)
+                usable = not hs.configuration_issues(leg, q)
+                try:
+                    solution = hs.inverse_kinematics(leg, hs.forward_kinematics(leg, q))
+                except hs.KinematicsError:
+                    solution = None
+                assert usable == (solution is not None and _angles_close(solution, q)), q
+                checked += 1
+                rejected += not usable
+    assert checked == 14 * 21 * 18
+    assert 0 < rejected < checked
+
+
+def test_random_targets_are_solved_exactly_or_rejected_cleanly() -> None:
+    rng = random.Random(20261208)
+    solved = rejected = 0
+    for i in range(3000):
+        leg = HEX.legs[i % 6]
+        target = _local(
+            leg, rng.uniform(-50.0, 280.0), rng.uniform(-200.0, 200.0), rng.uniform(-220.0, 120.0)
+        )
+        try:
+            solution = hs.inverse_kinematics(leg, target)
+        except hs.KinematicsError:
+            rejected += 1
+            continue
+        solved += 1
+        assert hs.configuration_issues(leg, solution) == []
+        assert math.dist(hs.forward_kinematics(leg, solution), target) < 1e-6
+    assert solved > 200
+    assert rejected > 200
+
+
+@pytest.mark.parametrize("gait", GAIT_NAMES)
+def test_every_gait_target_solves_with_joint_clearance(gait: str) -> None:
+    report = _sim(gait, steps=240)
+    assert report.failures == ()
+    assert report.targets_solved == 240 * 6
+    assert report.max_roundtrip_error_mm < 1e-6
+    assert report.min_joint_margin_deg > 10.0
+
+
+def test_neutral_stance_is_reachable_and_far_from_singular() -> None:
+    for leg in HEX.legs:
+        q = hs.inverse_kinematics(leg, HEX.neutral_foot(leg))
+        assert hs.joint_limit_margin_deg(leg, q)[0] > 10.0
+        assert abs(hs.jacobian_determinant(leg, q)) > 1e5
+
+
+@pytest.mark.parametrize(
+    ("local", "match"),
+    [
+        ((400.0, 0.0, -90.0), "beyond max reach"),
+        ((70.0, 0.0, 0.0), "inside min reach"),
+        ((0.0, 150.0, -90.0), r"coxa 90\.00 deg outside \[-45\.0, 45\.0\] deg"),
+        ((150.0, 0.0, 80.0), r"joint limits violated: femur 1\d\d\.\d\d deg outside"),
+        ((math.nan, 0.0, -90.0), "non-finite"),
+        ((math.inf, 0.0, -90.0), "non-finite"),
+    ],
+)
+def test_unreachable_targets_are_rejected(local: tuple[float, float, float], match: str) -> None:
+    for leg in HEX.legs:
+        target = _local(leg, *local)
+        with pytest.raises(hs.UnreachableError, match=match):
+            hs.inverse_kinematics(leg, target)
+        assert not hs.is_reachable(leg, target)
+
+
+@pytest.mark.parametrize(
+    ("local", "match"),
+    [
+        ((0.0, 0.0, -90.0), "from the coxa axis"),
+        ((3.0, 4.0, -90.0), "from the coxa axis"),
+        ((260.0, 0.0, 0.0), "straight/folded"),  # fully stretched: reach = femur + tibia
+        ((259.9, 0.0, 0.0), "straight/folded"),  # within 8 deg of stretched
+        ((90.0, 0.0, 0.0), "straight/folded"),  # fully folded: reach = tibia - femur
+    ],
+)
+def test_singular_targets_are_rejected(local: tuple[float, float, float], match: str) -> None:
+    for leg in HEX.legs:
+        with pytest.raises(hs.SingularityError, match=match):
+            hs.inverse_kinematics(leg, _local(leg, *local))
+
+
+def test_kinematics_errors_share_a_value_error_base() -> None:
+    assert issubclass(hs.UnreachableError, hs.KinematicsError)
+    assert issubclass(hs.SingularityError, hs.KinematicsError)
+    assert issubclass(hs.KinematicsError, ValueError)
+
+
+def test_jacobian_matches_finite_differences_and_the_closed_form_determinant() -> None:
+    rng = random.Random(7)
+    h = 1e-6
+    checked = 0
+    while checked < 60:
+        leg = rng.choice(HEX.legs)
+        q = _q(rng.uniform(-45.0, 45.0), rng.uniform(-60.0, 90.0), rng.uniform(-150.0, -20.0))
+        if hs.configuration_issues(leg, q):
+            continue
+        jac = hs.jacobian(leg, q)
+        for k in range(3):
+            plus = hs.JointAngles(*(v + h if j == k else v for j, v in enumerate(q)))
+            minus = hs.JointAngles(*(v - h if j == k else v for j, v in enumerate(q)))
+            fp, fm = hs.forward_kinematics(leg, plus), hs.forward_kinematics(leg, minus)
+            for i in range(3):
+                assert jac[i][k] == pytest.approx((fp[i] - fm[i]) / (2.0 * h), abs=1e-4)
+        assert hs.det3(jac) == pytest.approx(hs.jacobian_determinant(leg, q), rel=1e-9)
+        checked += 1
+    assert hs.jacobian_determinant(HEX.legs[0], _q(0.0, 0.0, 0.0)) == 0.0
+
+
+def test_frame_transforms_invert_and_wrap_angle_stays_in_range() -> None:
+    rng = random.Random(5)
+    for leg in HEX.legs:
+        p = (rng.uniform(-300.0, 300.0), rng.uniform(-300.0, 300.0), rng.uniform(-100.0, 100.0))
+        assert math.dist(hs.body_to_leg(leg, hs.leg_to_body(leg, p)), p) < 1e-9
+    for angle in (-7.0, -math.pi, 0.0, math.pi, 3.0 * math.pi, 10.0):
+        wrapped = hs.wrap_angle(angle)
+        assert -math.pi < wrapped <= math.pi
+        assert math.isclose(math.cos(wrapped), math.cos(angle), abs_tol=1e-12)
+        assert math.isclose(math.sin(wrapped), math.sin(angle), abs_tol=1e-12)
+
+
+def test_ground_workspace_outline_is_reachable() -> None:
+    leg = HEX.leg("LF")
+    z = -hs.STANCE_HEIGHT_MM
+    outline = hs.ground_workspace(leg, z, coxa_samples=7)
+    assert len(outline) == 14  # an outer and an inner point per coxa direction
+    for x, y in outline:
+        assert hs.is_reachable(leg, (x, y, z))
+
+
+# --------------------------------------------------------------------------------------------
+# Gaits
+# --------------------------------------------------------------------------------------------
+
+NEIGHBORS = [
+    ("LF", "LM"), ("LM", "LR"), ("RF", "RM"), ("RM", "RR"), ("LF", "RF"), ("LM", "RM"),
+    ("LR", "RR"),
+]
+
+
+@pytest.mark.parametrize("gait", GAIT_OBJS, ids=lambda g: g.name)
+def test_contact_schedule_keeps_six_beta_feet_down(gait: hs.Gait) -> None:
+    feet_down = 6 * gait.duty_factor
+    assert feet_down.denominator == 1
+    phases: list[Any] = [Fraction(k, 360) for k in range(360)]
+    phases += [0.123, 0.999, 1.0, -0.25, 7.5]
+    for phi in phases:
+        grounded = [leg for leg in hs.LEG_ORDER if hs.leg_phase(gait, leg, phi)[0]]
+        assert len(grounded) == feet_down, (phi, grounded)
+    for leg in hs.LEG_ORDER:
+        down = sum(hs.leg_phase(gait, leg, Fraction(k, 360))[0] for k in range(360))
+        assert Fraction(down, 360) == gait.duty_factor
+
+
+@pytest.mark.parametrize("gait", GAIT_OBJS, ids=lambda g: g.name)
+def test_adjacent_legs_never_swing_together(gait: hs.Gait) -> None:
+    for k in range(360):
+        phi = Fraction(k, 360)
+        swinging = {leg for leg in hs.LEG_ORDER if not hs.leg_phase(gait, leg, phi)[0]}
+        for pair in NEIGHBORS:
+            assert not set(pair) <= swinging, (gait.name, phi, pair)
+
+
+@pytest.mark.parametrize("gait", GAIT_OBJS, ids=lambda g: g.name)
+def test_foot_trajectories_are_continuous(gait: hs.Gait) -> None:
+    n = 720
+    track = [hs.foot_targets(HEX, gait, Fraction(k, n)) for k in range(n + 1)]
+    eps = Fraction(1, 10**9)
+    for leg in hs.LEG_ORDER:
+        assert track[0][leg].position == track[n][leg].position  # phase 1 wraps to phase 0
+        jumps = [math.dist(a[leg].position, b[leg].position) for a, b in itertools.pairwise(track)]
+        assert max(jumps) < 2.0
+        lift = gait.swing_start[leg]
+        for event in (lift, lift + gait.swing_fraction):  # lift-off and touch-down
+            before = hs.foot_targets(HEX, gait, event - eps)[leg]
+            after = hs.foot_targets(HEX, gait, event + eps)[leg]
+            assert before.in_contact != after.in_contact
+            assert math.dist(before.position, after.position) < 1e-5
+
+
+@pytest.mark.parametrize("gait", GAIT_OBJS, ids=lambda g: g.name)
+def test_stance_feet_stay_on_the_ground_and_swing_feet_lift(gait: hs.Gait) -> None:
+    ground = -hs.STANCE_HEIGHT_MM
+    for k in range(360):
+        for target in hs.foot_targets(HEX, gait, Fraction(k, 360)).values():
+            if target.in_contact:
+                assert target.position.z == ground
+            else:
+                assert target.position.z >= ground
+    for leg in hs.LEG_ORDER:
+        apex = gait.swing_start[leg] + gait.swing_fraction / 2
+        z = hs.foot_targets(HEX, gait, apex)[leg].position.z
+        assert z == pytest.approx(ground + hs.DEFAULT_LIFT_MM, abs=1e-12)
+
+
+@pytest.mark.parametrize("heading", [0.0, 30.0])
+@pytest.mark.parametrize("gait", GAIT_OBJS, ids=lambda g: g.name)
+def test_grounded_feet_do_not_slip(gait: hs.Gait, heading: float) -> None:
+    n = 360
+    step = hs.DEFAULT_STRIDE_MM / (float(gait.duty_factor) * n)
+    expected = (-step * math.cos(math.radians(heading)), -step * math.sin(math.radians(heading)))
+    previous = hs.foot_targets(HEX, gait, 0, heading_deg=heading)
+    moves = 0
+    for k in range(1, n + 1):
+        current = hs.foot_targets(HEX, gait, Fraction(k, n), heading_deg=heading)
+        for leg in hs.LEG_ORDER:
+            if previous[leg].in_contact and current[leg].in_contact:
+                dx = current[leg].position.x - previous[leg].position.x
+                dy = current[leg].position.y - previous[leg].position.y
+                assert (dx, dy) == pytest.approx(expected, abs=1e-9)
+                moves += 1
+        previous = current
+    assert moves > 0
+
+
+# --------------------------------------------------------------------------------------------
+# Static stability
+# --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("gait", "feet_down", "floor_mm"), [("tripod", 3, 60.0), ("wave", 5, 90.0), ("ripple", 4, 80.0)]
+)
+def test_static_margin_is_positive_over_every_full_cycle(
+    gait: str, feet_down: int, floor_mm: float
+) -> None:
+    report = _sim(gait, steps=360)
+    assert report.failures == ()
+    assert {len(s.contacts) for s in report.samples} == {feet_down}
+    assert all(s.margin_mm > 0.0 for s in report.samples)
+    assert report.min_margin_mm > floor_mm
+    assert report.stability_ok()
+
+
+def test_more_feet_down_buys_more_margin() -> None:
+    tripod, ripple, wave = (_sim(g).min_margin_mm for g in ("tripod", "ripple", "wave"))
+    assert tripod < ripple < wave
+
+
+@pytest.mark.parametrize("heading", [45.0, 90.0, 180.0])
+@pytest.mark.parametrize("gait", GAIT_NAMES)
+def test_margin_stays_positive_in_other_walking_directions(gait: str, heading: float) -> None:
+    report = _sim(gait, heading=heading)
+    assert report.failures == ()
+    assert report.min_margin_mm > 0.0
+
+
+def test_tripod_worst_case_matches_the_hand_calculation() -> None:
+    half = hs.DEFAULT_STRIDE_MM / 2.0
+    d = hs.NEUTRAL_RADIUS_MM / math.sqrt(2.0)
+    lm = (half, hs.BODY_WIDTH_MM / 2.0 + hs.NEUTRAL_RADIUS_MM)
+    rr = (-hs.BODY_LENGTH_MM / 2.0 - d + half, -hs.BODY_WIDTH_MM / 2.0 - d)
+    expected = abs(lm[0] * rr[1] - lm[1] * rr[0]) / math.dist(lm, rr)  # center to line LM-RR
+    report = _sim("tripod")
+    assert report.min_margin_mm == pytest.approx(expected, abs=1e-9)
+    assert round(expected, 2) == 67.85
+    best = report.min_sample
+    assert (best.phase, best.contacts) == (0.0, ("LM", "RF", "RR"))
+    mirror = next(s for s in report.samples if s.phase == 0.5)
+    assert mirror.contacts == ("LF", "LR", "RM")
+    assert mirror.margin_mm == pytest.approx(best.margin_mm, abs=1e-9)
+
+
+def test_stability_margin_geometry() -> None:
+    square = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+    assert hs.stability_margin(square, (0.5, 0.0)) == pytest.approx(0.5)
+    assert hs.stability_margin(square, (1.5, 0.0)) == pytest.approx(-0.5)
+    assert hs.stability_margin(square, (1.0, 0.3)) == pytest.approx(0.0, abs=1e-12)
+    assert hs.stability_margin([*square, (0.0, 0.0), (0.2, -0.3)], (0.5, 0.0)) == pytest.approx(
+        0.5
+    )
+    assert hs.convex_hull([*square, (0.0, 0.0), (0.0, -1.0)]) == square
+    assert hs.stability_margin([(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)], (1.0, 1.0)) == -math.inf
+    assert hs.stability_margin([(0.0, 0.0), (1.0, 0.0)], (0.5, 0.0)) == -math.inf
+
+
+def test_stability_margin_matches_brute_force_supporting_lines() -> None:
+    rng = random.Random(3)
+    for _ in range(200):
+        pts = [(rng.uniform(-100, 100), rng.uniform(-100, 100)) for _ in range(rng.randint(3, 7))]
+        com = (rng.uniform(-60.0, 60.0), rng.uniform(-60.0, 60.0))
+        expected = math.inf
+        for a, b in itertools.permutations(pts, 2):
+            ex, ey = b[0] - a[0], b[1] - a[1]
+            if all(ex * (p[1] - a[1]) - ey * (p[0] - a[0]) >= -1e-9 for p in pts):  # hull edge
+                signed = (ex * (com[1] - a[1]) - ey * (com[0] - a[0])) / math.hypot(ex, ey)
+                expected = min(expected, signed)
+        assert hs.stability_margin(pts, com) == pytest.approx(expected, abs=1e-9)
+
+
+# --------------------------------------------------------------------------------------------
+# Statics and servo load
+# --------------------------------------------------------------------------------------------
+
+
+def test_vertical_load_share_balances_force_and_moment() -> None:
+    rng = random.Random(11)
+    weight = HEX.weight_n
+    tested = 0
+    for n in (3, 4, 5, 6):
+        for _ in range(60):
+            feet = [(rng.uniform(-250.0, 250.0), rng.uniform(-250.0, 250.0)) for _ in range(n)]
+            com = (rng.uniform(-30.0, 30.0), rng.uniform(-30.0, 30.0))
+            if hs.stability_margin(feet, com) <= 5.0:
+                continue
+            loads = hs.vertical_load_share(feet, com, weight)
+            assert sum(loads) == pytest.approx(weight, rel=1e-12)
+            for axis in (0, 1):
+                moment = sum(f * (p[axis] - com[axis]) for f, p in zip(loads, feet, strict=True))
+                assert moment == pytest.approx(0.0, abs=1e-6)
+            if n == 3:
+                assert min(loads) > 0.0
+            tested += 1
+    assert tested >= 40
+    with pytest.raises(ValueError, match="three"):
+        hs.vertical_load_share([(0.0, 0.0), (1.0, 0.0)], (0.5, 0.0), weight)
+    with pytest.raises(ValueError, match="collinear"):
+        hs.vertical_load_share([(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)], (1.0, 0.0), weight)
+
+
+def test_tripod_load_share_is_the_area_ratio() -> None:
+    sample = _sim("tripod").samples[0]
+    lm, rf, rr = ((sample.feet[n].x, sample.feet[n].y) for n in ("LM", "RF", "RR"))
+    share = _area((0.0, 0.0), rf, rr) / _area(lm, rf, rr)
+    assert sample.loads_n["LM"] == pytest.approx(share * HEX.weight_n, rel=1e-12)
+    assert share == pytest.approx(0.45368, abs=1e-5)
+    assert sum(sample.loads_n.values()) == pytest.approx(HEX.weight_n, rel=1e-12)
+
+
+def test_tripod_peak_femur_torque() -> None:
+    torque, where, fraction = _sim("tripod").peak_torque("femur")
+    assert torque == pytest.approx(0.5696, abs=1e-3)
+    assert where == "LM at phi=0.000"
+    assert fraction == pytest.approx(torque / hs.MG996R.stall_torque_nm)
+    assert hs.MG996R.stall_torque_nm == pytest.approx(11.0 * 9.80665 / 100.0)
+
+
+def test_static_joint_torque_lever_arms() -> None:
+    leg = HEX.leg("LM")
+    femur, tibia = hs.static_joint_torques(leg, _q(0.0, 0.0, -90.0), 10.0)
+    assert femur == pytest.approx(10.0 * hs.FEMUR_MM / 1000.0)  # foot straight below the knee
+    assert tibia == pytest.approx(0.0, abs=1e-12)
+    assert hs.static_joint_torques(leg, _q(0.0, 0.0, -90.0), -10.0) == (femur, tibia)
+    with pytest.raises(ValueError, match="femur"):
+        _sim("tripod").peak_torque("coxa")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "status"),
+    [
+        ({"gait": "tripod"}, "WARN"),
+        ({"gait": "wave"}, "PASS"),
+        ({"gait": "ripple"}, "PASS"),
+        ({"mass": 1.8}, "PASS"),
+        ({"neutral_radius": 100.0}, "PASS"),
+        ({"mass": 4.0}, "FAIL"),
+    ],
+)
+def test_torque_status(kwargs: dict[str, Any], status: str) -> None:
+    report = _sim(**kwargs)
+    assert report.torque_status() == status
+    assert report.stability_ok()
+    assert report.passed() is (status != "FAIL")
+
+
+def test_com_outside_the_support_polygon_fails_and_carries_no_static_load() -> None:
+    report = _sim("tripod", com=(0.0, 150.0))
+    assert report.min_margin_mm < 0.0
+    assert not report.stability_ok()
+    assert not report.passed()
+    unstable = [s for s in report.samples if s.margin_mm <= 0.0]
+    assert unstable
+    assert all(not s.loads_n and not s.femur_torque_nm for s in unstable)
+
+
+def test_stride_limit_is_the_coxa_joint_limit() -> None:
+    assert _sim("tripod", stride=140.0).failures == ()
+    report = _sim("tripod", stride=160.0)
+    assert len(report.failures) == 32
+    assert not report.passed()
+    coxa = []
+    for failure in report.failures:
+        match = re.search(r"coxa (-?\d+\.\d+) deg outside", failure)
+        assert match, failure
+        coxa.append(abs(float(match.group(1))))
+    assert 45.0 < max(coxa) < 47.0
+    row = next(cells for cells in _table("| Change |") if cells[0] == "Stride 160 mm")
+    assert f"{len(report.failures)} of {report.steps * 6} foot targets" in row[1]
+    assert f"up to {max(coxa):.1f}{DEG} of coxa travel" in row[1]
+
+
+def _com_limit_mm(direction: tuple[float, float]) -> float:
+    """Largest CoM offset along ``direction`` that keeps the reference tripod margin positive."""
+    hulls = [s.hull for s in _sim("tripod").samples]
+    lo, hi = 0.0, 400.0
+    for _ in range(50):
+        mid = (lo + hi) / 2.0
+        com = (direction[0] * mid, direction[1] * mid)
+        if min(hs.stability_margin(h, com) for h in hulls) > 0.0:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def test_com_offset_limits() -> None:
+    side, rear = _com_limit_mm((0.0, 1.0)), _com_limit_mm((-1.0, 0.0))
+    assert side == pytest.approx(_com_limit_mm((0.0, -1.0)), abs=1e-6)  # mirror symmetry
+    for (ux, uy), limit in (((0.0, 1.0), side), ((-1.0, 0.0), rear)):
+        inside = _sim("tripod", com=(ux * (limit - 1.0), uy * (limit - 1.0)))
+        outside = _sim("tripod", com=(ux * (limit + 1.0), uy * (limit + 1.0)))
+        assert inside.min_margin_mm > 0.0 > outside.min_margin_mm
+    text = _guide_flat()
+    assert f"about {side:.0f} mm off center sideways" in text
+    assert f"about {rear:.0f} mm rearward" in text
+    reference = _sim("tripod").peak_torque("femur")[2]
+    left = _sim("tripod", com=(0.0, 20.0)).peak_torque("femur")[2]
+    near_limit = _sim("tripod", com=(0.0, 135.0)).peak_torque("femur")[2]
+    assert f"from {reference:.0%} to {left:.1%}, and at 135 mm it is {near_limit:.0%}" in text
+
+
+# --------------------------------------------------------------------------------------------
+# Electrical pre-flight
+# --------------------------------------------------------------------------------------------
+
+NAIVE_FAILS = {
+    "rail.standing", "rail.continuous", "rail.burst", "rail.startup", "wire.drop",
+    "wire.ampacity", "battery.c_rating", "gpio.pin", "gpio.total",
+}
+NAIVE_WARNS = {"rail.all_stall", "logic.isolation", "main.ampacity", "main.fuse"}
+
+
+def test_recommended_design_passes_with_only_the_all_stall_warnings() -> None:
+    report = hs.preflight(hs.recommended_design())
+    assert _counts(report) == (0, 2, 27)
+    assert _flagged(report, "WARN") == {
+        ("rail.all_stall", "servo_left"),
+        ("rail.all_stall", "servo_right"),
+    }
+    assert not report.failed
+    assert 20.0 < report.budget["battery.runtime_min"] < 22.0
+    rows = dict(report.budget_rows())
+    for side in ("servo_left", "servo_right"):
+        assert rows[side] == pytest.approx((0.09, 2.25, 6.30, 17.70, 9.00, 22.50))
+
+
+def test_naive_design_is_caught() -> None:
+    report = hs.preflight(hs.naive_design())
+    assert {check for check, _ in _flagged(report, "FAIL")} == NAIVE_FAILS
+    assert {check for check, _ in _flagged(report, "WARN")} == NAIVE_WARNS
+    assert _counts(report) == (9, 4, 5)
+    pin = report.by_check("gpio.pin")[0]
+    assert pin.value == pytest.approx(0.300)
+    assert "ABSOLUTE MAX" in pin.message
+    assert "transistor" in pin.message
+
+
+def test_single_ten_amp_bec_for_all_eighteen_servos_is_under_rated() -> None:
+    base = hs.recommended_design()
+    single = hs.Rail("servo_all", "one 6 V 10 A UBEC", 6.0, 10.0, 20.0, hs.LEG_ORDER, 14, 0.30)
+    report = hs.preflight(dataclasses.replace(base, rails=(single, base.rails[2])))
+    by_check = {f.check: f for f in report.findings if f.subject == "servo_all"}
+    assert by_check["rail.continuous"].severity == "FAIL"
+    assert by_check["rail.continuous"].value == pytest.approx(18 * 0.70)
+    assert by_check["rail.burst"].severity == "FAIL"
+    assert by_check["rail.burst"].value == pytest.approx(9 * 2.5 + 9 * 0.9)  # one tripod lifts
+    assert "brownout" in by_check["rail.burst"].message
+    assert report.failed
+
+
+def test_under_rated_side_bec_fails_only_that_side() -> None:
+    design = _replace_rail(hs.recommended_design(), "servo_left", continuous_a=5.0, burst_a=8.0)
+    report = hs.preflight(design)
+    for check in ("rail.continuous", "rail.burst", "rail.startup"):
+        severities = _severities(report, check)
+        assert severities["servo_left"] == "FAIL", check
+        assert severities["servo_right"] == "PASS", check
+    assert _severities(report, "rail.standing")["servo_left"] == "PASS"
+
+
+def test_servo_rail_above_the_servo_voltage_window_fails() -> None:
+    report = hs.preflight(_replace_rail(hs.recommended_design(), "servo_left", voltage_v=8.4))
+    assert _severities(report, "rail.voltage") == {"servo_left": "FAIL", "servo_right": "PASS"}
+    assert "never wire direct" in report.by_check("rail.voltage")[0].message
+
+
+def test_thin_long_servo_harness_fails_drop_and_ampacity() -> None:
+    design = _replace_rail(hs.recommended_design(), "servo_left", wire_awg=26, wire_one_way_m=0.5)
+    report = hs.preflight(design)
+    assert _severities(report, "wire.drop")["servo_left"] == "FAIL"
+    assert _severities(report, "wire.ampacity")["servo_left"] == "FAIL"
+    assert _severities(report, "wire.drop")["servo_right"] == "PASS"
+
+
+def test_attaching_every_servo_at_once_fails_the_start_up_check() -> None:
+    report = hs.preflight(dataclasses.replace(hs.recommended_design(), startup_group_servos=18))
+    startup = {f.subject: f for f in report.by_check("rail.startup")}
+    assert startup["servo_left"].severity == "FAIL"
+    assert startup["servo_left"].value == pytest.approx(9 * 2.5)
+
+
+@pytest.mark.parametrize(
+    ("fuse", "severity"), [(10.0, "FAIL"), (30.0, "PASS"), (50.0, "FAIL"), (None, "WARN")]
+)
+def test_main_fuse_window(fuse: float | None, severity: str) -> None:
+    report = hs.preflight(dataclasses.replace(hs.recommended_design(), main_fuse_a=fuse))
+    assert _severities(report, "main.fuse") == {"main fuse": severity}
+
+
+def test_every_leg_must_be_on_exactly_one_rail() -> None:
+    base = hs.recommended_design()
+    cases = (
+        (("RF", "RM"), "['RR']"),
+        (("RF", "RM", "RR", "LF"), "['LF']"),
+        (("RF", "RM", "RR", "XX"), "servo_right:XX"),
+    )
+    for legs, needle in cases:
+        finding = hs.preflight(_replace_rail(base, "servo_right", legs=legs)).by_check(
+            "power.coverage"
+        )[0]
+        assert finding.severity == "FAIL"
+        assert needle in finding.message
+    assert hs.preflight(base).by_check("power.coverage")[0].severity == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("load", "severity", "absolute_max"),
+    [
+        (hs.GpioLoad("D9", "25 mA load", current_a=0.025), "FAIL", False),
+        (hs.GpioLoad("D9", "19 mA load", current_a=0.019), "PASS", False),
+        (hs.GpioLoad("D9", "300 mA LED", current_a=0.300), "FAIL", True),
+        (hs.GpioLoad("D9", "red LED, 220 Ohm", 5.0, 2.0, 220.0), "PASS", False),
+    ],
+)
+def test_gpio_pin_current_limits(load: hs.GpioLoad, severity: str, absolute_max: bool) -> None:
+    report = hs.preflight(dataclasses.replace(hs.recommended_design(), gpio=(load,)))
+    finding = report.by_check("gpio.pin")[0]
+    assert finding.severity == severity
+    assert ("ABSOLUTE MAX" in finding.message) is absolute_max
+    assert finding.value == pytest.approx(load.current())
+
+
+def test_gpio_package_limit_and_unspecified_loads() -> None:
+    loads = tuple(hs.GpioLoad(f"D{pin}", "19 mA", current_a=0.019) for pin in range(2, 13))
+    report = hs.preflight(dataclasses.replace(hs.recommended_design(), gpio=loads))
+    assert set(_severities(report, "gpio.pin").values()) == {"PASS"}
+    assert report.by_check("gpio.total")[0].severity == "FAIL"  # 11 x 19 mA > 200 mA
+    assert hs.GpioLoad("D2", "LED", 5.0, 2.0, 220.0).current() == pytest.approx(3.0 / 220.0)
+    with pytest.raises(ValueError, match="series_ohm"):
+        hs.GpioLoad("D3", "no current or resistor given").current()
+
+
+@pytest.mark.parametrize("name", sorted(hs.DESIGNS))
+def test_design_json_round_trip(name: str) -> None:
+    design = hs.DESIGNS[name]()
+    assert hs.design_from_dict(json.loads(json.dumps(hs.design_to_dict(design)))) == design
+
+
+def test_design_loader_rejects_bad_input() -> None:
+    data = hs.design_to_dict(hs.recommended_design())
+    with pytest.raises(ValueError, match="unknown keys"):
+        hs.design_from_dict({**data, "rails_typo": []})
+    with pytest.raises(ValueError, match="invalid design"):
+        hs.design_from_dict({k: v for k, v in data.items() if k != "rails"})
+    with pytest.raises(ValueError, match="invalid design"):
+        hs.design_from_dict({**data, "battery": {"cell": 2}})
+
+
+# --------------------------------------------------------------------------------------------
+# SVG
+# --------------------------------------------------------------------------------------------
+
+
+def _support_polygon(root: ET.Element) -> ET.Element:
+    return next(el for el in root.iter(f"{SVG}polygon") if el.get("id") == "support-min")
+
+
+def _texts(root: ET.Element) -> list[str]:
+    return ["".join(el.itertext()) for el in root.iter(f"{SVG}text")]
+
+
+@pytest.mark.parametrize("gait", GAIT_NAMES)
+def test_svg_is_valid_xml_with_the_expected_figure(gait: str) -> None:
+    svg = _svg(gait)
+    assert svg.startswith('<?xml version="1.0" encoding="UTF-8"?>\n')
+    root = ET.fromstring(svg.encode("utf-8"))
+    assert root.tag == f"{SVG}svg"
+    view = re.fullmatch(r"0 0 820 (\d+(?:\.\d+)?)", root.get("viewBox", ""))
+    assert view is not None
+    assert root.get("width") == "820"
+    assert root.get("height") == view.group(1)
+    ids = {el.get("id") for el in root.iter() if el.get("id")}
+    assert {"plan", "body", "support-min", "margin-chart", "footfall"} <= ids
+    assert {f"workspace-{leg}" for leg in hs.LEG_ORDER} <= ids
+    report = _sim(gait)
+    headline = f"Minimum static stability margin {report.min_margin_mm:.1f} mm"
+    assert any(text.startswith(headline) for text in _texts(root))
+    support = _support_polygon(root)
+    assert len(support.get("points", "").split()) == len(report.min_sample.hull)
+    assert support.get("stroke") == "#2f855a"
+    assert hs.render_svg(HEX, report) == svg  # deterministic: no timestamps
+
+
+def test_tripod_svg_support_polygon_is_the_three_grounded_feet() -> None:
+    root = ET.fromstring(_svg("tripod").encode("utf-8"))
+    assert len(_support_polygon(root).get("points", "").split()) == 3
+
+
+def test_svg_flags_an_unstable_robot_in_red() -> None:
+    hexapod = hs.default_hexapod(com_offset=(0.0, 150.0))
+    root = ET.fromstring(hs.render_svg(hexapod, hs.simulate_gait(hexapod, "tripod")).encode())
+    assert _support_polygon(root).get("stroke") == "#c53030"
+    assert any("not statically stable" in text for text in _texts(root))
+
+
+_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _svg_signature(svg: str) -> list[tuple[str, str, str, list[float]]]:
+    """Every attribute and text of an SVG with its numbers pulled out for a tolerant compare."""
+    out = []
+    for el in ET.fromstring(svg.encode("utf-8")).iter():
+        for key, value in [*sorted(el.attrib.items()), ("#text", (el.text or "").strip())]:
+            numbers = [float(v) for v in _NUMBER.findall(value)]
+            out.append((el.tag, key, _NUMBER.sub("#", value), numbers))
+    return out
+
+
+@pytest.mark.parametrize("gait", GAIT_NAMES)
+def test_committed_docs_svg_matches_the_simulator(gait: str) -> None:
+    committed = _svg_signature((DOCS_DIR / f"hexapod-{gait}.svg").read_text(encoding="utf-8"))
+    fresh = _svg_signature(_svg(gait))
+    assert len(committed) == len(fresh), REGENERATE
+    for (tag_a, key_a, shape_a, nums_a), (tag_b, key_b, shape_b, nums_b) in zip(
+        committed, fresh, strict=True
+    ):
+        assert (tag_a, key_a, shape_a) == (tag_b, key_b, shape_b), REGENERATE
+        assert len(nums_a) == len(nums_b), REGENERATE
+        assert all(abs(a - b) <= 0.11 for a, b in zip(nums_a, nums_b, strict=True)), REGENERATE
+
+
+# --------------------------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------------------------
+
+
+def test_cli_runs_standalone_and_writes_a_valid_svg(tmp_path: Path) -> None:
+    out = tmp_path / "tripod.svg"
+    proc = subprocess.run(
+        [sys.executable, str(TOOL), "--gait", "tripod", "--svg", str(out)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "min margin 67.8 mm at phi=0.000" in proc.stdout
+    assert ET.parse(out).getroot().tag == f"{SVG}svg"
+
+
+@pytest.mark.parametrize(
+    ("argv", "code", "needles"),
+    [
+        (["--preflight", "--design", "naive"], 1,
+         ["FAIL  gpio.pin", "Result: 9 FAIL, 4 WARN, 5 PASS"]),
+        (["--preflight"], 0, ["Result: 0 FAIL, 2 WARN, 27 PASS"]),
+        (["--ik", "LF", "500", "160", "-90"], 1,
+         ["REJECTED (UnreachableError)", "beyond max reach"]),
+        (["--ik", "lf", "200", "160", "-90"], 0,
+         ["LF -> coxa 0.000 deg, femur 23.675 deg, tibia -120.433 deg"]),
+        (["--ik", "LM", "0", "80", "-90"], 1, ["REJECTED (SingularityError)"]),
+        (["--gait", "tripod"], 0, ["min margin 67.8 mm at phi=0.000 (grounded LM, RF, RR)"]),
+        (["--gait", "tripod", "--com", "0", "150"], 1, ["required > 0 mm -> FAIL"]),
+        (["--gait", "tripod", "--min-margin", "70"], 1, ["required > 70 mm -> FAIL"]),
+        (["--gait", "tripod", "--mass", "4.0"], 1, ["warn at 50% -> FAIL"]),
+    ],
+)
+def test_cli_exit_codes_and_output(
+    argv: list[str], code: int, needles: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert hs.main(argv) == code
+    out = capsys.readouterr().out
+    for needle in needles:
+        assert needle in out
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--ik", "XX", "1", "2", "3"], ["--steps", "0"], ["--gait", "gallop"], ["--design-file"]],
+)
+def test_cli_rejects_bad_arguments(argv: list[str], tmp_path: Path) -> None:
+    if argv == ["--design-file"]:
+        argv = ["--preflight", "--design-file", str(tmp_path / "missing.json")]
+    with pytest.raises(SystemExit) as exc:
+        hs.main(argv)
+    assert exc.value.code == 2
+
+
+def test_cli_json_report(capsys: pytest.CaptureFixture[str]) -> None:
+    assert hs.main(["--gait", "all", "--preflight", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload["gaits"]) == set(hs.GAITS)
+    assert payload["preflight"]["counts"] == {"FAIL": 0, "WARN": 2, "PASS": 27}
+    tripod = payload["gaits"]["tripod"]
+    assert tripod["min_margin_contacts"] == ["LM", "RF", "RR"]
+    assert tripod["torque_status"] == "WARN"
+    assert tripod["passed"] is True
+    assert len(tripod["samples"]) == hs.DEFAULT_STEPS
+
+
+def test_cli_dumped_design_reloads(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert hs.main(["--dump-design", "--design", "naive"]) == 0
+    path = tmp_path / "naive.json"
+    path.write_text(capsys.readouterr().out, encoding="utf-8")
+    assert hs.main(["--preflight", "--design-file", str(path)]) == 1
+    assert "Result: 9 FAIL, 4 WARN, 5 PASS" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------------------------
+# Guide numbers against the simulator
+# --------------------------------------------------------------------------------------------
+
+
+def test_guide_gait_table_matches_the_simulator() -> None:
+    rows = {cells[0]: cells for cells in _table("| Gait | Duty factor |")}
+    assert set(rows) == set(hs.GAITS)
+    for name, gait in hs.GAITS.items():
+        report = _sim(name)
+        beta = gait.duty_factor
+        _, duty, feet, min_margin, mean_margin, femur, status, speed = rows[name]
+        assert duty == f"{float(beta):.3f}"
+        assert int(feet) == 6 * beta
+        assert _close(min_margin, [report.min_margin_mm], 0.05), name
+        assert _close(mean_margin, [report.mean_margin_mm], 0.05), name
+        assert _close(femur, [100.0 * report.peak_torque("femur")[2]], 0.5), name
+        assert status == report.torque_status()
+        assert speed == f"{float(Fraction(1, 2) / beta):.2f}"
+
+
+def test_guide_gait_summary_sentences() -> None:
+    reports = [_sim(g) for g in hs.GAITS]
+    text = _guide_flat()
+    assert all(r.targets_solved == 6 * r.steps == 720 for r in reports)
+    assert "All 720 foot targets solve in each gait" in text
+    assert max(r.max_roundtrip_error_mm for r in reports) < 1e-12
+    clearance = min(r.min_joint_margin_deg for r in reports)
+    assert f"no joint comes closer than {clearance:.1f}{DEG} to its limit" in text
+    tibia = max(r.peak_torque("tibia")[2] for r in reports)
+    assert f"at or below {tibia:.0%} in every gait" in text
+
+
+SENSITIVITY: dict[str, list[dict[str, Any]]] = {
+    "Reference": [{}],
+    "Neutral radius 100 mm": [{"neutral_radius": 100.0}],
+    "Neutral radius 90 mm": [{"neutral_radius": 90.0}],
+    "Mass 1.8 kg": [{"mass": 1.8}],
+    "Mass 2.3 kg": [{"mass": 2.3}],
+    "Mass 2.3 kg, wave / ripple": [{"mass": 2.3, "gait": "wave"}, {"mass": 2.3, "gait": "ripple"}],
+    "Stance height 80 / 100 mm": [{"stance_height": 80.0}, {"stance_height": 100.0}],
+    "Stride 100 mm": [{"stride": 100.0}],
+    "Stride 140 mm": [{"stride": 140.0}],
+    "CoM 20 mm forward / back": [{"com": (20.0, 0.0)}, {"com": (-20.0, 0.0)}],
+    "CoM 20 mm left": [{"com": (0.0, 20.0)}],
+}
+
+
+def test_guide_sensitivity_table_matches_the_simulator() -> None:
+    rows = {cells[0]: cells[1:] for cells in _table("| Change | Min margin (mm) |")}
+    assert set(rows) == set(SENSITIVITY) | {"Stride 160 mm"}
+    for label, variants in SENSITIVITY.items():
+        reports = [_sim(**kwargs) for kwargs in variants]
+        margin, femur, status, clearance = rows[label]
+        assert _close(margin, [r.min_margin_mm for r in reports], 0.05), label
+        assert _close(femur, [100.0 * r.peak_torque("femur")[2] for r in reports], 0.5), label
+        assert _expand(status, len(reports)) == [r.torque_status() for r in reports], label
+        assert _close(clearance, [r.min_joint_margin_deg for r in reports], 0.05), label
+
+
+def _guide_xy(point: hs.Vec3) -> str:
+    def fmt(value: float) -> str:
+        return f"{value:.1f}".removesuffix(".0").replace("-", MINUS)
+
+    return f"({fmt(point.x)}, {fmt(point.y)})"
+
+
+def test_guide_tripod_hand_check() -> None:
+    report = _sim("tripod")
+    sample = report.samples[0]
+    assert sample.contacts == ("LM", "RF", "RR")
+    feet = {name: _guide_xy(sample.feet[name]) for name in sample.contacts}
+    weight = HEX.weight_n
+    load = sample.loads_n["LM"]
+    torque = sample.femur_torque_nm["LM"]
+    arm_mm = torque / load * 1000.0
+    text = _guide_flat()
+    assert f"LM {feet['LM']}, RF {feet['RF']} and RR {feet['RR']} mm" in text
+    assert f"{report.min_margin_mm:.2f} mm from the LM-RR edge" in text
+    assert (
+        f"= {load / weight:.1%} of the {weight:.1f} N weight, {load:.2f} N, "
+        f"on a {arm_mm:.1f} mm femur lever arm: {torque:.3f} N"
+    ) in text
+    assert f"or {torque / hs.MG996R.stall_torque_nm:.1%} of stall" in text
+
+
+def test_guide_stronger_servo_option() -> None:
+    torque = _sim("tripod").peak_torque("femur")[0]
+    stronger = 20.0 * hs.KGF_CM_TO_NM
+    text = _guide_flat()
+    assert f"~{torque / stronger:.0%} ({torque:.2f} N" in text
+    assert f"{stronger:.2f} N" in text
+
+
+def test_guide_budget_table_matches_the_preflight() -> None:
+    rows = dict(hs.preflight(hs.recommended_design()).budget_rows())
+    table = _table("| Rail | Idle |")
+    assert len(table) == len(rows)
+    for cells in table:
+        subject = cells[0].split()[0].rstrip(",").lower()
+        assert _close(" / ".join(cells[1:]), list(rows[subject]), 0.005), subject
+
+
+def test_guide_preflight_comparison_matches_the_simulator() -> None:
+    text = _guide_flat()
+    naive = hs.preflight(hs.naive_design())
+    recommended = hs.preflight(hs.recommended_design())
+    for report in (naive, recommended):
+        fail, warn, passed = _counts(report)
+        assert f"**{fail} FAIL, {warn} WARN, {passed} PASS**" in text
+        assert f"~{report.budget['battery.runtime_min']:.0f} min walking" in text
+    nb, rb = naive.budget, recommended.budget
+    assert (
+        f"standing {nb['servo_all.standing_a']:.2f} A, walking {nb['servo_all.continuous_a']:.2f} "
+        f"A, burst {nb['servo_all.burst_a']:.2f} A, start-up {nb['servo_all.startup_a']:.2f} A"
+    ) in text
+    assert (
+        f"walking {rb['servo_left.continuous_a']:.2f} A, burst {rb['servo_left.burst_a']:.2f} A, "
+        f"start-up {rb['servo_left.startup_a']:.2f} A"
+    ) in text
+    for report, rail in ((naive, "servo_all"), (recommended, "servo_left")):
+        drop = next(f for f in report.by_check("wire.drop") if f.subject == rail).value
+        assert drop is not None
+        assert f"{drop:.3f} V drop ({drop / 6.0:.1%}), {6.0 - drop:.2f} V at the servos" in text
+    c_naive = naive.by_check("battery.c_rating")[0]
+    c_rec = recommended.by_check("battery.c_rating")[0]
+    assert f"{c_naive.value:.1f} A peak against {c_naive.limit:.1f} A derated" in text
+    assert f"{c_rec.value:.1f} A against {c_rec.limit:g} A derated" in text
+    main_naive = naive.by_check("main.ampacity")[0]
+    main_rec = recommended.by_check("main.ampacity")[0]
+    assert f"{main_naive.limit:g} A rating against {c_naive.value:.1f} A peak" in text
+    assert f"PASS: {main_rec.limit:g} A rating" in text
+    fuse_floor = hs.FUSE_HEADROOM * rb["battery.continuous_a"]
+    assert f"between {fuse_floor:.1f} A and {main_rec.limit:g} A" in text
+    pin = naive.by_check("gpio.pin")[0]
+    mcu = hs.Mcu()
+    assert pin.value is not None
+    assert (
+        f"{pin.value * 1000:.0f} mA against {mcu.pin_recommended_a * 1000:g} mA "
+        f"({mcu.pin_abs_max_a * 1000:g} mA absolute max); package "
+        f"{nb['gpio.total_a'] * 1000:.0f} mA against {mcu.package_max_a * 1000:g} mA"
+    ) in text
+    led, buzzer = (f.value * 1000 for f in recommended.by_check("gpio.pin") if f.value)
+    assert f"{led:.1f} + {buzzer:.1f} = {led + buzzer:.1f} mA" in text
+
+
+def test_guide_all_stall_paragraph() -> None:
+    design = hs.recommended_design()
+    budget = hs.preflight(design).budget
+    left, right, logic = design.rails
+    eff_v = design.regulator_efficiency * design.battery.nominal_v
+    one_side = (
+        left.voltage_v * budget["servo_left.all_stall_a"]
+        + right.voltage_v * budget["servo_right.continuous_a"]
+        + logic.voltage_v * budget["logic_5v.continuous_a"]
+    ) / eff_v
+    both = budget["battery.all_stall_a"]
+    fuse = design.main_fuse_a
+    assert fuse is not None
+    text = _guide_flat()
+    assert (
+        f"draws {budget['servo_left.all_stall_a']:.1f} A against its UBEC's "
+        f"{left.burst_a:g} A burst rating"
+    ) in text
+    assert f"the pack supplies about {one_side:.0f} A, under the {fuse:g} A fuse" in text
+    assert f"about {both:.1f} A from the pack, {both / fuse:.0%} of the fuse rating" in text
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "nothing in this folder has been purchased, printed, assembled, powered or measured",
+        "no benchtwin session has been run",
+        "benchtwin does not model feetech serial-bus servos",
+        "has not been installed or benchmarked",
+        "not open source yet and not for sale",
+        "whisper hears, gemma thinks and sees, xtts speaks",
+        "no cloud, no subscription",
+        "rtx 3060 12 gb",
+        "24 gib unified memory",
+        "builds/rocky-desk/",
+        "cgi showcase",
+        "not a follow-along",
+    ],
+)
+def test_guide_states_what_is_and_is_not_real(phrase: str) -> None:
+    assert phrase in _guide_flat().lower()
+
+
+def test_guide_relative_links_resolve() -> None:
+    targets = re.findall(r"\]\(([^)\s]+)\)", _guide())
+    local = [t for t in targets if not t.startswith(("http://", "https://", "#", "mailto:"))]
+    assert local
+    for target in local:
+        assert (BUILD_DIR / target.split("#")[0]).exists(), target
+
+
+def test_guide_mermaid_blocks_are_flowcharts() -> None:
+    blocks = re.findall(r"```mermaid\n(.*?)```", _guide(), flags=re.DOTALL)
+    assert len(blocks) == 3
+    for block in blocks:
+        assert block.startswith("flowchart ")
+        assert block.count('["') == block.count('"]')
+
+
+def test_guide_bom_references_exist() -> None:
+    cited = set(re.findall(r"HEX-[A-Z]{3}-\d{2}", _guide()))
+    assert cited
+    assert cited <= {row["id"] for row in _bom_rows()}
+
+
+# --------------------------------------------------------------------------------------------
+# BOM
+# --------------------------------------------------------------------------------------------
+
+PRICE = re.compile(r"\d+\.\d{2}")
+
+
+def test_bom_header_and_csv_shape() -> None:
+    text = BOM_PATH.read_text(encoding="utf-8")
+    assert text.splitlines()[0] == ",".join(BOM_HEADER)
+    assert text.endswith("\n")
+    assert not text.endswith("\n\n")
+    rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
+    assert rows[0] == BOM_HEADER
+    assert all(len(row) == len(BOM_HEADER) for row in rows)
+    assert len(rows) == 27
+
+
+def test_bom_line_totals_are_exact() -> None:
+    for row in _bom_rows():
+        assert PRICE.fullmatch(row["unit_usd"]), row["id"]
+        assert PRICE.fullmatch(row["line_usd"]), row["id"]
+        exact = (Decimal(row["qty"]) * Decimal(row["unit_usd"])).quantize(Decimal("0.01"))
+        assert Decimal(row["line_usd"]) == exact, row["id"]
+        floated = round(float(row["qty"]) * float(row["unit_usd"]), 2)
+        assert f"{floated:.2f}" == row["line_usd"], row["id"]
+
+
+def test_bom_status_and_carry_over_rules() -> None:
+    rows = _bom_rows()
+    assert Counter(row["status"] for row in rows) == {"not_ordered": 25, "reused_from_so101": 1}
+    for row in rows:
+        if row["status"] == "reused_from_so101":
+            assert row["unit_usd"] == row["line_usd"] == "0.00"
+            assert "so101" in row["shared_with"].split(";")
+        else:
+            assert Decimal(row["unit_usd"]) > 0
+
+
+def test_bom_fields_are_well_formed() -> None:
+    rows = _bom_rows()
+    ids = [row["id"] for row in rows]
+    assert len(ids) == len(set(ids))
+    for row in rows:
+        assert re.fullmatch(r"HEX-[A-Z]{3}-\d{2}", row["id"])
+        assert row["category"] == row["category"].lower() != ""
+        for key in ("item", "part_number", "vendor"):
+            assert row[key].strip(), (row["id"], key)
+        assert row["url"].startswith("https://")
+        assert row["lead_time_days"].isdigit()
+        assert row["qty"].isdigit()
+        assert int(row["qty"]) > 0
+        assert re.fullmatch(r"([a-z0-9]+(;[a-z0-9]+)*)?", row["shared_with"])
+
+
+def _bom_item(pattern: str) -> dict[str, str]:
+    matches = [row for row in _bom_rows() if re.search(pattern, row["item"])]
+    assert matches, pattern
+    return matches[0]
+
+
+def test_bom_covers_the_reference_build() -> None:
+    assert _bom_item(r"^MG996R Metal-Gear Servo")["qty"] == "18"
+    assert _bom_item(r"PCA9685")["qty"] == "2"
+    assert _bom_item(r"^Arduino Uno")["qty"] == "1"
+    assert _bom_item(r"^6 V High-Current Switching UBEC")["qty"] == "2"
+    for pattern in (
+        r"^5 V 3 A UBEC", r"^2S 7\.4 V 5000 mAh LiPo", r"^12 AWG Silicone", r"^14 AWG Silicone",
+        r"30 A ATC Fuses", r"^PETG Filament", r"^M3 Socket-Head", r"^623ZZ",
+    ):
+        _bom_item(pattern)
+
+
+def test_bom_trap_warnings_cover_the_known_hexapod_traps() -> None:
+    traps = {row["id"]: row["trap_warning"].lower() for row in _bom_rows()}
+    assert "clone" in traps["HEX-ACT-01"]
+    assert "strip" in traps["HEX-ACT-01"]
+    for word in ("stall", "single", "brown", "45 a"):
+        assert word in traps["HEX-PWR-01"], word
+    assert "8.4 v" in traps["HEX-PWR-03"]
+    assert "absolute max" in traps["HEX-ELC-02"]
+
+
+def test_bom_total_and_guide_summary_agree() -> None:
+    rows = _bom_rows()
+    total = sum((Decimal(row["line_usd"]) for row in rows), Decimal(0))
+    assert total == Decimal("544.26")
+    text = _guide_flat()
+    assert f"**BOM total (estimate, not ordered): ${total}**" in text
+    assert f"{len(rows)} lines, ${total} estimated" in text
+    by_category: dict[str, tuple[int, Decimal]] = {}
+    for row in rows:
+        count, subtotal = by_category.get(row["category"], (0, Decimal(0)))
+        by_category[row["category"]] = (count + 1, subtotal + Decimal(row["line_usd"]))
+    table = {
+        cells[0]: (int(cells[1]), Decimal(cells[2].lstrip("$")))
+        for cells in _table("| Category | Lines |")
+    }
+    assert table == by_category
+    to_buy = sum(row["status"] == "not_ordered" for row in rows)
+    assert f"{to_buy} lines to buy plus one $0.00 carry-over" in text
+
+
+# --------------------------------------------------------------------------------------------
+# Hygiene
+# --------------------------------------------------------------------------------------------
+
+
+def test_no_personal_paths_in_build_files() -> None:
+    needles = ("/" + "Users" + "/", "/" + "home" + "/")
+    checked = 0
+    for path in sorted(BUILD_DIR.rglob("*")):
+        if "__pycache__" in path.parts or path.suffix not in {".py", ".md", ".csv", ".svg"}:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for needle in needles:
+            assert needle not in text, f"{path.relative_to(BUILD_DIR)} contains {needle}"
+        checked += 1
+    assert checked >= 9
+
+
+def test_simulator_imports_only_the_standard_library() -> None:
+    modules: set[str] = set()
+    for node in ast.walk(ast.parse(TOOL.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            modules |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            modules.add(node.module.split(".")[0])
+    assert modules
+    assert modules <= set(sys.stdlib_module_names) | {"__future__"}
