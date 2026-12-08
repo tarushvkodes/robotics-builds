@@ -957,3 +957,65 @@ def test_r5_hand_bus_voltage_mismatch_overflow_hints_unused_ids_and_r4_8_mutants
         )
 
 
+def test_r6_asymmetric_zero_bound_continuity_clamp_false_overflow_and_huge_ints() -> None:
+    # CARBON-R5-3: zero-bounded asymmetric windows [0, 100] and [-100, 0] must project continuously
+    # onto the feasible convex polygon rather than collapsing (50, 25) to (0, 0)
+    for side in ("right", "left"):
+        p_zero = DifferentialKinematicsParams(servo_min_deg=0.0, servo_max_deg=100.0)
+        p_neg_eps = DifferentialKinematicsParams(servo_min_deg=-0.001, servo_max_deg=100.0)
+        p_pos_eps = DifferentialKinematicsParams(servo_min_deg=0.001, servo_max_deg=100.0)
+
+        abd_req = 25.0 if side == "right" else -25.0
+        out_zero = finger_to_servos(50.0, abd_req, hand_side=side, params=p_zero)
+        out_neg = finger_to_servos(50.0, abd_req, hand_side=side, params=p_neg_eps)
+        out_pos = finger_to_servos(50.0, abd_req, hand_side=side, params=p_pos_eps)
+
+        assert out_zero.clamped is True
+        assert out_zero.servo_a_deg == pytest.approx(50.0, abs=1e-9)
+        assert out_zero.servo_b_deg == pytest.approx(0.0, abs=1e-9)
+        assert math.copysign(1.0, out_zero.servo_b_deg) > 0.0  # no -0.0
+        assert abs(out_zero.servo_a_deg - out_pos.servo_a_deg) < 0.005
+        assert abs(out_zero.servo_a_deg - out_neg.servo_a_deg) < 0.005
+
+        for smin in (-5.0, -0.001, 0.0, 0.001, 10.0):
+            p = DifferentialKinematicsParams(servo_min_deg=smin, servo_max_deg=100.0)
+            pair = finger_to_servos(50.0, abd_req, hand_side=side, params=p)
+            fk = servos_to_finger(pair.servo_a_deg, pair.servo_b_deg, hand_side=side, params=p)
+            assert p.servo_min_deg - 1e-9 <= pair.servo_a_deg <= p.servo_max_deg + 1e-9
+            assert p.servo_min_deg - 1e-9 <= pair.servo_b_deg <= p.servo_max_deg + 1e-9
+            assert p.flex_min_deg - 1e-9 <= fk.flex_deg <= p.flex_max_deg + 1e-9
+            assert p.abd_min_deg - 1e-9 <= fk.abd_deg <= p.abd_max_deg + 1e-9
+
+        # Mirror negative-bounded window [-100, 0]
+        p_hi0 = DifferentialKinematicsParams(servo_min_deg=-100.0, servo_max_deg=0.0)
+        p_hi_eps = DifferentialKinematicsParams(servo_min_deg=-100.0, servo_max_deg=-0.001)
+        out_hi0 = finger_to_servos(50.0, -abd_req, hand_side=side, params=p_hi0)
+        out_hi_eps = finger_to_servos(50.0, -abd_req, hand_side=side, params=p_hi_eps)
+        assert out_hi0.servo_a_deg == pytest.approx(0.0, abs=1e-9)
+        assert out_hi0.servo_b_deg == pytest.approx(-50.0, abs=1e-9)
+        assert abs(out_hi0.servo_b_deg - out_hi_eps.servo_b_deg) < 0.005
+
+    # NEON-R5-6: finger_to_servos(..., clamp=False) must reject non-finite overflow instead of returning +/-inf
+    with pytest.raises(ValueError, match="non-finite"):
+        finger_to_servos(
+            1e308,
+            0.0,
+            params=DifferentialKinematicsParams(k_flex=2.0),
+            clamp=False,
+        )
+
+    # NEON-R5-6 / CARBON-R5-6: 10**5000 ints raise clean domain ValueErrors (never 4300-digit str crash)
+    huge = 10**5000
+    for fn, pattern in (
+        (lambda: scs_ticks_to_deg(huge), "10-bit range"),
+        (lambda: deg_to_scs_ticks(0.0, center_tick=huge), "center_tick"),
+        (lambda: encode_scs_write_goal_position(huge, 512), "Invalid SCS servo ID"),
+        (lambda: encode_scs_write_goal_position(1, huge), "position_ticks"),
+        (lambda: encode_scs_write_goal_position(1, 512, time_ms=huge), "time_ms"),
+        (lambda: encode_scs_write_goal_position(1, 512, speed=huge), "speed"),
+    ):
+        with pytest.raises(ValueError, match=pattern) as exc_info:
+            fn()
+        assert "4300" not in str(exc_info.value)
+
+

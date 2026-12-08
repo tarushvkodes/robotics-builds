@@ -228,12 +228,12 @@ How the columns are built, per MG996R at 6 V:
 | Servo harness | 22 AWG, 0.5 m | FAIL: 2.388 V drop (39.8%), 3.61 V at the servos; 7 A rating | 14 AWG, 0.3 m | PASS: 0.088 V drop (1.5%), 5.91 V at the servos |
 | Logic supply | Shares the 6 V servo rail | FAIL: 6.0 V exceeds 4.5–5.5 V logic window; WARN: servo surges reset the Uno | Own 5 V UBEC, shared ground | PASS: 5.0 V within 4.5–5.5 V |
 | Battery | 2S 2200 mAh 25C | FAIL: 40.6 A peak against 27.5 A derated | 2S 5000 mAh 50C | PASS: 27.7 A against 125 A derated |
-| Main feed | 18 AWG | WARN: 16 A rating against 40.6 A peak | 12 AWG | PASS: 41 A rating |
+| Main feed | 18 AWG | WARN: 16 A rating against 40.6 A peak; 0.511 V peak drop sags cutoff to 6.49 V | 12 AWG | PASS: 41 A rating |
 | Main fuse | None | WARN | 30 A | PASS: between 14.3 A and 41 A |
 | Pin loads | High-power LED on D13 through 10 Ω | FAIL: 300 mA against 20 mA (40 mA absolute max); package 300 mA against 200 mA | 1 kΩ LED on D13, buzzer through an NPN transistor on D8 | PASS: 3.0 + 4.3 = 7.3 mA |
 | Start-up | All 18 servos attach at once | FAIL: 45.10 A | Three at a time | PASS: 9.00 A |
 | Runtime | ~9 min walking | | ~21 min walking | |
-| **Result** | **10 FAIL, 4 WARN, 6 PASS** | Exit code 1 | **0 FAIL, 2 WARN, 31 PASS** | Exit code 0 |
+| **Result** | **10 FAIL, 5 WARN, 5 PASS** | Exit code 1 | **0 FAIL, 2 WARN, 31 PASS** | Exit code 0 |
 
 **About the two WARNs.** Both are `rail.all_stall`: if all nine servos on one side stall at
 once, that side draws 22.5 A against its UBEC's 20 A burst rating. The main fuse does not
@@ -253,9 +253,12 @@ not the servos.
   cutoff is 3.5 V per cell.
 - Wire resistance comes from annealed copper. Ampacity uses common chassis-wiring figures:
   12 AWG 41 A, 14 AWG 32 A, 18 AWG 16 A, 22 AWG 7 A.
-- Thresholds: wire drop WARN above 3% of the rail at walking current, FAIL above 10% at burst
-  or below the servo's 4.8 V minimum at the load; rail WARN above 80% of its continuous rating;
-  fuse between 1.25 × walking current and the main-feed rating.
+- Thresholds: wire drop WARN above 3% of the rail or pack at walking current (or main-feed
+  regulator sag below setpoint near cutoff), FAIL above 10% at the larger of burst and start-up
+  current or below the servo's 4.8 V minimum (4.5 V logic minimum on a logic-feeding rail; rail +
+  regulator dropout at the regulator input on the main feed); wire ampacity WARN when burst or
+  start-up exceeds chassis rating and FAIL when walking current exceeds it; rail WARN above 80% of
+  its continuous rating; fuse between 1.25 × walking current and the main-feed rating.
 - Pin limits are the ATmega328P's: 20 mA recommended and 40 mA absolute maximum per pin,
   200 mA per package.
 

@@ -705,7 +705,7 @@ NAIVE_FAILS = {
     "logic.voltage", "rail.standing", "rail.continuous", "rail.burst", "rail.startup", "wire.drop",
     "wire.ampacity", "battery.c_rating", "gpio.pin", "gpio.total",
 }
-NAIVE_WARNS = {"rail.all_stall", "logic.isolation", "main.ampacity", "main.fuse"}
+NAIVE_WARNS = {"rail.all_stall", "logic.isolation", "main.ampacity", "main.drop", "main.fuse"}
 
 
 def test_recommended_design_passes_with_only_the_all_stall_warnings() -> None:
@@ -726,7 +726,7 @@ def test_naive_design_is_caught() -> None:
     report = hs.preflight(hs.naive_design())
     assert {check for check, _ in _flagged(report, "FAIL")} == NAIVE_FAILS
     assert {check for check, _ in _flagged(report, "WARN")} == NAIVE_WARNS
-    assert _counts(report) == (10, 4, 6)
+    assert _counts(report) == (10, 5, 5)
     pin = report.by_check("gpio.pin")[0]
     assert pin.value == pytest.approx(0.300)
     assert "ABSOLUTE MAX" in pin.message
@@ -940,7 +940,7 @@ def test_cli_runs_standalone_and_writes_a_valid_svg(tmp_path: Path) -> None:
     ("argv", "code", "needles"),
     [
         (["--preflight", "--design", "naive"], 1,
-         ["FAIL  gpio.pin", "Result: 10 FAIL, 4 WARN, 6 PASS"]),
+         ["FAIL  gpio.pin", "Result: 10 FAIL, 5 WARN, 5 PASS"]),
         (["--preflight"], 0, ["Result: 0 FAIL, 2 WARN, 31 PASS"]),
         (["--ik", "LF", "500", "160", "-90"], 1,
          ["REJECTED (UnreachableError)", "beyond max reach"]),
@@ -991,7 +991,7 @@ def test_cli_dumped_design_reloads(tmp_path: Path, capsys: pytest.CaptureFixture
     path = tmp_path / "naive.json"
     path.write_text(capsys.readouterr().out, encoding="utf-8")
     assert hs.main(["--preflight", "--design-file", str(path)]) == 1
-    assert "Result: 10 FAIL, 4 WARN, 6 PASS" in capsys.readouterr().out
+    assert "Result: 10 FAIL, 5 WARN, 5 PASS" in capsys.readouterr().out
 
 
 # --------------------------------------------------------------------------------------------
@@ -1680,6 +1680,87 @@ def test_r5_wire_drop_startup_surge_ground_workspace_and_steps_cap() -> None:
         with pytest.raises(SystemExit) as exc:
             hs.main(["--gait", "tripod", "--steps", bad_steps])
         assert exc.value.code == 2
+
+
+def test_r6_main_drop_ampacity_startup_svg_negative_roundtrip_steps_invariance_and_overflow() -> None:
+    base = hs.recommended_design()
+
+    # NEON-R5-5 / CARBON-R5-2: wire.ampacity must check peak_wire_a = max(burst, startup)
+    d_surge = dataclasses.replace(
+        base,
+        rails=tuple(dataclasses.replace(r, wire_awg=18) if r.legs else r for r in base.rails),
+        startup_group_servos=9,
+    )
+    pf_surge = hs.preflight(d_surge, gaits=["wave"])
+    wa = next(f for f in pf_surge.by_check("wire.ampacity") if f.subject == "servo_left")
+    assert wa.severity == "WARN", wa
+    assert "startup" in wa.message
+
+    # CARBON-R5-2: main.drop fails cleanly on brownout / >10% peak drop while recommended passes
+    pf_long = hs.preflight(dataclasses.replace(base, main_feed_one_way_m=20.0))
+    assert pf_long.failed is True
+    md_long = pf_long.by_check("main.drop")[0]
+    assert md_long.severity == "FAIL", md_long
+    assert "brownout" in md_long.message
+    # Regulator dropout at nominal even with < 10% wire drop still FAILs main.drop
+    pf_dropout = hs.preflight(
+        dataclasses.replace(base, regulator_dropout_v=1.0, main_feed_one_way_m=1.6)
+    )
+    assert pf_dropout.failed is True
+    assert pf_dropout.by_check("main.drop")[0].severity == "FAIL"
+    # Low battery cutoff alone (already flagged by battery.headroom WARN) must not falsely fail main.drop
+    pf_low_cut = hs.preflight(
+        dataclasses.replace(base, battery=hs.Battery(cells=2, loaded_cutoff_cell_v=3.0))
+    )
+    assert pf_low_cut.by_check("battery.headroom")[0].severity == "WARN"
+    assert pf_low_cut.by_check("main.drop")[0].severity == "PASS"
+
+    # OPUS-R5-6: HEXAPOD-GUIDE.md threshold text pins max(burst, startup), logic min, and ampacity
+    guide_text = _guide_flat()
+    assert "larger of burst and start-up current" in guide_text
+    assert "4.5 V logic minimum" in guide_text
+    assert "wire ampacity WARN when burst or start-up exceeds chassis rating" in guide_text
+
+    # CARBON-R5-5: render_svg() with ALL margins negative keeps red y=0 line inside chart frame
+    bot_neg = hs.default_hexapod(com_offset=(250.0, 0.0))
+    rep_neg = hs.simulate_gait(bot_neg, "tripod")
+    assert max(s.margin_mm for s in rep_neg.all_samples) < 0.0
+    svg_neg = hs.render_svg(bot_neg, rep_neg)
+    root = ET.fromstring(svg_neg.encode("utf-8"))
+    chart = next(el for el in root.iter(f"{SVG}g") if el.get("id") == "margin-chart")
+    frame = next(el for el in chart.findall(f"{SVG}rect"))
+    y0 = float(frame.get("y", "0"))
+    y1 = y0 + float(frame.get("height", "0"))
+    red_lines = [el for el in chart.findall(f"{SVG}line") if el.get("stroke") == hs._BAD]
+    assert len(red_lines) == 1
+    ry = float(red_lines[0].get("y1", "-1"))
+    assert y0 - 1e-6 <= ry <= y1 + 1e-6, (y0, ry, y1)
+
+    # CARBON-R5-5: design_from_dict round-trips both design_to_dict() and raw dataclasses.asdict() tuples
+    assert hs.design_from_dict(hs.design_to_dict(base)) == base
+    assert hs.design_from_dict(dataclasses.asdict(base)) == base
+
+    # OPUS-R5-5: --steps invariance near threshold (lift=53.488 mm fails consistently at steps 1/120/10000)
+    for gait in ("tripod", "ripple", "wave"):
+        reps_fail = [hs.simulate_gait(HEX, gait, steps=st, lift_mm=53.488) for st in (1, 120, 10000)]
+        assert all((not r.passed()) and len(r.failures) > 0 for r in reps_fail), gait
+        # Failure message must never round onto the bound (no self-contradictory "-150.00 deg outside [-150.0, ...]")
+        assert "-150.00 deg outside [-150.0" not in reps_fail[0].failures[0]
+
+        reps_pass = [hs.simulate_gait(HEX, gait, steps=st, lift_mm=53.40) for st in (1, 120, 1000)]
+        assert all(r.passed() for r in reps_pass), gait
+        assert reps_pass[0].min_joint_margin_deg == pytest.approx(
+            reps_pass[2].min_joint_margin_deg, abs=1e-6
+        )
+
+    # NEON-R5-6: 10**400 and 10**5000 inputs never leak OverflowError or 4300-digit ValueError
+    rep_ok = hs.simulate_gait(HEX, "tripod", steps=12)
+    for huge in (10**400, 10**5000):
+        assert rep_ok.stability_ok(huge) is False
+        assert math.isnan(hs.stability_margin([(0, 0), (10, 0), (0, 10)], (huge, 0)))
+        assert math.isnan(hs.stability_margin([(huge, 0), (10, 0), (0, 10)], (0, 0)))
+        with pytest.raises(hs.UnreachableError):
+            hs.inverse_kinematics(HEX.legs[0], (huge, 0, 0))
 
 
 

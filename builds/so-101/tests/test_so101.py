@@ -1687,6 +1687,9 @@ def test_r5_setup_script_zsh_and_failglob_plus_r4_8_mutants(tmp_path: Path) -> N
         assert res_zsh.returncode == 0, res_zsh.stderr + res_zsh.stdout
         assert "no matches found" not in res_zsh.stderr
         assert "Read-only check complete" in res_zsh.stdout
+        # NEON-R5-4 / CARBON-R5-7 / OPUS-R5-4: zsh FUNCTION_ARGZERO must NOT print function name 'check_env'
+        assert "check_env --commands" not in res_zsh.stdout
+        assert f"'{SETUP_SCRIPT_PATH} --commands'" in res_zsh.stdout
 
     # RB-OPUS-R4-8 SO-101 M1/M2/M3: pin v0.5.0 default in BOTH --install and --commands
     res_cmds = subprocess.run(
@@ -1832,6 +1835,189 @@ def test_r5_carbon_passive_splitter_zero_psu_and_usbc_pd_cable(tmp_path: Path) -
     assert not rep_charger.ok
     codes = {i.code for i in rep_charger.issues}
     assert "MISCATEGORIZED_ROW" in codes and "WRONG_PSU_VOLTAGE" in codes, codes
+
+
+def test_r6_usbc_active_power_c920_ac_mains_driver_5v_slash_ratio_and_huge_ints(
+    tmp_path: Path,
+) -> None:
+    # NEON-R5-1 / CARBON-R5-1 / OPUS-R5-1: active USB-C power/trigger/decoy/GaN/buck/powerbank rows MUST fail
+    active_power_rows = [
+        ("wiring", "USBC-12V-TRIG", "USB-C PD 12V 5A Trigger Cable (5.5x2.1mm barrel)", {"WRONG_PSU_VOLTAGE", "MISCATEGORIZED_ROW"}),
+        ("wiring", "USBC-12V-BUCK", "USB-C 12V 5A DC-DC Buck Converter", {"WRONG_PSU_VOLTAGE", "MISCATEGORIZED_ROW"}),
+        ("wiring", "USBC-TRIG-12V", "USB-C to 5.5x2.1mm 12V 5A PD Trigger Cable", {"WRONG_PSU_VOLTAGE", "MISCATEGORIZED_ROW"}),
+        ("wiring", "USBC-GAN-65W", "65W USB-C PD 20V 3.25A GaN Wall Plug", {"WRONG_PSU_VOLTAGE", "MISCATEGORIZED_ROW", "INSUFFICIENT_PSU_CURRENT"}),
+        ("wiring", "USBC-PBANK-12V", "USB-C PD 12V 5A Power Bank", {"WRONG_PSU_VOLTAGE", "MISCATEGORIZED_ROW"}),
+        ("wiring", "USBC-BUCK-12V", "12V to 5V USB-C Buck Converter", {"WRONG_PSU_VOLTAGE", "MISCATEGORIZED_ROW"}),
+        ("wiring", "USBC-DECOY-12V", "USB C PD decoy 12V output pigtail to DC barrel", {"WRONG_PSU_VOLTAGE", "MISCATEGORIZED_ROW"}),
+        ("wiring", "USBC-GAN-CABLE", "USB-C 65W GaN wall plug 20V 3.25A with USB-C cable", {"WRONG_PSU_VOLTAGE", "MISCATEGORIZED_ROW"}),
+        ("wiring", "USBC-BOOST-12V", "USB-C 5V to 12V Step-Up Boost Regulator", {"WRONG_PSU_VOLTAGE", "MISCATEGORIZED_ROW"}),
+        ("wiring", "USBC-DATA-TRIG", "USB-C PD 12V 5A Trigger Data Cable (5.5x2.1mm)", {"WRONG_PSU_VOLTAGE", "MISCATEGORIZED_ROW"}),
+        ("power", "USBC-PBANK-5V3A", "5V 3A USB-C Power Bank", {"INSUFFICIENT_PSU_CURRENT"}),
+        ("power", "USBC-TRIG-NOV", "USB-C PD Trigger Cable (5.5x2.1mm)", {"MISSING_PSU_VOLTAGE", "MISSING_PSU_CURRENT"}),
+    ]
+    for idx, (cat, pn, item, expected_codes) in enumerate(active_power_rows):
+        rows = _load_repo_bom_rows() + [
+            [
+                f"SO101-R6-{idx:02d}",
+                cat,
+                item,
+                pn,
+                "1",
+                "12.00",
+                "12.00",
+                "US Retail",
+                "https://example.com/p",
+                "3",
+                "not_ordered",
+                "",
+                "R6 active power trap",
+            ]
+        ]
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"active_{idx}.csv", rows))
+        assert not rep.ok, (cat, item, rep.issues)
+        got = {i.code for i in rep.issues}
+        assert expected_codes <= got, (cat, item, expected_codes, got)
+
+    # Passive USB-C data cables under category="wiring" still pass cleanly
+    for idx, good_cable in enumerate(
+        (
+            "USB-C Data Cable (1 m, 20V 5A 100W PD rated, data-capable)",
+            "USB-C PD 20V 5A 100W Data Cable",
+            "USB-C to USB-C Data-Capable Cable (20V 5A)",
+        )
+    ):
+        rows = _load_repo_bom_rows()
+        for row in rows:
+            if row[0] == "SO101-WIR-01":
+                row[2] = good_cable
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"good_cable_{idx}.csv", rows))
+        assert rep.ok, (good_cable, rep.issues)
+
+    # NEON-R5-2: Logitech C920 / C922 / C270 webcams under category="vision" must PASS
+    for cam_pn, cam_item in (
+        ("LOGI-C920", "Logitech C920 HD Pro Webcam"),
+        ("C922", "Logitech C922 Pro Stream Webcam"),
+        ("C270", "Logitech C270 HD USB Webcam"),
+    ):
+        rows = _load_repo_bom_rows()
+        for row in rows:
+            if row[0] == "SO101-VIS-01":
+                row[2] = cam_item
+                row[3] = cam_pn
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"cam_{cam_pn}.csv", rows))
+        assert rep.ok, (cam_pn, cam_item, rep.issues)
+
+    # Guard: C047 under vision or C920 under actuators MUST still fail
+    rows_c047_vis = _load_repo_bom_rows() + [
+        ["SO101-BAD-VIS", "vision", "Feetech C047 12V", "C047", "1", "20.00", "20.00", "Shop", "https://example.com", "3", "not_ordered", "", ""]
+    ]
+    rep_c047_vis = vs.validate_bom_csv(_write_bom_csv(tmp_path / "c047_vis.csv", rows_c047_vis))
+    assert not rep_c047_vis.ok
+    assert {"MISCATEGORIZED_ROW", "FORBIDDEN_12V_C047"} <= {i.code for i in rep_c047_vis.issues}
+
+    # NEON-R5-2 / OPUS-R5-2: standard universal AC mains input titles + multi-negated voltages PASS
+    for idx, good_psu in enumerate(
+        (
+            "AC 100V-240V to DC 5V 5A Power Supply",
+            "5V 5A PSU, input 100V-240V",
+            "5V 5A PSU (Input: AC 100V-240V)",
+            "5V 5A PSU (Input: 90-264V AC)",
+            "5V 5A PSU 110V/220V",
+            "5V 5A PSU 110V/220V AC",
+            "100-240VAC to DC 5V 5A Power Supply",
+            "5V 5A DC Power Supply (NOT 12V or 24V)",
+        )
+    ):
+        rows = _load_repo_bom_rows()
+        rows[4][2] = good_psu
+        rows[4][3] = "PSU-5V-5A"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"good_psu_{idx}.csv", rows))
+        assert rep.ok, (good_psu, rep.issues)
+
+    for idx, bad_psu in enumerate(
+        (
+            "90-264V AC to 12V 5A Power Supply",
+            "AC 100V-240V to DC 12V 5A Power Supply",
+            "240V 5A DC Power Supply",
+        )
+    ):
+        rows = _load_repo_bom_rows()
+        rows[4][2] = bad_psu
+        rows[4][3] = "PSU-BAD"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"bad_psu_{idx}.csv", rows))
+        assert not rep.ok and any(i.code == "WRONG_PSU_VOLTAGE" for i in rep.issues), (bad_psu, rep.issues)
+
+    # NEON-R5-2: 5V-labeled WS-25514 driver board passes; 12V/5V-5A PSU kits and C047 kits fail
+    rows_drv5 = _load_repo_bom_rows()
+    rows_drv5[3][2] = "Waveshare Bus Servo Adapter (A) 5V USB-C"
+    rep_drv5 = vs.validate_bom_csv(_write_bom_csv(tmp_path / "drv5.csv", rows_drv5))
+    assert rep_drv5.ok, rep_drv5.issues
+
+    for idx, bad_drv in enumerate(
+        (
+            "Waveshare Bus Servo Adapter (A) 12V",
+            "Waveshare Bus Servo Adapter (A) + 12V 5A PSU Kit",
+            "Waveshare Bus Servo Adapter (A) 5V 5A",
+            "Waveshare Bus Servo Adapter (A) + STS3215-C047 Kit",
+        )
+    ):
+        rows_b = _load_repo_bom_rows()
+        rows_b[3][2] = bad_drv
+        rep_b = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"bad_drv_{idx}.csv", rows_b))
+        assert not rep_b.ok, (bad_drv, rep_b.issues)
+
+    # OPUS-R5-3: reversed slash gear ratios (345/1, 191/1, 147/1) match colon equivalents
+    for slash_r, colon_r, canonical in (
+        ("345/1", "345:1", "1/345"),
+        ("191/1", "191:1", "1/191"),
+        ("147/1", "147:1", "1/147"),
+        ("345.0/1", "345.0:1", "1/345"),
+    ):
+        assert vs._extract_gear_ratios(slash_r) == vs._extract_gear_ratios(colon_r) == [canonical]
+        assert vs.normalize_gear_ratio(slash_r) == vs.normalize_gear_ratio(colon_r) == canonical
+    assert vs._extract_gear_ratios("order date 12/1/2025") == []
+
+    issues_slash: list[vs.ValidationIssue] = []
+    vs._check_variant_traps(issues_slash, "STS3215-C044 345/1", "test")
+    assert any(i.code == "GEAR_RATIO_MISMATCH" for i in issues_slash), issues_slash
+
+    rows_slash = _load_repo_bom_rows()
+    rows_slash[1][2] = rows_slash[1][2].replace("1/191", "345/1")
+    rep_slash = vs.validate_bom_csv(_write_bom_csv(tmp_path / "slash_ratio.csv", rows_slash))
+    assert not rep_slash.ok and any(i.code == "GEAR_RATIO_MISMATCH" for i in rep_slash.issues)
+
+    # NEON-R5-6 / CARBON-R5-6: >4300-digit ints never crash normalize_*, validate_manifest, or BOM qty
+    huge = 10**5000
+    assert vs.normalize_variant(huge).startswith("<INT(")
+    assert vs.normalize_gear_ratio(huge).startswith("<int(")
+    rep_huge = vs.validate_manifest(
+        {
+            "revision": huge,
+            "driver_boards": huge,
+            "power_supplies_5v": huge,
+            "psu_voltage_v": huge,
+            "counts": {huge: 1},
+            "servos": [
+                {
+                    "arm": huge,
+                    "joint_idx": huge,
+                    "joint_name": huge,
+                    "servo_id": huge,
+                    "variant": huge,
+                    "gear_ratio": huge,
+                    "voltage_v": huge,
+                }
+            ],
+        }
+    )
+    assert not rep_huge.ok
+    assert any(i.code == "INVALID_REVISION" for i in rep_huge.issues)
+
+    rows_huge_qty = _load_repo_bom_rows()
+    rows_huge_qty[0][4] = "9" * 5000
+    rep_huge_qty = vs.validate_bom_csv(_write_bom_csv(tmp_path / "huge_qty.csv", rows_huge_qty))
+    assert not rep_huge_qty.ok
+    assert any(i.code == "INVALID_COUNT" for i in rep_huge_qty.issues)
 
 
 

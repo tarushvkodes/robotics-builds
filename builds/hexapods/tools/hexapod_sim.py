@@ -90,10 +90,16 @@ MAX_BATTERY_CELLS = 16
 MAX_DESIGN_BYTES = 10 * 1024 * 1024
 
 
-def _safe_repr(value: Any) -> str:
+def _safe_repr(value: Any, *, _depth: int = 0) -> str:
     if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
         digits = int(value.bit_length() * 0.30103) + 1
         return f"<int (~{digits} digits)>"
+    if _depth < 3:
+        if isinstance(value, tuple):
+            inner = ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value)
+            return f"({inner},)" if len(value) == 1 else f"({inner})"
+        if isinstance(value, list):
+            return "[" + ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value) + "]"
     return repr(value)
 
 
@@ -456,13 +462,27 @@ def joint_positions(leg: Leg, angles: JointAngles) -> tuple[Vec3, Vec3, Vec3, Ve
     return p0, p1, p2, p3
 
 
+def _format_angle_deg(val_deg: float, bound_deg: float) -> str:
+    """Format an angle with enough precision that near-boundary violations never round onto the bound."""
+    s2 = f"{val_deg:.2f}"
+    if abs(float(s2) - bound_deg) < 1e-9:
+        for prec in (4, 6, 8):
+            sp = f"{val_deg:.{prec}f}"
+            if abs(float(sp) - bound_deg) >= 1e-12:
+                return sp
+        return f"{val_deg:.9f}"
+    return s2
+
+
 def joint_limit_violations(leg: Leg, angles: JointAngles) -> list[str]:
     out = []
     for joint, (lo, hi) in leg.limits.bounds().items():
         value = getattr(angles, joint)
         if value < lo - ANGLE_TOL_RAD or value > hi + ANGLE_TOL_RAD:
+            bound_deg = math.degrees(lo if value < lo else hi)
+            val_str = _format_angle_deg(math.degrees(value), bound_deg)
             out.append(
-                f"{joint} {math.degrees(value):.2f} deg outside "
+                f"{joint} {val_str} deg outside "
                 f"[{math.degrees(lo):.1f}, {math.degrees(hi):.1f}] deg"
             )
     return out
@@ -495,6 +515,13 @@ def configuration_issues(leg: Leg, angles: JointAngles) -> list[str]:
     return issues
 
 
+def _to_float_or_inf(value: Any) -> float:
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+
+
 def inverse_kinematics(leg: Leg, target: Sequence[float]) -> JointAngles:
     """Closed-form IK (knee-up branch) for a body-frame foot target.
 
@@ -502,9 +529,16 @@ def inverse_kinematics(leg: Leg, target: Sequence[float]) -> JointAngles:
     :class:`SingularityError` for targets on the coxa axis or with the knee (nearly)
     straight or folded.
     """
-    tx, ty, tz = (float(v) for v in target)
+    if len(target) != 3:
+        raise ValueError(f"{leg.name}: target must have 3 coordinates, got {len(target)}")
+    coords: list[float] = []
+    for v in target:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise TypeError(f"{leg.name}: target coordinates must be numbers, got {_safe_repr(v)}")
+        coords.append(_to_float_or_inf(v))
+    tx, ty, tz = coords
     if not all(math.isfinite(v) for v in (tx, ty, tz)):
-        raise UnreachableError(f"{leg.name}: non-finite target {tuple(target)!r}")
+        raise UnreachableError(f"{leg.name}: non-finite target {_safe_repr(tuple(target))}")
     lx, ly, lz = body_to_leg(leg, (tx, ty, tz))
     rho = math.hypot(lx, ly)
     if rho < MIN_COXA_RADIUS_MM:
@@ -703,17 +737,17 @@ class FootTarget(NamedTuple):
 
 def _as_phase(phase: float | Fraction) -> Fraction:
     if isinstance(phase, bool):
-        raise TypeError(f"phase must be a finite number or Fraction, got {phase!r}")
+        raise TypeError(f"phase must be a finite number or Fraction, got {_safe_repr(phase)}")
     if isinstance(phase, Fraction):
         value = phase
     elif isinstance(phase, int):
         value = Fraction(phase)
     elif isinstance(phase, float):
         if not math.isfinite(phase):
-            raise ValueError(f"phase must be finite, got {phase!r}")
+            raise ValueError(f"phase must be finite, got {_safe_repr(phase)}")
         value = Fraction(phase)
     else:
-        raise TypeError(f"phase must be a finite number or Fraction, got {phase!r}")
+        raise TypeError(f"phase must be a finite number or Fraction, got {_safe_repr(phase)}")
     return value % 1
 
 
@@ -798,15 +832,15 @@ def stability_margin(
     or CoM coordinate returns ``nan`` (fail-closed; never treated as positive).
     """
     if len(com) != 2 or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in com):
-        raise TypeError(f"com must be a 2-tuple of numbers, got {com!r}")
+        raise TypeError(f"com must be a 2-tuple of numbers, got {_safe_repr(com)}")
     pts: list[tuple[float, float]] = []
     for idx, p in enumerate(points):
         if len(p) < 2 or isinstance(p[0], bool) or isinstance(p[1], bool) or not (
             isinstance(p[0], (int, float)) and isinstance(p[1], (int, float))
         ):
-            raise TypeError(f"points[{idx}] must contain numeric coordinates, got {p!r}")
-        pts.append((float(p[0]), float(p[1])))
-    cx, cy = float(com[0]), float(com[1])
+            raise TypeError(f"points[{idx}] must contain numeric coordinates, got {_safe_repr(p)}")
+        pts.append((_to_float_or_inf(p[0]), _to_float_or_inf(p[1])))
+    cx, cy = _to_float_or_inf(com[0]), _to_float_or_inf(com[1])
     if not (math.isfinite(cx) and math.isfinite(cy)):
         return math.nan
     if any(not (math.isfinite(x) and math.isfinite(y)) for x, y in pts):
@@ -971,7 +1005,7 @@ def static_joint_torques(leg: Leg, angles: JointAngles, vertical_force_n: float)
     force_val = _require_finite("vertical_force_n", vertical_force_n)
     if force_val < -1e-9:
         raise ValueError(
-            f"vertical_force_n must be >= 0 (unilateral ground contact); got {vertical_force_n!r}"
+            f"vertical_force_n must be >= 0 (unilateral ground contact); got {_safe_repr(vertical_force_n)}"
         )
     if not all(math.isfinite(a) for a in angles):
         raise ValueError(f"joint angles must be finite, got {angles!r}")
@@ -1058,7 +1092,11 @@ class PhaseSample:
 
 
 def _finite_or_none(value: float) -> float | None:
-    return value if math.isfinite(value) else None
+    try:
+        fv = float(value)
+    except OverflowError:
+        return None
+    return fv if math.isfinite(fv) else None
 
 
 @dataclass(frozen=True)
@@ -1079,6 +1117,7 @@ class GaitReport:
     min_joint_margin_where: str
     boundary_samples: tuple[PhaseSample, ...] = ()
     targets_total: int | None = None
+    extremum_angles: tuple[JointAngles, ...] = ()
 
     @property
     def total_targets(self) -> int:
@@ -1153,6 +1192,10 @@ class GaitReport:
                 for joint, value in zip(JOINTS, a.degrees()):
                     lo[joint] = min(lo[joint], value)
                     hi[joint] = max(hi[joint], value)
+        for a in self.extremum_angles:
+            for joint, value in zip(JOINTS, a.degrees()):
+                lo[joint] = min(lo[joint], value)
+                hi[joint] = max(hi[joint], value)
         return {joint: (lo[joint], hi[joint]) for joint in JOINTS}
 
     def stability_ok(self, required_margin_mm: float = 0.0) -> bool:
@@ -1160,9 +1203,12 @@ class GaitReport:
             required_margin_mm, (int, float)
         ):
             raise TypeError(
-                f"required_margin_mm must be a number, got {required_margin_mm!r}"
+                f"required_margin_mm must be a number, got {_safe_repr(required_margin_mm)}"
             )
-        req = float(required_margin_mm)
+        try:
+            req = float(required_margin_mm)
+        except OverflowError:
+            return False
         return (
             math.isfinite(self.min_margin_mm)
             and math.isfinite(req)
@@ -1316,6 +1362,167 @@ def _evaluate_phase_sample(
     return sample, failures, solved, max_err, joint_margin
 
 
+_GOLDEN_INVPHI = (math.sqrt(5.0) - 1.0) / 2.0
+_GOLDEN_INVPHI2 = (3.0 - math.sqrt(5.0)) / 2.0
+
+
+def _golden_min(fn: Any, lo: float, hi: float, iters: int = 45) -> float:
+    """Bracketed golden-section minimization on a smooth 1D interval [lo, hi]."""
+    a, b = lo, hi
+    h = b - a
+    if h <= 1e-12:
+        return 0.5 * (a + b)
+    c = a + _GOLDEN_INVPHI2 * h
+    d = a + _GOLDEN_INVPHI * h
+    fc = fn(c)
+    fd = fn(d)
+    for _ in range(iters):
+        if fc < fd:
+            b, d, fd = d, c, fc
+            h = _GOLDEN_INVPHI * h
+            c = a + _GOLDEN_INVPHI2 * h
+            fc = fn(c)
+        else:
+            a, c, fc = c, d, fd
+            h = _GOLDEN_INVPHI * h
+            d = a + _GOLDEN_INVPHI * h
+            fd = fn(d)
+    return 0.5 * (a + b)
+
+
+def _leg_target_for_progress(
+    hexapod: Hexapod,
+    leg: Leg,
+    *,
+    in_contact: bool,
+    p: float,
+    stride_mm: float,
+    lift_mm: float,
+    ux: float,
+    uy: float,
+) -> Vec3:
+    if in_contact:
+        along = stride_mm / 2.0 - stride_mm * p
+        rise = 0.0
+    else:
+        along = -stride_mm / 2.0 + stride_mm * (
+            p - math.sin(2.0 * math.pi * p) / (2.0 * math.pi)
+        )
+        rise = lift_mm * (1.0 - math.cos(2.0 * math.pi * p)) / 2.0
+    n = hexapod.neutral_foot(leg)
+    return Vec3(n.x + along * ux, n.y + along * uy, n.z + rise)
+
+
+def _leg_smooth_metrics(leg: Leg, target: Vec3) -> tuple[float, float, float, float, float]:
+    """Return smooth (rho, reach, coxa, femur, tibia) metrics even slightly past joint/reach bounds."""
+    lx, ly, lz = body_to_leg(leg, target)
+    rho = math.hypot(lx, ly)
+    coxa = math.atan2(ly, lx)
+    r = rho - leg.coxa
+    reach = math.hypot(r, lz)
+    cos_knee = (reach * reach - leg.femur**2 - leg.tibia**2) / (2.0 * leg.femur * leg.tibia)
+    tibia = -math.acos(max(-1.0, min(1.0, cos_knee)))
+    femur = wrap_angle(
+        math.atan2(lz, r)
+        - math.atan2(leg.tibia * math.sin(tibia), leg.femur + leg.tibia * math.cos(tibia))
+    )
+    return rho, reach, coxa, femur, tibia
+
+
+def _refine_leg_cycle_extrema(
+    hexapod: Hexapod,
+    gait: Gait,
+    leg: Leg,
+    *,
+    stride_mm: float,
+    lift_mm: float,
+    heading_deg: float,
+) -> list[tuple[float, Vec3]]:
+    """Find exact continuous swing/stance extrema (rho, reach/tibia, coxa, femur) for one leg."""
+    ux, uy = math.cos(math.radians(heading_deg)), math.sin(math.radians(heading_deg))
+    extrema: list[tuple[float, Vec3]] = []
+    lift_phi = float(gait.swing_start[leg.name])
+    swing_frac = float(gait.swing_fraction)
+    duty_frac = float(gait.duty_factor)
+
+    for in_contact, n_sub in ((False, SWING_CHECK_SUBDIVISIONS), (True, 8)):
+        ps = [q / n_sub for q in range(n_sub + 1)]
+        grid_m = [
+            _leg_smooth_metrics(
+                leg,
+                _leg_target_for_progress(
+                    hexapod,
+                    leg,
+                    in_contact=in_contact,
+                    p=p,
+                    stride_mm=stride_mm,
+                    lift_mm=lift_mm,
+                    ux=ux,
+                    uy=uy,
+                ),
+            )
+            for p in ps
+        ]
+        cand_ps: list[float] = []
+        # Metric index and sign (+1 to minimize, -1 to maximize).
+        # Because tibia is strictly monotonic in reach, min/max reach also captures
+        # exact tibia joint-limit and knee-singularity extrema.
+        objectives = (
+            (0, 1.0),   # min rho (coxa singularity)
+            (1, 1.0),   # min reach / min tibia
+            (1, -1.0),  # max reach / max tibia
+            (2, 1.0),   # min coxa
+            (2, -1.0),  # max coxa
+            (3, 1.0),   # min femur
+            (3, -1.0),  # max femur
+        )
+        for m_idx, sign in objectives:
+            vals = [sign * row[m_idx] for row in grid_m]
+            brackets: list[int] = []
+            for q in range(1, n_sub):
+                if vals[q] <= vals[q - 1] and vals[q] <= vals[q + 1]:
+                    brackets.append(q)
+            if not brackets:
+                q_best = min(range(n_sub + 1), key=vals.__getitem__)
+                if 0 < q_best < n_sub:
+                    brackets.append(q_best)
+            for q in brackets:
+                def _obj(p_val: float, idx: int = m_idx, sgn: float = sign, ic: bool = in_contact) -> float:
+                    t = _leg_target_for_progress(
+                        hexapod,
+                        leg,
+                        in_contact=ic,
+                        p=p_val,
+                        stride_mm=stride_mm,
+                        lift_mm=lift_mm,
+                        ux=ux,
+                        uy=uy,
+                    )
+                    return sgn * _leg_smooth_metrics(leg, t)[idx]
+
+                p_star = _golden_min(_obj, ps[q - 1], ps[q + 1])
+                if not any(abs(p_star - prev) < 1e-9 for prev in cand_ps):
+                    cand_ps.append(p_star)
+
+        for p_star in cand_ps:
+            if in_contact:
+                phi_star = (lift_phi + swing_frac + p_star * duty_frac) % 1.0
+            else:
+                phi_star = (lift_phi + p_star * swing_frac) % 1.0
+            target_star = _leg_target_for_progress(
+                hexapod,
+                leg,
+                in_contact=in_contact,
+                p=p_star,
+                stride_mm=stride_mm,
+                lift_mm=lift_mm,
+                ux=ux,
+                uy=uy,
+            )
+            extrema.append((phi_star, target_star))
+    return extrema
+
+
 def simulate_gait(
     hexapod: Hexapod,
     gait: Gait | str,
@@ -1403,9 +1610,9 @@ def simulate_gait(
                 if not any(f": {leg_name}:" in msg for leg_name in r_failed_legs):
                     failures.append(msg)
 
-    # Interior swing (including apex p=0.5 and high-lift tibia folds) and mid-stance checkpoints,
-    # evaluated whenever not already on the --steps grid so reachability and joint margins cannot
-    # silently change at coarse --steps.
+    # Interior swing (including apex p=0.5) and mid-stance grid checkpoints, followed by
+    # continuous golden-section extremum refinement per leg over each swing and stance interval
+    # so reachability verdicts, joint-limit margins, and joint ranges are invariant to --steps.
     event_set = set(event_phases)
     interior_phases: set[Fraction] = set()
     for leg in hexapod.legs:
@@ -1428,6 +1635,31 @@ def simulate_gait(
         if c_jm[0] < joint_margin[0]:
             joint_margin = c_jm
 
+    extremum_angles: list[JointAngles] = []
+    for leg in hexapod.legs:
+        leg_already_failed = any(f": {leg.name}:" in msg for msg in failures)
+        for phi_star, target_star in _refine_leg_cycle_extrema(
+            hexapod,
+            g,
+            leg,
+            stride_mm=stride_mm,
+            lift_mm=lift_mm,
+            heading_deg=heading_deg,
+        ):
+            try:
+                sol = inverse_kinematics(leg, target_star)
+            except KinematicsError as exc:
+                if not leg_already_failed:
+                    failures.append(f"phi={phi_star:.4f}: {exc}")
+                    targets_total += 1
+                    leg_already_failed = True
+                continue
+            extremum_angles.append(sol)
+            max_err = max(max_err, math.dist(forward_kinematics(leg, sol), target_star))
+            margin, joint = joint_limit_margin_deg(leg, sol)
+            if margin < joint_margin[0]:
+                joint_margin = (margin, f"{leg.name} {joint}")
+
     return GaitReport(
         gait=g.name,
         duty_factor=float(g.duty_factor),
@@ -1445,6 +1677,7 @@ def simulate_gait(
         min_joint_margin_where=joint_margin[1],
         boundary_samples=tuple(boundary_samples),
         targets_total=targets_total,
+        extremum_angles=tuple(extremum_angles),
     )
 
 
@@ -1838,7 +2071,10 @@ DESIGNS = {"recommended": recommended_design, "naive": naive_design}
 
 
 def design_to_dict(design: PowerDesign) -> dict[str, Any]:
-    return asdict(design)
+    raw = asdict(design)
+    raw["rails"] = [{**r, "legs": list(r["legs"])} for r in raw["rails"]]
+    raw["gpio"] = list(raw["gpio"])
+    return raw
 
 
 def design_from_dict(data: Mapping[str, Any]) -> PowerDesign:
@@ -1850,7 +2086,11 @@ def design_from_dict(data: Mapping[str, Any]) -> PowerDesign:
         unknown = set(data) - allowed
         if unknown:
             raise ValueError(f"invalid design: unknown keys {sorted(unknown)}")
-        if "rails" not in data or not isinstance(data["rails"], list):
+        if (
+            "rails" not in data
+            or isinstance(data["rails"], (str, bytes))
+            or not isinstance(data["rails"], Sequence)
+        ):
             raise TypeError("'rails' must be a list of rail objects")
         rails_list: list[Rail] = []
         for idx, raw_rail in enumerate(data["rails"]):
@@ -2085,10 +2325,10 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
             drop_peak, WIRE_DROP_FAIL_FRACTION * rail.voltage_v, "V")
 
         amp = chassis_ampacity_a(rail.wire_awg)
-        sev = "FAIL" if cont > amp else "WARN" if burst > amp else "PASS"
+        sev = "FAIL" if cont > amp else "WARN" if peak_wire_a > amp else "PASS"
         add("wire.ampacity", rail.name, sev,
             f"{rail.wire_awg} AWG chassis rating {amp:g} A vs {cont:.2f} A continuous / "
-            f"{burst:.2f} A burst", cont, amp, "A")
+            f"{burst:.2f} A burst / {startup:.2f} A startup", cont, amp, "A")
 
         if rail.feeds_logic and n:
             add("logic.isolation", rail.name, "WARN",
@@ -2151,11 +2391,35 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
         f"chassis rating {amp_main:g} A vs {i_cont:.1f} A continuous / {peak:.1f} A peak",
         i_cont, amp_main, "A")
     r_main = 2.0 * design.main_feed_one_way_m * awg_resistance_ohm_per_m(design.main_feed_awg)
-    drop_main = i_cont * r_main
-    sev = "WARN" if drop_main > WIRE_DROP_WARN_FRACTION * bat.nominal_v else "PASS"
+    drop_main_cont = i_cont * r_main
+    drop_main_peak = peak * r_main
+    need_v = (
+        max(r.voltage_v for r in design.rails) + design.regulator_dropout_v
+        if design.rails
+        else 0.0
+    )
+    v_reg_nom = bat.nominal_v - drop_main_peak
+    v_reg_cutoff = bat.cutoff_v - drop_main_peak
+    reg_brown_nom = bool(design.rails) and (v_reg_nom < need_v)
+    reg_sag_cutoff = bool(design.rails) and (bat.cutoff_v >= need_v) and (v_reg_cutoff < need_v)
+    if reg_brown_nom or drop_main_peak > WIRE_DROP_FAIL_FRACTION * bat.nominal_v:
+        sev = "FAIL"
+    elif reg_sag_cutoff or drop_main_cont > WIRE_DROP_WARN_FRACTION * bat.nominal_v:
+        sev = "WARN"
+    else:
+        sev = "PASS"
+    if reg_brown_nom:
+        main_note = f" (brownout: below {need_v:.2f} V regulator min at nominal pack)"
+    elif reg_sag_cutoff:
+        main_note = f" (regulator sags below {need_v:.2f} V min near cutoff)"
+    else:
+        main_note = ""
     add("main.drop", f"{design.main_feed_awg} AWG main feed", sev,
-        f"{drop_main:.3f} V continuous drop ({drop_main / bat.nominal_v:.1%} of pack)",
-        drop_main, WIRE_DROP_WARN_FRACTION * bat.nominal_v, "V")
+        f"{design.main_feed_awg} AWG x {design.main_feed_one_way_m:g} m (loop {r_main * 1000:.1f} mOhm): "
+        f"{drop_main_peak:.3f} V at peak ({drop_main_peak / bat.nominal_v:.1%}), "
+        f"{drop_main_cont:.3f} V continuous ({drop_main_cont / bat.nominal_v:.1%}); "
+        f"{v_reg_nom:.2f} V at regulator input ({v_reg_cutoff:.2f} V at cutoff){main_note}",
+        drop_main_peak, WIRE_DROP_FAIL_FRACTION * bat.nominal_v, "V")
 
     fuse = design.main_fuse_a
     if fuse is None:
@@ -2487,7 +2751,7 @@ def render_svg(hexapod: Hexapod, report: GaitReport, required_margin_mm: float =
     x0, x1 = side + 46.0, width - side
     y0, y1 = chart_top, chart_top + chart_h
     finite = [s.margin_mm for s in report.all_samples if math.isfinite(s.margin_mm)]
-    ticks = _nice_ticks(min(0.0, min(finite, default=0.0)), max(finite, default=1.0))
+    ticks = _nice_ticks(min(0.0, min(finite, default=0.0)), max(0.0, max(finite, default=1.0)))
     lo, hi = ticks[0], ticks[-1]
 
     def cpx(phase: float, margin: float) -> tuple[float, float]:
@@ -2506,7 +2770,7 @@ def render_svg(hexapod: Hexapod, report: GaitReport, required_margin_mm: float =
         tx, _ = cpx(tick, lo)
         _el(chart, "text", f"{tick:g}", x=tx, y=y1 + 16, font_size=10, fill=_MUTED,
             text_anchor="middle")
-    if lo < 0.0:
+    if lo < 0.0 <= hi:
         _, zy = cpx(0.0, 0.0)
         _el(chart, "line", x1=x0, y1=zy, x2=x1, y2=zy, stroke=_BAD, stroke_width=1)
     ordered_samples = sorted(

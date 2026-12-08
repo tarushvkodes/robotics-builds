@@ -81,6 +81,20 @@ Vec3 = tuple[float, float, float]
 Quad = tuple[float, float, float, float]
 
 
+def _safe_repr(value: object, *, _depth: int = 0) -> str:
+    """Format values safely without tripping Python's 4300-digit int->str limit."""
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
+        digits = int(value.bit_length() * 0.30103) + 1
+        return f"<int (~{digits} digits)>"
+    if _depth < 3:
+        if isinstance(value, tuple):
+            inner = ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value)
+            return f"({inner},)" if len(value) == 1 else f"({inner})"
+        if isinstance(value, list):
+            return "[" + ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value) + "]"
+    return repr(value)
+
+
 def _is_finite_real(value: object) -> bool:
     """Return True iff value is a real int/float that converts to a finite IEEE-754 float."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -135,7 +149,7 @@ class RoomSpec:
         for name in positive:
             value = getattr(self, name)
             if not (_is_finite_real(value) and value > 0.0):
-                raise ValueError(f"{name} must be a positive number, got {value!r}")
+                raise ValueError(f"{name} must be a positive number, got {_safe_repr(value)}")
         for name in (
             "anchor_drop_m",
             "payload_kg",
@@ -145,50 +159,50 @@ class RoomSpec:
         ):
             value = getattr(self, name)
             if not (_is_finite_real(value) and value >= 0.0):
-                raise ValueError(f"{name} must be zero or positive, got {value!r}")
+                raise ValueError(f"{name} must be zero or positive, got {_safe_repr(value)}")
         if self.min_tension_n >= self.tension_limit_n:
             raise ValueError("min_tension_n must be below tension_limit_n")
         if not (ROOM_SIDE_BOUNDS_M[0] <= self.length_m <= ROOM_SIDE_BOUNDS_M[1]):
             raise ValueError(
                 f"length_m must be between {ROOM_SIDE_BOUNDS_M[0]:g} and {ROOM_SIDE_BOUNDS_M[1]:g} m, "
-                f"got {self.length_m!r}"
+                f"got {_safe_repr(self.length_m)}"
             )
         if not (ROOM_SIDE_BOUNDS_M[0] <= self.width_m <= ROOM_SIDE_BOUNDS_M[1]):
             raise ValueError(
                 f"width_m must be between {ROOM_SIDE_BOUNDS_M[0]:g} and {ROOM_SIDE_BOUNDS_M[1]:g} m, "
-                f"got {self.width_m!r}"
+                f"got {_safe_repr(self.width_m)}"
             )
         if not (ROOM_HEIGHT_BOUNDS_M[0] <= self.height_m <= ROOM_HEIGHT_BOUNDS_M[1]):
             raise ValueError(
                 f"height_m must be between {ROOM_HEIGHT_BOUNDS_M[0]:g} and "
-                f"{ROOM_HEIGHT_BOUNDS_M[1]:g} m, got {self.height_m!r}"
+                f"{ROOM_HEIGHT_BOUNDS_M[1]:g} m, got {_safe_repr(self.height_m)}"
             )
         if self.gripper_rod_m > MAX_GRIPPER_ROD_M:
             raise ValueError(
-                f"gripper_rod_m must be <= {MAX_GRIPPER_ROD_M:g} m, got {self.gripper_rod_m!r}"
+                f"gripper_rod_m must be <= {MAX_GRIPPER_ROD_M:g} m, got {_safe_repr(self.gripper_rod_m)}"
             )
         if self.gripper_mass_kg > MAX_GRIPPER_MASS_KG:
             raise ValueError(
-                f"gripper_mass_kg must be <= {MAX_GRIPPER_MASS_KG:g} kg, got {self.gripper_mass_kg!r}"
+                f"gripper_mass_kg must be <= {MAX_GRIPPER_MASS_KG:g} kg, got {_safe_repr(self.gripper_mass_kg)}"
             )
         if self.payload_kg > MAX_PAYLOAD_KG:
             raise ValueError(
-                f"payload_kg must be <= {MAX_PAYLOAD_KG:g} kg, got {self.payload_kg!r}"
+                f"payload_kg must be <= {MAX_PAYLOAD_KG:g} kg, got {_safe_repr(self.payload_kg)}"
             )
         if self.tension_limit_n > MAX_TENSION_LIMIT_N:
             raise ValueError(
-                f"tension_limit_n must be <= {MAX_TENSION_LIMIT_N:g} N, got {self.tension_limit_n!r}"
+                f"tension_limit_n must be <= {MAX_TENSION_LIMIT_N:g} N, got {_safe_repr(self.tension_limit_n)}"
             )
         if self.spool_reserve_m > MAX_SPOOL_RESERVE_M:
             raise ValueError(
-                f"spool_reserve_m must be <= {MAX_SPOOL_RESERVE_M:g} m, got {self.spool_reserve_m!r}"
+                f"spool_reserve_m must be <= {MAX_SPOOL_RESERVE_M:g} m, got {_safe_repr(self.spool_reserve_m)}"
             )
         if self.tie_off_m > MAX_TIE_OFF_M:
-            raise ValueError(f"tie_off_m must be <= {MAX_TIE_OFF_M:g} m, got {self.tie_off_m!r}")
+            raise ValueError(f"tie_off_m must be <= {MAX_TIE_OFF_M:g} m, got {_safe_repr(self.tie_off_m)}")
         if not (CUT_INCREMENT_BOUNDS_M[0] <= self.cut_increment_m <= CUT_INCREMENT_BOUNDS_M[1]):
             raise ValueError(
                 f"cut_increment_m must be between {CUT_INCREMENT_BOUNDS_M[0]:g} and "
-                f"{CUT_INCREMENT_BOUNDS_M[1]:g} m, got {self.cut_increment_m!r}"
+                f"{CUT_INCREMENT_BOUNDS_M[1]:g} m, got {_safe_repr(self.cut_increment_m)}"
             )
         if self.anchor_drop_m >= self.height_m:
             raise ValueError("anchor_drop_m must be smaller than the ceiling height")
@@ -542,18 +556,18 @@ def solve_statics(
     only when even the non-negative set is empty.
     """
     if not (_is_finite_real(weight_n) and weight_n > 0.0):
-        raise ValueError(f"weight_n must be finite and > 0, got {weight_n!r}")
+        raise ValueError(f"weight_n must be finite and > 0, got {_safe_repr(weight_n)}")
     if not (_is_finite_real(min_tension_n) and min_tension_n >= 0.0):
-        raise ValueError(f"min_tension_n must be finite and >= 0, got {min_tension_n!r}")
+        raise ValueError(f"min_tension_n must be finite and >= 0, got {_safe_repr(min_tension_n)}")
     if not (_is_finite_real(tension_limit_n) and tension_limit_n > min_tension_n):
         raise ValueError(
-            f"tension_limit_n must be finite and > min_tension_n, got {tension_limit_n!r}"
+            f"tension_limit_n must be finite and > min_tension_n, got {_safe_repr(tension_limit_n)}"
         )
     if len(hub) != 3 or any(not _is_finite_real(c) for c in hub):
-        raise ValueError(f"hub must be 3 finite coordinates, got {hub!r}")
+        raise ValueError(f"hub must be 3 finite coordinates, got {_safe_repr(hub)}")
     for idx, exit_pt in enumerate(exits):
         if len(exit_pt) != 3 or any(not _is_finite_real(c) for c in exit_pt):
-            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {exit_pt!r}")
+            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {_safe_repr(exit_pt)}")
     columns = line_directions(hub, exits)
     n = nullspace_vector(columns)
     wrench = (0.0, 0.0, float(weight_n))
@@ -617,16 +631,16 @@ def max_supported_weight_n(
     constraints are active; every vertex is enumerated and checked exactly.
     """
     if not (_is_finite_real(min_tension_n) and min_tension_n >= 0.0):
-        raise ValueError(f"min_tension_n must be finite and >= 0, got {min_tension_n!r}")
+        raise ValueError(f"min_tension_n must be finite and >= 0, got {_safe_repr(min_tension_n)}")
     if not (_is_finite_real(tension_limit_n) and tension_limit_n > min_tension_n):
         raise ValueError(
-            f"tension_limit_n must be finite and > min_tension_n, got {tension_limit_n!r}"
+            f"tension_limit_n must be finite and > min_tension_n, got {_safe_repr(tension_limit_n)}"
         )
     if len(hub) != 3 or any(not _is_finite_real(c) for c in hub):
-        raise ValueError(f"hub must be 3 finite coordinates, got {hub!r}")
+        raise ValueError(f"hub must be 3 finite coordinates, got {_safe_repr(hub)}")
     for idx, exit_pt in enumerate(exits):
         if len(exit_pt) != 3 or any(not _is_finite_real(c) for c in exit_pt):
-            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {exit_pt!r}")
+            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {_safe_repr(exit_pt)}")
     columns = line_directions(hub, exits)
     n = nullspace_vector(columns)
     unit = min_norm_solution(columns, (0.0, 0.0, 1.0))
@@ -656,19 +670,19 @@ def solve_hub(
     """Statics for a hub at (x, y, z) inside the room, using the spec payload unless overridden."""
     for name, coord in (("x", x), ("y", y), ("z", z)):
         if not _is_finite_real(coord):
-            raise ValueError(f"{name} must be a finite number, got {coord!r}")
+            raise ValueError(f"{name} must be a finite number, got {_safe_repr(coord)}")
     if not (0.0 <= x <= spec.length_m):
-        raise ValueError(f"hub x={x!r} is outside room bounds [0, {spec.length_m}]")
+        raise ValueError(f"hub x={_safe_repr(x)} is outside room bounds [0, {spec.length_m}]")
     if not (0.0 <= y <= spec.width_m):
-        raise ValueError(f"hub y={y!r} is outside room bounds [0, {spec.width_m}]")
+        raise ValueError(f"hub y={_safe_repr(y)} is outside room bounds [0, {spec.width_m}]")
     if not (0.0 <= z < spec.anchor_z_m):
-        raise ValueError(f"hub z={z!r} is outside valid height [0, {spec.anchor_z_m})")
+        raise ValueError(f"hub z={_safe_repr(z)} is outside valid height [0, {spec.anchor_z_m})")
     if payload_kg is None:
         payload = spec.payload_kg
     else:
         if not (_is_finite_real(payload_kg) and 0.0 <= payload_kg <= MAX_PAYLOAD_KG):
             raise ValueError(
-                f"payload_kg must be a finite number in [0, {MAX_PAYLOAD_KG:g}], got {payload_kg!r}"
+                f"payload_kg must be a finite number in [0, {MAX_PAYLOAD_KG:g}], got {_safe_repr(payload_kg)}"
             )
         payload = float(payload_kg)
     weight = (spec.gripper_mass_kg + payload) * G
@@ -816,7 +830,7 @@ def _sample(spec: RoomSpec, x: float, y: float, z: float) -> Sample:
 
 def _require_grid_count(name: str, count: object) -> int:
     if isinstance(count, bool) or not isinstance(count, int) or count < 2:
-        raise ValueError(f"{name} must be an integer >= 2, got {count!r}")
+        raise ValueError(f"{name} must be an integer >= 2, got {_safe_repr(count)}")
     return count
 
 
@@ -915,14 +929,14 @@ def power_line_budget(
         ("ohm_per_m", ohm_per_m),
     ):
         if not (_is_finite_real(val) and val > 0.0):
-            raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+            raise ValueError(f"{name} must be finite and > 0, got {_safe_repr(val)}")
     if isinstance(conductors, bool) or not isinstance(conductors, int) or conductors < 1:
-        raise ValueError(f"conductors must be an integer >= 1, got {conductors!r}")
+        raise ValueError(f"conductors must be an integer >= 1, got {_safe_repr(conductors)}")
     resistance = ohm_per_m * length_m * conductors
     rows: list[tuple[float, float | None, float | None]] = []
     for load in loads_w:
         if not (_is_finite_real(load) and load >= 0.0):
-            raise ValueError(f"load must be finite and >= 0, got {load!r}")
+            raise ValueError(f"load must be finite and >= 0, got {_safe_repr(load)}")
         disc = supply_v * supply_v - 4.0 * load * resistance
         if disc < 0.0:
             rows.append((load, None, None))
@@ -1363,9 +1377,9 @@ _FONT = "Helvetica, Arial, sans-serif"
 def tension_fill(value_n: float, limit_n: float) -> str:
     """Sequential blue ramp from 0 N (light) to the brake limit (dark)."""
     if not _is_finite_real(value_n):
-        raise ValueError(f"value_n must be a finite number, got {value_n!r}")
+        raise ValueError(f"value_n must be a finite number, got {_safe_repr(value_n)}")
     if not (_is_finite_real(limit_n) and limit_n > 0.0):
-        raise ValueError(f"limit_n must be a finite number > 0, got {limit_n!r}")
+        raise ValueError(f"limit_n must be a finite number > 0, got {_safe_repr(limit_n)}")
     u = min(max(value_n / limit_n, 0.0), 1.0)
     for (u0, c0), (u1, c1) in itertools.pairwise(_RAMP):
         if u <= u1:
@@ -1673,12 +1687,30 @@ def render_svg(analysis: RoomAnalysis) -> str:
     if spec.ceiling_fan_blade_z_m is not None:
         notes.append(f"Dotted line: ceiling fan blades, z {spec.ceiling_fan_blade_z_m:.2f} m.")
     if center.max_hub_z_m is not None:
-        svg_max_z = math.floor(center.max_hub_z_m * 100.0 + 1e-9) / 100.0
-        svg_tip_z = svg_max_z - spec.gripper_rod_m
-        notes.append(
-            f"Marker: highest safe hub at the room center, z {svg_max_z:.2f} m, gripper tip "
-            f"{svg_tip_z:.2f} m."
+        lower_bound = (
+            max(spec.floor_reach_z_m, center.min_hub_z_m)
+            if center.min_hub_z_m is not None
+            else spec.floor_reach_z_m
         )
+        svg_cm_z = math.floor(center.max_hub_z_m * 100.0 + 1e-9) / 100.0
+        svg_mm_z = _floor_mm(center.max_hub_z_m)
+        if svg_cm_z >= lower_bound - 1e-12:
+            svg_tip_z = max(0.0, svg_cm_z - spec.gripper_rod_m)
+            notes.append(
+                f"Marker: highest safe hub at the room center, z {svg_cm_z:.2f} m, gripper tip "
+                f"{svg_tip_z:.2f} m."
+            )
+        elif svg_mm_z >= lower_bound - 1e-12:
+            svg_tip_z = max(0.0, svg_mm_z - spec.gripper_rod_m)
+            notes.append(
+                f"Marker: highest safe hub at the room center, z {svg_mm_z:.3f} m, gripper tip "
+                f"{svg_tip_z:.3f} m."
+            )
+        else:
+            notes.append(
+                f"Marker: safe hub band at the room center ({lower_bound:.4f}-"
+                f"{center.max_hub_z_m:.4f} m) is narrower than 1 mm."
+            )
     notes.append(
         f"Gray bands: above the line exits, or hub below {z_reach:.2f} m (gripper in the floor)."
     )

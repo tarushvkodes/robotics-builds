@@ -240,6 +240,15 @@ _IDIOMATIC_RIGHT_RE = re.compile(
     r"(?:,\s*(?:all\s+)?right\s*\??(?=\s|$|[.!?])|\ball\s+right\b|\bright\s+(?:now|away|here|there)\b)",
     re.IGNORECASE,
 )
+_NON_SPATIAL_HYPHEN_COMPOUND_RE = re.compile(
+    r"\b("
+    r"close|pop|stand|follow|heads|back|set|check|warm|turn|sign|log|start|build|clean|"
+    r"line|round|wrap|pick|mix|make|scale|speed|hook|mock|mash|hang|dress|push|pull|sit|step|catch|"
+    r"drop|shut|lock|top|run|break|slow|cool|count|melt|mark|hand|show|touch|tear|write|cut|crack|"
+    r"draw|fall|knock|lay|let|low|narrow|put|take|wind"
+    r")-(up|down)(s?)\b",
+    re.IGNORECASE,
+)
 
 
 def _normalize_text(text: str) -> str:
@@ -249,6 +258,9 @@ def _normalize_text(text: str) -> str:
     # preserve unary minus before digits, and replace remaining punctuation with spaces.
     for apos in ("\u2018", "\u2019", "\u02bc", "`"):
         lowered = lowered.replace(apos, "'")
+    # Collapse non-spatial hyphenated compounds (e.g. close-up, drop-down, shut-down) into single
+    # tokens before stripping hyphens so trailing -up/-down never triggers LOOK_UP/LOOK_DOWN.
+    lowered = _NON_SPATIAL_HYPHEN_COMPOUND_RE.sub(r"\1\2\3", lowered)
     # Strip thousands separators (e.g. 1,000 or 1,000,000) before normalizing decimal commas (e.g. 30,5).
     lowered = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", lowered)
     lowered = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))", ".", lowered)
@@ -290,10 +302,15 @@ def _extract_angle_deg(normalized: str) -> float | None:
     match = _ANGLE_WITH_UNIT_RE.search(normalized) or _ANGLE_AFTER_DIR_RE.search(normalized)
     if not match:
         return None
+    token = match.group(1)
+    if token.startswith("-"):
+        return None
     try:
-        value = float(match.group(1))
+        value = float(token)
     except ValueError:
         return None
+    if math.isinf(value) and value > 0.0:
+        return 180.0
     if not math.isfinite(value) or value < 0.0:
         return None
     return value
@@ -906,6 +923,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.ascii and args.command is None:
         parser.error("--ascii is only valid with --command.")
+    if args.ascii and args.json_only:
+        parser.error("--ascii cannot be combined with --json.")
     if args.interactions_per_day is not None and not args.cost:
         parser.error("--interactions-per-day is only valid with --cost.")
     if args.json_only and not (args.cost or args.demo or args.command is not None):

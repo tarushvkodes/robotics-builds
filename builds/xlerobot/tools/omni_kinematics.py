@@ -55,16 +55,30 @@ _DEFAULT_CONTACTOR_COIL_W: float = 1.92  # Typical 12 V / 160 mA automotive SPST
 _STS3215_STALL_CURRENT_7V4_A: float = 2.7  # Datasheet approximation at 7.4V
 
 
+def _safe_repr(value: object, *, _depth: int = 0) -> str:
+    """Format values safely without tripping Python's 4300-digit int->str limit."""
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
+        digits = int(value.bit_length() * 0.30103) + 1
+        return f"<int (~{digits} digits)>"
+    if _depth < 3:
+        if isinstance(value, tuple):
+            inner = ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value)
+            return f"({inner},)" if len(value) == 1 else f"({inner})"
+        if isinstance(value, list):
+            return "[" + ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value) + "]"
+    return repr(value)
+
+
 def _require_finite(name: str, value: float) -> float:
     """Validate that a numeric input is a finite float (never bool, NaN, Inf, or int overflow)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} must be a finite number (got {value!r}).")
+        raise TypeError(f"{name} must be a finite number (got {_safe_repr(value)}).")
     try:
         val = float(value)
     except OverflowError as exc:
-        raise ValueError(f"{name} overflows IEEE-754 float.") from exc
+        raise ValueError(f"{name} overflows IEEE-754 float: {_safe_repr(value)}.") from exc
     if not math.isfinite(val):
-        raise ValueError(f"{name} must be finite (got {value!r}).")
+        raise ValueError(f"{name} must be finite (got {_safe_repr(value)}).")
     return val
 
 
@@ -72,7 +86,7 @@ def _require_finite_positive(name: str, value: float) -> float:
     """Validate that a numeric input is finite and strictly > 0."""
     val = _require_finite(name, value)
     if val <= 0.0:
-        raise ValueError(f"{name} must be finite and strictly positive (got {value!r}).")
+        raise ValueError(f"{name} must be finite and strictly positive (got {_safe_repr(value)}).")
     return val
 
 
@@ -80,16 +94,16 @@ def _require_finite_non_negative(name: str, value: float) -> float:
     """Validate that a numeric input is finite and >= 0."""
     val = _require_finite(name, value)
     if val < 0.0:
-        raise ValueError(f"{name} must be finite and non-negative (got {value!r}).")
+        raise ValueError(f"{name} must be finite and non-negative (got {_safe_repr(value)}).")
     return val
 
 
 def _require_int_min(name: str, value: int, minimum: int) -> int:
     """Validate that a count is a real integer >= minimum (rejecting bool and float)."""
     if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an integer >= {minimum} (got {value!r}).")
+        raise TypeError(f"{name} must be an integer >= {minimum} (got {_safe_repr(value)}).")
     if value < minimum:
-        raise ValueError(f"{name} must be an integer >= {minimum} (got {value!r}).")
+        raise ValueError(f"{name} must be an integer >= {minimum} (got {_safe_repr(value)}).")
     return value
 
 
@@ -566,11 +580,11 @@ class PowerProfile:
         cams = _require_int_min("camera_count", self.camera_count, 0)
         if cams > _MAX_CAMERA_COUNT:
             raise ValueError(
-                f"camera_count={self.camera_count!r} exceeds supported limit {_MAX_CAMERA_COUNT}."
+                f"camera_count={_safe_repr(self.camera_count)} exceeds supported limit {_MAX_CAMERA_COUNT}."
             )
         if not isinstance(self.include_onboard_sbc, bool):
             raise TypeError(
-                f"include_onboard_sbc must be a bool (got {self.include_onboard_sbc!r})."
+                f"include_onboard_sbc must be a bool (got {_safe_repr(self.include_onboard_sbc)})."
             )
 
 
@@ -678,7 +692,7 @@ class BatterySpec:
         buck_n = _require_int_min("servo_buck_count", self.servo_buck_count, 1)
         if buck_n > _MAX_BUCK_COUNT:
             raise ValueError(
-                f"servo_buck_count={self.servo_buck_count!r} exceeds limit {_MAX_BUCK_COUNT}."
+                f"servo_buck_count={_safe_repr(self.servo_buck_count)} exceeds limit {_MAX_BUCK_COUNT}."
             )
 
         for label, frac in (
@@ -764,7 +778,7 @@ def estimate_power_budget(
 
     if include_onboard_sbc is not None and not isinstance(include_onboard_sbc, bool):
         raise TypeError(
-            f"include_onboard_sbc must be a bool or None (got {include_onboard_sbc!r})."
+            f"include_onboard_sbc must be a bool or None (got {_safe_repr(include_onboard_sbc)})."
         )
     bat = battery or BatterySpec()
     use_sbc = prof.include_onboard_sbc if include_onboard_sbc is None else include_onboard_sbc

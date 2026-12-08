@@ -66,18 +66,20 @@ EXPECTED_BOM_HEADERS: tuple[str, ...] = (
 )
 
 _NEGATED_VOLT_RE = re.compile(
-    r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+(?:DC\s*)?\d+(?:\.\d+)?\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])",
+    r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+(?:DC\s*)?\d+(?:\.\d+)?\s*-?\s*V(?:DC|OLTS?)?"
+    r"(?:\s*(?:/|\b(?:OR|NOR)\b)\s*(?:DC\s*)?\d+(?:\.\d+)?\s*-?\s*V(?:DC|OLTS?)?)*(?![A-Z])",
     re.IGNORECASE,
 )
 _NEGATED_RATIO_RE = re.compile(
     r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+"
-    r"(?:1(?:\.0+)?\s*[:/]\s*\d{2,4}(?:\.\d+)?|\d{2,4}(?:\.\d+)?\s*:\s*1(?:\.0+)?)(?![.\d])",
+    r"(?:1(?:\.0+)?\s*[:/]\s*\d{2,4}(?:\.\d+)?|\d{2,4}(?:\.\d+)?\s*[:/]\s*1(?:\.0+)?)(?![.\d])(?!/\d)",
     re.IGNORECASE,
 )
 _AC_MAINS_VOLT_RE = re.compile(
-    r"(?:\bAC\s*)?(?<![.\d])(?:100|110|115|120)\s*[-–~/]\s*(?:220|230|240)\s*-?\s*V(?:AC|OLTS?)?(?:\s*AC)?(?![A-Z])"
-    r"|\bAC\s*(?:100|110|115|120|220|230|240)\s*-?\s*V(?:AC|OLTS?)?(?![A-Z])"
-    r"|(?<![.\d])(?:100|110|115|120|220|230|240)\s*-?\s*V(?:AC|\s*AC)\b",
+    r"(?:\bAC\s*)?(?<![.\d])(?:85|90|100|110|115|120)\s*(?:V(?:AC|OLTS?)?)?\s*[-–~/]\s*"
+    r"(?:220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?:\s*AC)?(?![A-Z])"
+    r"|\bAC\s*(?:85|90|100|110|115|120|220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?![A-Z])"
+    r"|(?<![.\d])(?:85|90|100|110|115|120|220|230|240|250|264|265)\s*-?\s*V(?:AC|\s*AC)\b",
     re.IGNORECASE,
 )
 _TWELVE_V_RE = re.compile(
@@ -93,7 +95,7 @@ _AMP_RE = re.compile(
     re.IGNORECASE,
 )
 _GEAR_RATIO_RE = re.compile(
-    r"(?<![.\d])(?:1(?:\.0+)?\s*[:/]\s*(\d{2,4}(?:\.\d+)?)|(\d{2,4}(?:\.\d+)?)\s*:\s*1(?:\.0+)?)(?![.\d])"
+    r"(?<!\d/)(?<![.\d])(?:1(?:\.0+)?\s*[:/]\s*(\d{2,4}(?:\.\d+)?)|(\d{2,4}(?:\.\d+)?)\s*[:/]\s*1(?:\.0+)?)(?![.\d])(?!/\d)"
 )
 _C_CODE_RE = re.compile(r"(?:(?<![A-Z0-9])|STS?3215[-_ ]?)(C\d{3})(?![A-Z0-9])")
 _SERVO_CONTENT_RE = re.compile(
@@ -104,7 +106,19 @@ _PSU_CONTENT_RE = re.compile(
     r"\b(?:PSU|POWER\s+SUPPL(?:Y|IES)|SWITCHING\s+(?:POWER\s+)?SUPPL(?:Y|IES)|POWER\s+BRICK|"
     r"(?:AC\s*/?\s*DC|DC)\s+BRICK|POWER\s+ADAPTER|WALL\s+ADAPTER|WALL\s+WART|DC\s+ADAPTER|"
     r"AC\s*/?\s*DC\s+ADAPTER|PHONE\s+CHARGER|BATTERY\s+CHARGER|CHARGER|BARREL\s+SUPPLY|"
+    r"POWER\s*BANK|WALL\s+PLUG|(?:AC|DC|USB(?:-?C)?|GAN|PD)\s+PLUG|GAN|"
+    r"PD\s+TRIGGER|TRIGGER\s+(?:CABLE|MODULE|BOARD|ADAPTER|PIGTAIL)|DECOY|"
+    r"(?:PD|POWER\s+DELIVERY)\s+MODULE|"
+    r"DC[-\s]*DC|BUCK|BOOST|STEP[-\s]*DOWN|STEP[-\s]*UP|"
+    r"(?:VOLTAGE|POWER|BUCK|BOOST|DC)\s+(?:CONVERTER|REGULATOR)|"
     r"SMPS|LRS-\d+|SUPPLY)\b",
+    re.IGNORECASE,
+)
+_USB_DATA_CABLE_BLOCKLIST_RE = re.compile(
+    r"(?:\b(?:trigger|decoy|barrel|buck|boost|converter|regulator|power\s*bank|"
+    r"power\s+delivery\s+module|pd\s+module|"
+    r"gan|wall|plug|brick|charger|adapter|supply|psu|dc[-\s]*dc|step[-\s]*down|step[-\s]*up)\b"
+    r"|(?<![.\d])5\.5(?![.\d]))",
     re.IGNORECASE,
 )
 _SERVO_NON_ACTUATOR_EXCLUDE = (
@@ -143,9 +157,6 @@ _DRIVER_BOARD_PHRASES = (
 _DRIVER_BOARD_EXCLUDE = ("cable", "wire", "harness", "extension", "hub", "splitter", "cord")
 _PSU_BARE_VOLT_EXCLUDE = ("cable", "wire", "cord", "webcam", "camera")
 _PSU_PASSIVE_ACCESSORY_EXCLUDE = (
-    "usb-c",
-    "usb c",
-    "data cable",
     "splitter",
     "y-cable",
     "y-cord",
@@ -224,11 +235,34 @@ def _check_finite_json_tree(value: Any, path: str = "$") -> None:
             _check_finite_json_tree(item, f"{path}[{idx}]")
 
 
-def _safe_int_repr(value: Any) -> str:
+def _safe_int_repr(value: Any, *, _depth: int = 0) -> str:
     """Format values safely without triggering Python's 4300-digit int-to-str limit."""
     if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 64:
         return f"<int({value.bit_length()} bits)>"
+    if _depth < 3:
+        if isinstance(value, tuple):
+            inner = ", ".join(_safe_int_repr(v, _depth=_depth + 1) for v in value)
+            return f"({inner},)" if len(value) == 1 else f"({inner})"
+        if isinstance(value, list):
+            return "[" + ", ".join(_safe_int_repr(v, _depth=_depth + 1) for v in value) + "]"
+        if isinstance(value, dict):
+            pairs = ", ".join(
+                f"{_safe_int_repr(k, _depth=_depth + 1)}: {_safe_int_repr(v, _depth=_depth + 1)}"
+                for k, v in value.items()
+            )
+            return "{" + pairs + "}"
     return repr(value)
+
+
+def _safe_str(value: Any) -> str:
+    """Stringify arbitrary values without hitting Python's 4300-digit int-to-str limit."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 64:
+        return _safe_int_repr(value)
+    if isinstance(value, (tuple, list, dict)):
+        return _safe_int_repr(value)
+    return str(value)
 
 
 def _sanitize_summary_value(value: Any) -> Any:
@@ -238,7 +272,7 @@ def _sanitize_summary_value(value: Any) -> Any:
     if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 64:
         return _safe_int_repr(value)
     if isinstance(value, dict):
-        return {str(k): _sanitize_summary_value(v) for k, v in value.items()}
+        return {_safe_str(k): _sanitize_summary_value(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_sanitize_summary_value(v) for v in value]
     return value
@@ -549,7 +583,7 @@ def normalize_variant(raw: str | None) -> str:
     """
     if raw is None:
         return "UNSPECIFIED"
-    text = str(raw).strip().upper()
+    text = _safe_str(raw).strip().upper()
     if not text:
         return "UNSPECIFIED"
 
@@ -583,10 +617,10 @@ def normalize_variant(raw: str | None) -> str:
 
 
 def normalize_gear_ratio(raw: str | None) -> str | None:
-    """Normalize gear ratio notation (e.g., '1:191', '1/191', '191:1', '1:191.0') to '1/NNN'."""
+    """Normalize gear ratio notation (e.g., '1:191', '1/191', '191:1', '191/1', '1:191.0') to '1/NNN'."""
     if raw is None:
         return None
-    text = str(raw).strip()
+    text = _safe_str(raw).strip()
     if not text:
         return None
     m = _GEAR_RATIO_RE.fullmatch(text)
@@ -613,7 +647,8 @@ def _check_variant_traps(
 ) -> str:
     """Check universal variant traps (C047 12V, SKU conflicts, ambiguous listings, unknown codes)."""
     variant = normalize_variant(raw_variant)
-    raw_upper = str(raw_variant or "").upper()
+    raw_display = _safe_str(raw_variant)
+    raw_upper = _safe_str(raw_variant or "").upper()
     raw_no_neg = _strip_negated_voltages(raw_upper)
 
     if variant == "C047" or "C047" in raw_upper or _TWELVE_V_RE.search(raw_no_neg):
@@ -622,7 +657,7 @@ def _check_variant_traps(
             "ERROR",
             "FORBIDDEN_12V_C047",
             location,
-            f"Rejected 12 V / C047 servo ('{raw_variant}'): {FORBIDDEN_VARIANTS['C047']}",
+            f"Rejected 12 V / C047 servo ('{raw_display}'): {FORBIDDEN_VARIANTS['C047']}",
         )
         return "C047"
 
@@ -633,7 +668,7 @@ def _check_variant_traps(
             "SKU_VARIANT_CONFLICT",
             location,
             (
-                f"Conflicting Seeed SKU and C-code in ('{raw_variant}'): "
+                f"Conflicting Seeed SKU and C-code in ('{raw_display}'): "
                 "Seeed 101090141=C044 and 101090142=C046; resolve mismatch before ordering."
             ),
         )
@@ -646,7 +681,7 @@ def _check_variant_traps(
             "UNSPECIFIED_VARIANT_TRAP",
             location,
             (
-                f"Ambiguous multi-variant listing ('{raw_variant}'): "
+                f"Ambiguous multi-variant listing ('{raw_display}'): "
                 "specify exactly one confirmed variant (C001, C044, or C046) per line/joint."
             ),
         )
@@ -669,7 +704,7 @@ def _check_variant_traps(
             "UNSPECIFIED_VARIANT_TRAP",
             location,
             (
-                f"Unspecified servo variant ('{raw_variant}'): vague listings that omit "
+                f"Unspecified servo variant ('{raw_display}'): vague listings that omit "
                 "C001/C044/C046 often ship C001-only or 12 V C047. Confirm exact variant code."
             ),
         )
@@ -694,7 +729,7 @@ def _check_variant_traps(
             "WRONG_VOLTAGE",
             location,
             (
-                f"Variant string '{raw_variant}' specifies non-7.4 V rating {volts_in_text} V; "
+                f"Variant string '{raw_display}' specifies non-7.4 V rating {volts_in_text} V; "
                 "SO-101 requires 7.4 V nominal STS3215 servos."
             ),
         )
@@ -708,7 +743,7 @@ def _check_variant_traps(
             "GEAR_RATIO_MISMATCH",
             location,
             (
-                f"Variant string '{raw_variant}' states gear ratio {ratios_in_text}, "
+                f"Variant string '{raw_display}' states gear ratio {ratios_in_text}, "
                 f"contradicting {variant} ({expected_ratio})."
             ),
         )
@@ -723,7 +758,18 @@ def _check_system_peripherals(
     skip_psu_voltage_check: bool = False,
 ) -> None:
     """Validate revision, Waveshare driver boards, 5 V power supplies, and USB camera."""
-    revision = str(manifest.get("revision", "SO-101")).strip().upper()
+    raw_revision = manifest.get("revision", "SO-101")
+    if not isinstance(raw_revision, str):
+        _add_issue(
+            issues,
+            "ERROR",
+            "INVALID_REVISION",
+            "revision",
+            f"Revision must be a string (expected 'SO-101'); got {_safe_int_repr(raw_revision)}.",
+        )
+        revision = ""
+    else:
+        revision = raw_revision.strip().upper()
     if "SO-100" in revision or "SO100" in revision:
         _add_issue(
             issues,
@@ -828,7 +874,8 @@ def _validate_joint_entries(
             _add_issue(issues, "ERROR", "INVALID_ENTRY", loc, "Servo entry must be a JSON object.")
             continue
 
-        arm = str(entry.get("arm", "")).strip().lower()
+        raw_arm = entry.get("arm", "")
+        arm = raw_arm.strip().lower() if isinstance(raw_arm, str) else ""
         joint_idx = entry.get("joint_idx")
         if (
             arm not in {"follower", "leader"}
@@ -842,7 +889,7 @@ def _validate_joint_entries(
                 "INVALID_ARM_OR_JOINT",
                 loc,
                 (
-                    f"Invalid arm/joint_idx ({arm!r}, {_safe_int_repr(joint_idx)}); "
+                    f"Invalid arm/joint_idx ({_safe_int_repr(raw_arm)}, {_safe_int_repr(joint_idx)}); "
                     "expected arm in follower|leader and joint_idx 1..6."
                 ),
             )
@@ -863,7 +910,7 @@ def _validate_joint_entries(
                     "JOINT_NAME_MISMATCH",
                     slot_loc,
                     (
-                        f"Joint name mismatch at {slot_loc}: got {raw_joint_name!r}, "
+                        f"Joint name mismatch at {slot_loc}: got {_safe_int_repr(raw_joint_name)}, "
                         f"expected canonical {spec.joint_name!r}."
                     ),
                 )
@@ -1008,7 +1055,8 @@ def _validate_counts(
     """Validate purchase-cart / bin variant counts against 7x C001, 2x C044, 3x C046."""
     normalized: Counter[str] = Counter()
     for raw_key, raw_qty in counts.items():
-        loc = f"counts[{raw_key!r}]"
+        safe_key = _safe_int_repr(raw_key)
+        loc = f"counts[{safe_key}]"
         if (
             not isinstance(raw_qty, int)
             or isinstance(raw_qty, bool)
@@ -1021,7 +1069,7 @@ def _validate_counts(
                 "INVALID_COUNT",
                 loc,
                 (
-                    f"Count for {raw_key!r} must be an integer in 0..{_MAX_SANE_COUNT}; "
+                    f"Count for {safe_key} must be an integer in 0..{_MAX_SANE_COUNT}; "
                     f"got {_safe_int_repr(raw_qty)}."
                 ),
             )
@@ -1135,18 +1183,28 @@ def validate_manifest(
     return ValidationReport(ok=ok, issues=issues, summary=summary)
 
 
+_KNOWN_FEETECH_C_CODES: frozenset[str] = frozenset(VARIANT_SPECS) | frozenset(FORBIDDEN_VARIANTS)
+
+
 def _is_driver_board_row(item: str, part_number: str) -> bool:
     """Match Waveshare WS-25514 or explicit UART servo driver boards without counting cables/PSUs/kits."""
     combined = f"{part_number} {item}".strip()
     upper = combined.upper()
     clean_volts = _strip_ac_mains_voltages(_strip_negated_voltages(combined))
+    volts = [float(v) for v in _VOLT_RE.findall(clean_volts)]
+    amps = [float(a) for a in _AMP_RE.findall(clean_volts)]
+    has_non_logic_v = any(
+        not (math.isclose(v, 5.0, abs_tol=0.25) or math.isclose(v, 3.3, abs_tol=0.15))
+        for v in volts
+    )
+    has_psu_amps = any(a >= 3.0 for a in amps)
     # Never treat a servo, servo+controller kit, or power supply row as a bare driver board.
     if (
         _C_CODE_RE.search(upper)
         or _SERVO_CONTENT_RE.search(combined)
         or _PSU_CONTENT_RE.search(combined)
-        or _VOLT_RE.search(clean_volts)
-        or _AMP_RE.search(clean_volts)
+        or has_non_logic_v
+        or has_psu_amps
     ):
         return False
     pn_upper = part_number.strip().upper()
@@ -1164,7 +1222,12 @@ def _is_servo_row(item: str, part_number: str) -> bool:
         return False
     combined = f"{part_number} {item}".strip()
     upper = combined.upper()
-    if _SERVO_CONTENT_RE.search(combined) or _C_CODE_RE.search(upper):
+    if _SERVO_CONTENT_RE.search(combined):
+        return True
+    c_codes = set(_C_CODE_RE.findall(upper))
+    if c_codes & _KNOWN_FEETECH_C_CODES:
+        return True
+    if c_codes and ("FEETECH" in upper or re.search(r"\bSERVOS?\b", upper)):
         return True
     low = combined.lower()
     if any(excl in low for excl in _SERVO_NON_ACTUATOR_EXCLUDE):
@@ -1172,11 +1235,25 @@ def _is_servo_row(item: str, part_number: str) -> bool:
     return bool(re.search(r"\bservos?\b", low))
 
 
+def _is_passive_usb_data_cable(item: str, part_number: str) -> bool:
+    """Return True strictly for passive USB-C data cables (never active power/trigger/barrel devices)."""
+    combined = f"{part_number} {item}".strip()
+    if _PSU_CONTENT_RE.search(combined) or _USB_DATA_CABLE_BLOCKLIST_RE.search(combined):
+        return False
+    low = combined.lower()
+    if "data cable" in low:
+        return True
+    has_usbc = "usb-c" in low or "usb c" in low
+    return has_usbc and "cable" in low and "data" in low
+
+
 def _is_passive_wiring_accessory(item: str, part_number: str) -> bool:
     """Detect passive cables/splitters/cords/fuses that are not active AC/DC power supplies."""
     combined = f"{part_number} {item}".strip()
     if _PSU_CONTENT_RE.search(combined):
         return False
+    if _is_passive_usb_data_cable(item, part_number):
+        return True
     low = combined.lower()
     return any(excl in low for excl in _PSU_PASSIVE_ACCESSORY_EXCLUDE)
 
@@ -1259,6 +1336,15 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                     "INVALID_COUNT",
                     row_loc,
                     f"BOM qty must be a positive integer (no decimals, zero, or negative netting); got {raw_qty!r}.",
+                )
+                continue
+            if len(raw_qty) > 6:
+                _add_issue(
+                    bom_issues,
+                    "ERROR",
+                    "INVALID_COUNT",
+                    row_loc,
+                    f"BOM qty must be in 1..{_MAX_SANE_COUNT}; got <int ({len(raw_qty)} digits)>.",
                 )
                 continue
             qty = int(raw_qty)
@@ -1427,11 +1513,9 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                         row_loc,
                         f"Forbidden 12 V C047 token found on row {row_id!r} ({category!r}).",
                     )
-                low_other = combined_other.lower()
                 is_usb_data_cable = (
                     category == "wiring"
-                    and _is_passive_wiring_accessory(item, part_number)
-                    and ("usb-c" in low_other or "usb c" in low_other or "data cable" in low_other)
+                    and _is_passive_usb_data_cable(item, part_number)
                 )
                 clean_other = _strip_ac_mains_voltages(_strip_negated_voltages(combined_other))
                 other_volts = [float(v) for v in _VOLT_RE.findall(clean_other)]

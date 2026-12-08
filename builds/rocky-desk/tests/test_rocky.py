@@ -863,3 +863,62 @@ def test_firmware_rocky_eyes_compiles_and_passes_host_cpp17(tmp_path: Path) -> N
         f"C++17 behavioral test failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
     )
     assert "ROCKY_CPP_OK" in run_res.stdout
+
+
+def test_r6_overflow_angle_clamp_hyphenated_compounds_and_ascii_json_conflict() -> None:
+    # CARBON-R5-4: overflowed spoken/text angles (10**400 / 10**5000 deg) must clamp to +/-60/+35/-25
+    # instead of silently falling back to the 45 deg default
+    assert rocky_brain.RockyBrain().handle_command(f"look left {10**400} degrees").pan_deg == -60.0
+    assert rocky_brain.RockyBrain().handle_command(f"look right {10**400} degrees").pan_deg == 60.0
+    assert rocky_brain.RockyBrain().handle_command(f"look up {10**400} degrees").tilt_deg == 35.0
+    assert rocky_brain.RockyBrain().handle_command(f"look down {10**400} degrees").tilt_deg == -25.0
+    assert rocky_brain.RockyBrain().handle_command(f"look left {'1' + '0' * 5000} degrees").pan_deg == -60.0
+    # Negative angles remain ignored (falls back to default -45 deg)
+    assert rocky_brain.RockyBrain().handle_command(f"look left -{10**400} degrees").pan_deg == -45.0
+
+    # CARBON-R5-4: hyphenated non-spatial compound nouns/adjectives must NOT trigger LOOK_UP/LOOK_DOWN
+    for phrase in (
+        "look at the close-up",
+        "look at the close-ups",
+        "look at the pop-up",
+        "look at the drop-down menu",
+        "look at the follow-up",
+        "look at the set-up",
+        "look at the warm-up",
+        "look at the shut-down",
+        "look at the lock-down",
+        "look at the turn-up",
+        "look at the turn-down",
+        "look at the back-up",
+        "look at the stand-up",
+        "look at the heads-up",
+        "look at the check-up",
+        "look at the top-down view",
+        "look at the run-down",
+        "look at the break-down",
+    ):
+        parsed = rocky_brain.parse_voice_intent(phrase)
+        assert parsed.intent == rocky_brain.Intent.UNKNOWN, (phrase, parsed.intent)
+
+    # Controls: genuine wake-up / look up / look down commands remain unaffected
+    assert rocky_brain.parse_voice_intent("wake-up").intent == rocky_brain.Intent.WAKE
+    assert rocky_brain.parse_voice_intent("power-down").intent == rocky_brain.Intent.SLEEP
+    assert rocky_brain.parse_voice_intent("look up").intent == rocky_brain.Intent.LOOK_UP
+    assert rocky_brain.parse_voice_intent("look down").intent == rocky_brain.Intent.LOOK_DOWN
+
+    # NEON-R5-7: CLI rejects conflicting --command ... --ascii --json with exit code 2
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(HOST_BRAIN_PATH),
+            "--command",
+            "look left",
+            "--ascii",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2, (proc.returncode, proc.stdout, proc.stderr)
+    assert "--ascii" in proc.stderr and "--json" in proc.stderr

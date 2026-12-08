@@ -950,3 +950,19 @@ def test_r5_xle_overflow_mutable_azimuths_rail_bounds_and_r4_8_mutants() -> None
             BatterySpec(hub_buck_efficiency=bad_eff)
 
 
+def test_r6_5000_digit_ints_across_power_and_kinematics() -> None:
+    # NEON-R5-6 / CARBON-R5-6: 10**5000 ints raise clean domain ValueErrors (never 4300-digit crash)
+    huge = 10**5000
+    for fn in (
+        lambda: PowerProfile("huge", "test", 0.5, 0.5, 0.5, 10.0, camera_count=huge),
+        lambda: BatterySpec(servo_buck_count=huge),
+        lambda: BatterySpec(nominal_voltage_v=huge),
+        lambda: ChassisTwist(huge, 0.0, 0.0),
+        lambda: OmniBaseGeometry(wheel_radius_m=huge),
+        lambda: forward_kinematics((huge, 0.0, 0.0)),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            fn()
+        assert "4300" not in str(exc_info.value)
+
+

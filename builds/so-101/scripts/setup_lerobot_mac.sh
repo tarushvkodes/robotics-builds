@@ -9,6 +9,11 @@
 
 set -euo pipefail
 
+if [[ -n "${BASH_VERSION:-}" ]]; then
+  SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
+else
+  SCRIPT_PATH="$0"
+fi
 LEROBOT_DIR="${LEROBOT_DIR:-$HOME/src/lerobot}"
 DEFAULT_LEROBOT_REF="v0.5.0"
 LEROBOT_REF="${LEROBOT_REF:-${DEFAULT_LEROBOT_REF}}"
@@ -151,7 +156,7 @@ check_env() {
   fi
 
   echo ""
-  echo "Read-only check complete (warnings: ${warn_count}). Run '$0 --commands' for copy-paste SO-101 LeRobot workflow commands."
+  echo "Read-only check complete (warnings: ${warn_count}). Run '${SCRIPT_PATH} --commands' for copy-paste SO-101 LeRobot workflow commands."
   if [[ "${warn_count}" -gt 0 ]]; then
     return 1
   fi

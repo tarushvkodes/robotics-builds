@@ -971,4 +971,47 @@ def test_r5_inward_safe_hub_rounding_sub_mm_band_and_huge_int_overflow() -> None
         rc.tension_fill(10**400, 28.0)
 
 
+def test_r6_svg_narrow_band_subfloor_guard_and_5000_digit_ints() -> None:
+    # NEON-R5-3: render_svg() must never emit a negative sub-floor gripper tip or slack hub height
+    for spec in (
+        rc.RoomSpec(**EXAMPLE_ROOM, gripper_rod_m=0.505, payload_kg=5.525),
+        rc.RoomSpec(**EXAMPLE_ROOM, gripper_mass_kg=1.22, min_tension_n=27.6, tension_limit_n=28.0),
+    ):
+        svg = rc.render_svg(rc.analyze(spec, nx=4, ny=4, nz=3, section_nz=3))
+        ET.fromstring(svg)
+        m = re.search(
+            r"highest safe hub at the room center, z ([0-9.]+) m, gripper tip (-?[0-9.]+) m",
+            svg,
+        )
+        assert m is not None, svg
+        hz, tz = float(m.group(1)), float(m.group(2))
+        assert tz >= 0.0, (hz, tz)
+        sol = rc.solve_hub(spec, spec.length_m / 2.0, spec.width_m / 2.0, hz)
+        assert sol.feasible, (hz, tz, sol)
+
+    # Sub-mm safe band emits explicit narrow-band note instead of slack/sub-floor height
+    sub_spec = rc.RoomSpec(**EXAMPLE_ROOM, min_tension_n=27.95)
+    sub_svg = rc.render_svg(rc.analyze(sub_spec, nx=4, ny=4, nz=3, section_nz=3))
+    ET.fromstring(sub_svg)
+    assert "narrower than 1 mm" in sub_svg
+
+    # NEON-R5-6 / CARBON-R5-6: 10**5000 ints raise clean domain ValueErrors (never 4300-digit crash)
+    huge = 10**5000
+    spec0 = rc.RoomSpec(**EXAMPLE_ROOM)
+    exits = rc.line_exits(spec0)
+    for fn in (
+        lambda: rc.RoomSpec(length_m=huge, width_m=3.66, height_m=2.44),
+        lambda: rc.RoomSpec(length_m=4.27, width_m=3.66, height_m=2.44, payload_kg=huge),
+        lambda: rc.solve_statics((huge, 1.0, 1.0), exits, spec0.weight_n),
+        lambda: rc.solve_statics((2.0, 1.8, 1.0), exits, huge),
+        lambda: rc.max_supported_weight_n((huge, 1.0, 1.0), exits),
+        lambda: rc.solve_hub(spec0, huge, 1.0, 1.0),
+        lambda: rc.power_line_budget(huge),
+        lambda: rc.tension_fill(huge, 28.0),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            fn()
+        assert "4300" not in str(exc_info.value)
+
+
 

@@ -66,11 +66,17 @@ SERVOS_PER_HAND = len(FINGER_NAMES) * SERVOS_PER_FINGER  # 8
 _SCS0009_PREFIX_RE = re.compile(r"^SCS0009[-_\s]*")
 
 
-def _safe_repr(value: object) -> str:
+def _safe_repr(value: object, *, _depth: int = 0) -> str:
     """Format values safely without tripping Python's 4300-digit int->str limit."""
     if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
         digits = int(value.bit_length() * 0.30103) + 1
         return f"<int (~{digits} digits)>"
+    if _depth < 3:
+        if isinstance(value, tuple):
+            inner = ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value)
+            return f"({inner},)" if len(value) == 1 else f"({inner})"
+        if isinstance(value, list):
+            return "[" + ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value) + "]"
     return repr(value)
 
 
@@ -95,14 +101,14 @@ def _require_finite_float(
 def _require_int(name: str, value: object) -> int:
     """Validate that ``value`` is an integer (rejecting bool)."""
     if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an integer, got {value!r}.")
+        raise TypeError(f"{name} must be an integer, got {_safe_repr(value)}.")
     return value
 
 
 def _require_hand_side(hand_side: object) -> HandSide:
     """Validate that ``hand_side`` is strictly lowercase 'right' or 'left'."""
     if not isinstance(hand_side, str) or hand_side not in ("right", "left"):
-        raise ValueError(f"Invalid hand side {hand_side!r}; expected 'right' or 'left'.")
+        raise ValueError(f"Invalid hand side {_safe_repr(hand_side)}; expected 'right' or 'left'.")
     return hand_side  # type: ignore[return-value]
 
 
@@ -374,7 +380,7 @@ def validate_servo_variant(variant: str) -> str:
     (``SCS0009-C001``) while rejecting dual-axis ``C013`` / ``SCS0009-C013``.
     """
     if not isinstance(variant, str):
-        raise ServoVariantError(f"SCS0009 variant must be a string, got {variant!r}.")
+        raise ServoVariantError(f"SCS0009 variant must be a string, got {_safe_repr(variant)}.")
     raw_upper = variant.strip().upper()
     normalized = _SCS0009_PREFIX_RE.sub("", raw_upper)
     if normalized in SCS0009_FORBIDDEN_VARIANTS:
@@ -596,51 +602,34 @@ def finger_to_servos(
 
     servo_a = (p.k_flex * flex_deg) + (p.k_abd * signed_abd)
     servo_b = -(p.k_flex * flex_deg) + (p.k_abd * signed_abd)
+    if not (math.isfinite(servo_a) and math.isfinite(servo_b)):
+        raise ValueError(
+            f"Differential kinematics overflowed to non-finite servo angles for "
+            f"flex_deg={_safe_repr(flex_deg)}, abd_deg={_safe_repr(abd_deg)}."
+        )
 
     if clamp:
         a_c, c_a = _clamp(servo_a, p.servo_min_deg, p.servo_max_deg)
         b_c, c_b = _clamp(servo_b, p.servo_min_deg, p.servo_max_deg)
         if c_a or c_b:
             clamped = True
-            fk_flex = (a_c - b_c) / (2.0 * p.k_flex)
-            fk_abd = lateral_sign * (a_c + b_c) / (2.0 * p.k_abd)
-            if (
-                p.flex_min_deg - 1e-9 <= fk_flex <= p.flex_max_deg + 1e-9
-                and p.abd_min_deg - 1e-9 <= fk_abd <= p.abd_max_deg + 1e-9
-            ):
-                servo_a, servo_b = a_c, b_c
-            elif (
-                p.flex_min_deg <= 0.0 <= p.flex_max_deg
-                and p.abd_min_deg <= 0.0 <= p.abd_max_deg
-                and p.servo_min_deg <= 0.0 <= p.servo_max_deg
-            ):
-                # Asymmetric servo window would push FK outside finger joint limits;
-                # scale requested (flex, abd) toward neutral so both servos and joints stay in bounds.
-                scale_t = 1.0
-                for raw_s in (servo_a, servo_b):
-                    if raw_s > p.servo_max_deg:
-                        scale_t = min(scale_t, p.servo_max_deg / raw_s)
-                    elif raw_s < p.servo_min_deg:
-                        scale_t = min(scale_t, p.servo_min_deg / raw_s)
-                scale_t = max(0.0, min(1.0, scale_t))
-                servo_a, _ = _clamp(scale_t * servo_a, p.servo_min_deg, p.servo_max_deg)
-                servo_b, _ = _clamp(scale_t * servo_b, p.servo_min_deg, p.servo_max_deg)
-            else:
-                proj_flex, proj_abd = _project_pose_to_polygon(flex_deg, abd_deg, p, lateral_sign)
-                proj_signed_abd = lateral_sign * proj_abd
-                servo_a, _ = _clamp(
-                    (p.k_flex * proj_flex) + (p.k_abd * proj_signed_abd),
-                    p.servo_min_deg,
-                    p.servo_max_deg,
-                )
-                servo_b, _ = _clamp(
-                    -(p.k_flex * proj_flex) + (p.k_abd * proj_signed_abd),
-                    p.servo_min_deg,
-                    p.servo_max_deg,
-                )
+            proj_flex, proj_abd = _project_pose_to_polygon(flex_deg, abd_deg, p, lateral_sign)
+            proj_signed_abd = lateral_sign * proj_abd
+            servo_a, _ = _clamp(
+                (p.k_flex * proj_flex) + (p.k_abd * proj_signed_abd),
+                p.servo_min_deg,
+                p.servo_max_deg,
+            )
+            servo_b, _ = _clamp(
+                -(p.k_flex * proj_flex) + (p.k_abd * proj_signed_abd),
+                p.servo_min_deg,
+                p.servo_max_deg,
+            )
         else:
             servo_a, servo_b = a_c, b_c
 
+    servo_a = 0.0 if servo_a == 0.0 else servo_a
+    servo_b = 0.0 if servo_b == 0.0 else servo_b
     return ServoPairAngles(servo_a_deg=servo_a, servo_b_deg=servo_b, clamped=clamped)
 
 
@@ -671,7 +660,7 @@ def _validate_center_tick(center_tick: int) -> int:
     center = _require_int("center_tick", center_tick)
     if center < SCS0009_MIN_TICK or center > SCS0009_MAX_TICK:
         raise ValueError(
-            f"center_tick {center} out of 10-bit range [{SCS0009_MIN_TICK}, {SCS0009_MAX_TICK}]."
+            f"center_tick {_safe_int_str(center)} out of 10-bit range [{SCS0009_MIN_TICK}, {SCS0009_MAX_TICK}]."
         )
     return center
 
@@ -700,7 +689,7 @@ def scs_ticks_to_deg(ticks: int, *, center_tick: int = SCS0009_CENTER_TICK) -> f
     center = _validate_center_tick(center_tick)
     if tick_val < SCS0009_MIN_TICK or tick_val > SCS0009_MAX_TICK:
         raise ValueError(
-            f"SCS0009 ticks {tick_val} out of 10-bit range [{SCS0009_MIN_TICK}, {SCS0009_MAX_TICK}]."
+            f"SCS0009 ticks {_safe_int_str(tick_val)} out of 10-bit range [{SCS0009_MIN_TICK}, {SCS0009_MAX_TICK}]."
         )
     deg_per_tick = SCS0009_TRAVEL_DEG / SCS0009_MAX_TICK
     return (tick_val - center) * deg_per_tick
@@ -728,13 +717,13 @@ def encode_scs_write_goal_position(
     time_ms = _require_int("time_ms", time_ms)
     speed = _require_int("speed", speed)
     if not (1 <= servo_id <= SCS_MAX_SERVO_ID or servo_id == SCS_BROADCAST_ID):
-        raise ValueError(f"Invalid SCS servo ID {servo_id}.")
+        raise ValueError(f"Invalid SCS servo ID {_safe_int_str(servo_id)}.")
     if not (SCS0009_MIN_TICK <= position_ticks <= SCS0009_MAX_TICK):
-        raise ValueError(f"SCS0009 position_ticks {position_ticks} out of 0..1023.")
+        raise ValueError(f"SCS0009 position_ticks {_safe_int_str(position_ticks)} out of 0..1023.")
     if not (0 <= time_ms <= 0xFFFF):
-        raise ValueError(f"time_ms {time_ms} out of uint16 range.")
+        raise ValueError(f"time_ms {_safe_int_str(time_ms)} out of uint16 range.")
     if not (0 <= speed <= 0xFFFF):
-        raise ValueError(f"speed {speed} out of uint16 range.")
+        raise ValueError(f"speed {_safe_int_str(speed)} out of uint16 range.")
 
     payload = bytes(
         [
@@ -944,7 +933,7 @@ class SO101HandBridge:
         Out-of-range inputs are safely clamped and reflected in ``any_clamped=True``.
         """
         if scale not in ("percent", "unit"):
-            raise ValueError(f"scale must be 'percent' or 'unit', got {scale!r}.")
+            raise ValueError(f"scale must be 'percent' or 'unit', got {_safe_repr(scale)}.")
         if grip_preset not in ("power_grasp", "pinch"):
             raise ValueError(
                 f"grip_preset must be 'power_grasp' or 'pinch', got '{grip_preset}'."
