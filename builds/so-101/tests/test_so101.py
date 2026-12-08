@@ -2020,4 +2020,208 @@ def test_r6_usbc_active_power_c920_ac_mains_driver_5v_slash_ratio_and_huge_ints(
     assert any(i.code == "INVALID_COUNT" for i in rep_huge_qty.issues)
 
 
+@pytest.mark.parametrize(
+    ("item", "expect_wrong_v"),
+    [
+        ("USB-C to DC5521 12V 5A Data Cable", True),
+        ("12V 5A DC5521 Data Cable", True),
+        ("12V 5A Data Cable", True),
+        ("USB-C PD 12V 5A Active Sink Data Cable", True),
+        ("USB C to DC 5521 Power Cable, PD 12V, no data", True),
+        ("USB C to DC Power Cable 12V (charging only, no data transfer)", True),
+        ("USB-C to DC 12V cable, power only, does not support data", True),
+        ("USB C to 5521 DC 12V Cable - Not a Data Cable", True),
+        ("USB-C PD 12V to DC cable (no data lines)", True),
+        ("USB-C 12V PD data+power cable to DC5521", True),
+        ("USB-C 12V data cable with 2.1mm DC jack", True),
+        ("USB Type-C PD 12V output data cable, DC 5521 male", True),
+        ("Type-C PD 20V output data cable", True),
+        ("USB-C PD 12V power-bank data cable", True),
+        ("USB-C PD 15V emulator data cable", True),
+        ("USB-C PD 12V spoofer data cable to DC 2.5mm", True),
+        ("USB-C to 12V DC data cable 5521", True),
+        ("USB-C PD 12V DC5521 power cable (data lines)", True),
+        ("USB-C power-bank", False),
+        ("USB-C GaN65W data cable 20V", True),
+    ],
+)
+def test_r7_usbc_data_cable_bypass_rows_rejected(
+    tmp_path: Path, item: str, expect_wrong_v: bool
+) -> None:
+    # NEON-R6-1 / OPUS-R6-1: active/DC/barrel/negated-data/12V wiring rows MUST NEVER bypass
+    rows = _load_repo_bom_rows() + [
+        [
+            "SO101-R7-BYPASS",
+            "wiring",
+            item,
+            "USBC-BYPASS",
+            "1",
+            "10.00",
+            "10.00",
+            "US Retail",
+            "https://example.com/cable",
+            "3",
+            "not_ordered",
+            "",
+            "R7 bypass regression",
+        ]
+    ]
+    rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / "bypass.csv", rows))
+    assert not rep.ok, (item, rep.issues)
+    codes = {i.code for i in rep.issues}
+    if expect_wrong_v:
+        assert "WRONG_PSU_VOLTAGE" in codes, (item, codes)
+    else:
+        assert {"MISCATEGORIZED_ROW", "MISSING_PSU_VOLTAGE"} <= codes, (item, codes)
+
+
+@pytest.mark.parametrize(
+    "good_item",
+    [
+        "USB-C PD 20V 5A 100W Data Cable",
+        "USB C to USB C cable, 240W 48V 5A, data + charging",
+        "USB-C to USB-A data cable 1m",
+    ],
+)
+def test_r7_passive_usbc_data_cables_pass(tmp_path: Path, good_item: str) -> None:
+    rows = _load_repo_bom_rows()
+    for row in rows:
+        if row[0] == "SO101-WIR-01":
+            row[2] = good_item
+    rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / "good_usbc.csv", rows))
+    assert rep.ok, (good_item, rep.issues)
+    assert vs.validate_bom_csv(BOM_PATH).ok
+
+
+def test_r7_waveshare_title_gear_mains_negation_vision_qty_and_safe_repr(
+    tmp_path: Path,
+) -> None:
+    from fractions import Fraction
+
+    # OPUS-R6-4: Waveshare real listing title with WS-25514 passes; PSU kits / 12V still fail
+    rows_ws = _load_repo_bom_rows()
+    rows_ws[3][2] = (
+        "Bus Servo Adapter (A), Integrates Servo Power Supply And Control Circuit, "
+        "For ST/SC Series Serial Bus Servos"
+    )
+    rows_ws[3][3] = "WS-25514"
+    rep_ws = vs.validate_bom_csv(_write_bom_csv(tmp_path / "ws_title.csv", rows_ws))
+    assert rep_ws.ok, rep_ws.issues
+
+    for idx, bad_ws in enumerate(
+        (
+            "Waveshare Bus Servo Adapter (A) + 12V 5A PSU Kit",
+            "Waveshare Bus Servo Adapter (A), 12V",
+        )
+    ):
+        rows_b = _load_repo_bom_rows()
+        rows_b[3][2] = bad_ws
+        rows_b[3][3] = "WS-25514"
+        assert not vs.validate_bom_csv(_write_bom_csv(tmp_path / f"bad_ws_{idx}.csv", rows_b)).ok
+
+    # OPUS-R6-7: unrelated N/1 text ("restock 12/1", "10/1 pack") passes while 345/1 mismatch fails
+    for idx, ok_act in enumerate(
+        (
+            "Feetech STS3215-C001 7.4V 1/345 servo (restock 12/1)",
+            "Feetech STS3215-C001 7.4V 1/345 servo, M2x6 screws 10/1 pack",
+        )
+    ):
+        rows_g = _load_repo_bom_rows()
+        rows_g[0][2] = ok_act
+        rep_g = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"gear_ok_{idx}.csv", rows_g))
+        assert rep_g.ok, (ok_act, rep_g.issues)
+
+    rows_bad_g = _load_repo_bom_rows()
+    rows_bad_g[1][2] = "Feetech STS3215-C044 7.4V 345/1"
+    rep_bad_g = vs.validate_bom_csv(_write_bom_csv(tmp_path / "gear_bad.csv", rows_bad_g))
+    assert not rep_bad_g.ok and any(i.code == "GEAR_RATIO_MISMATCH" for i in rep_bad_g.issues)
+
+    # OPUS-R6-8 / NEON-R6-4: 200-240V/220-240V mains, comma/neither-nor negations, and slash-amp stop
+    for idx, ok_psu in enumerate(
+        (
+            "5V 5A PSU, input 220-240V",
+            "5V 5A PSU, input 200-240V",
+            "5V 5A PSU (NOT 12V/24V)",
+            "5V 5A PSU (NOT 12V, 24V)",
+            "5V 5A PSU (neither 12V nor 24V)",
+        )
+    ):
+        rows_p = _load_repo_bom_rows()
+        rows_p[4][2] = ok_psu
+        rows_p[4][3] = "PSU-5V-5A"
+        rep_p = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"psu_ok_{idx}.csv", rows_p))
+        assert rep_p.ok, (ok_psu, rep_p.issues)
+
+    for idx, bad_psu in enumerate(
+        (
+            "5V 5A PSU NOT 5V / 12V 5A",
+            "240V DC Power Supply 5A",
+            "5V 5A PSU 220-240V DC",
+        )
+    ):
+        rows_bp = _load_repo_bom_rows()
+        rows_bp[4][2] = bad_psu
+        rows_bp[4][3] = "PSU-BAD"
+        rep_bp = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"psu_bad_{idx}.csv", rows_bp))
+        assert not rep_bp.ok and any(i.code == "WRONG_PSU_VOLTAGE" for i in rep_bp.issues), (
+            bad_psu,
+            rep_bp.issues,
+        )
+
+    # OPUS-R6-8: Logitech C920 webcam on pan/tilt servo mount under vision passes
+    rows_cam = _load_repo_bom_rows()
+    rows_cam[-1][2] = "Logitech C920 webcam on pan/tilt servo mount"
+    rows_cam[-1][3] = "LOGI-C920"
+    rep_cam = vs.validate_bom_csv(_write_bom_csv(tmp_path / "cam_mount.csv", rows_cam))
+    assert rep_cam.ok, rep_cam.issues
+
+    # NEON-R6-4 / OPUS-R6-8: qty > 1000 rejected uniformly on ALL rows (wiring, vision, etc.)
+    for row_idx, bad_qty in ((5, "1001"), (5, "5000"), (-1, "999999")):
+        rows_q = _load_repo_bom_rows()
+        rows_q[row_idx][4] = bad_qty
+        rep_q = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"qty_{row_idx}_{bad_qty}.csv", rows_q))
+        assert not rep_q.ok
+        assert any(i.code == "INVALID_COUNT" and "1..1000" in i.message for i in rep_q.issues), (
+            row_idx,
+            bad_qty,
+            rep_q.issues,
+        )
+
+    # OPUS-R6-6: node-budgeted _safe_int_repr handles 4-deep/set/frozenset/dict/Fraction without 4300 crash
+    big = 10**5000
+    payloads: list[object] = [
+        [[[[big]]]],
+        ((((big,),),),),
+        {big},
+        frozenset({big}),
+        {"a": {"b": {"c": {"d": big}}}},
+        Fraction(big, 3),
+    ]
+    for obj in payloads:
+        rep = vs.validate_manifest(
+            {
+                "revision": obj,
+                "driver_boards": obj,
+                "power_supplies_5v": obj,
+                "psu_voltage_v": obj,
+                "counts": {"C001": obj},
+                "servos": [
+                    {
+                        "arm": obj,
+                        "joint_idx": obj,
+                        "joint_name": obj,
+                        "servo_id": obj,
+                        "variant": obj,
+                        "gear_ratio": obj,
+                        "voltage_v": obj,
+                    }
+                ],
+            }
+        )
+        assert not rep.ok
+        serialized = json.dumps(rep.to_dict(), allow_nan=False)
+        assert "4300" not in serialized
+
+
+
 

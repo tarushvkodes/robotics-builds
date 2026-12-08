@@ -1019,3 +1019,45 @@ def test_r6_asymmetric_zero_bound_continuity_clamp_false_overflow_and_huge_ints(
         assert "4300" not in str(exc_info.value)
 
 
+def test_r7_ticks_extreme_float_clamp_and_node_budgeted_safe_repr() -> None:
+    from fractions import Fraction
+
+    # NEON-R6-3 / OPUS-R6-5: large finite floats clamp cleanly to 0..1023 (no OverflowError)
+    for pos_angle in (1e308, sys.float_info.max):
+        assert deg_to_scs_ticks_with_clamp(pos_angle) == (1023, True)
+        assert deg_to_scs_ticks(pos_angle) == 1023
+    for neg_angle in (-1e308, -sys.float_info.max):
+        assert deg_to_scs_ticks_with_clamp(neg_angle) == (0, True)
+        assert deg_to_scs_ticks(neg_angle) == 0
+
+    # NEON-R6-4 / OPUS-R6-6: bridge methods + 4-deep/set/frozenset/dict/Fraction safe repr
+    big = 10**5000
+    bus = SimulatedSCSBus(supply_voltage_v=5.0)
+    bridge = SO101HandBridge([HandConfig(side="right", start_id=1)], bus)
+    targets = {f: FingerPose(flex_deg=0.0, abd_deg=0.0) for f in ("index", "middle", "ring", "thumb")}
+
+    with pytest.raises(ValueError) as exc_p:
+        bridge.command_preset(big)  # type: ignore[arg-type]
+    assert "4300" not in str(exc_p.value)
+
+    with pytest.raises(ValueError) as exc_g:
+        bridge.command_lerobot_gripper(50.0, grip_preset=big)  # type: ignore[arg-type]
+    assert "4300" not in str(exc_g.value)
+
+    with pytest.raises(KeyError) as exc_h:
+        bridge.command_finger_targets(targets, hand_side=big)  # type: ignore[arg-type]
+    assert "4300" not in str(exc_h.value)
+
+    for bad_obj in ([[[[big]]]], ((((big,),),),), {big}, frozenset({big}), {"k": big}, Fraction(big, 3)):
+        with pytest.raises(ValueError) as exc_v:
+            deg_to_scs_ticks_with_clamp(bad_obj)  # type: ignore[arg-type]
+        assert "4300" not in str(exc_v.value)
+        with pytest.raises(TypeError) as exc_t:
+            scs_ticks_to_deg(bad_obj)  # type: ignore[arg-type]
+        assert "4300" not in str(exc_t.value)
+        with pytest.raises(KeyError) as exc_k:
+            bridge.command_finger_targets(targets, hand_side=bad_obj)  # type: ignore[arg-type]
+        assert "4300" not in str(exc_k.value)
+
+
+

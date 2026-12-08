@@ -1014,4 +1014,39 @@ def test_r6_svg_narrow_band_subfloor_guard_and_5000_digit_ints() -> None:
         assert "4300" not in str(exc_info.value)
 
 
+def test_r7_grid_and_conductor_bounds_plus_node_budgeted_safe_repr() -> None:
+    from fractions import Fraction
+
+    spec0 = rc.RoomSpec(**EXAMPLE_ROOM)
+    exits = rc.line_exits(spec0)
+    big = 10**5000
+
+    # NEON-R6-4 / OPUS-R6-5: bounded grid counts and power_line_budget conductors (no OverflowError)
+    for fn in (
+        lambda: rc.analyze(spec0, nx=big),
+        lambda: rc.evaluate_workspace(spec0, nx=rc.MAX_GRID_COUNT + 1),
+        lambda: rc.evaluate_section(spec0, nz=big),
+        lambda: rc.floor_capacity(spec0, ny=big),
+        lambda: rc.power_line_budget(5.0, conductors=10**400),
+        lambda: rc.power_line_budget(5.0, conductors=big),
+        lambda: rc.power_line_budget(5.0, conductors=rc.MAX_POWER_CONDUCTORS + 1),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            fn()
+        assert "4300" not in str(exc_info.value)
+
+    # OPUS-R6-6: 4-deep/set/frozenset/dict/Fraction inputs produce clean ValueError without 4300 leak
+    for bad_obj in ([[[[big]]]], ((((big,),),),), {big}, frozenset({big}), {"k": big}, Fraction(big, 3)):
+        for fn in (
+            lambda o=bad_obj: rc.RoomSpec(length_m=o, width_m=3.66, height_m=2.44),  # type: ignore[arg-type]
+            lambda o=bad_obj: rc.solve_statics((o, 1.0, 1.0), exits, spec0.weight_n),  # type: ignore[arg-type]
+            lambda o=bad_obj: rc.power_line_budget(o),  # type: ignore[arg-type]
+            lambda o=bad_obj: rc.tension_fill(o, 28.0),  # type: ignore[arg-type]
+        ):
+            with pytest.raises(ValueError) as exc_info:
+                fn()
+            assert "4300" not in str(exc_info.value)
+
+
+
 

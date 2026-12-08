@@ -966,3 +966,30 @@ def test_r6_5000_digit_ints_across_power_and_kinematics() -> None:
         assert "4300" not in str(exc_info.value)
 
 
+def test_r7_profile_type_guard_and_node_budgeted_safe_repr() -> None:
+    from fractions import Fraction
+
+    big = 10**5000
+    # NEON-R6-4: non-PowerProfile profile/battery raise clean TypeError (never AttributeError)
+    with pytest.raises(TypeError, match="PowerProfile") as exc_prof:
+        estimate_power_budget(profile=big)  # type: ignore[arg-type]
+    assert "4300" not in str(exc_prof.value)
+
+    with pytest.raises(TypeError, match="BatterySpec") as exc_bat:
+        estimate_power_budget("chore_teleop", battery=big)  # type: ignore[arg-type]
+    assert "4300" not in str(exc_bat.value)
+
+    # OPUS-R6-6: 4-deep/set/frozenset/dict/Fraction raise intended TypeError (never 4300 ValueError)
+    for bad_obj in ([[[[big]]]], ((((big,),),),), {big}, frozenset({big}), {"k": big}, Fraction(big, 3)):
+        for fn in (
+            lambda o=bad_obj: ChassisTwist(o, 0.0, 0.0),  # type: ignore[arg-type]
+            lambda o=bad_obj: OmniBaseGeometry(wheel_radius_m=o),  # type: ignore[arg-type]
+            lambda o=bad_obj: BatterySpec(nominal_voltage_v=o),  # type: ignore[arg-type]
+            lambda o=bad_obj: estimate_power_budget(profile=o),  # type: ignore[arg-type]
+        ):
+            with pytest.raises(TypeError) as exc_info:
+                fn()
+            assert "4300" not in str(exc_info.value)
+
+
+

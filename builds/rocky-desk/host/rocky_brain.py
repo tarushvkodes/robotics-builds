@@ -17,6 +17,7 @@ import re
 import sys
 from dataclasses import asdict, dataclass
 from enum import Enum
+from fractions import Fraction
 from typing import Any
 
 PAN_MIN_DEG = -60.0
@@ -98,21 +99,79 @@ class HeadFrame:
         return json.dumps(self.to_dict(), indent=indent, sort_keys=False, allow_nan=False)
 
 
+def _safe_repr(
+    value: object, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+) -> str:
+    """Format values safely without tripping Python's 4300-digit int->str limit."""
+    if _budget is None:
+        _budget = [32]
+    if _seen is None:
+        _seen = set()
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
+        digits = int(value.bit_length() * 0.30103) + 1
+        return f"<int (~{digits} digits)>"
+    if isinstance(value, Fraction):
+        return (
+            f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
+            f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+        )
+    if isinstance(value, (tuple, list, set, frozenset, dict)):
+        obj_id = id(value)
+        if obj_id in _seen or _budget[0] <= 0:
+            return f"<{type(value).__name__}(...)>"
+        _budget[0] -= 1
+        _seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                pairs: list[str] = []
+                for k, v in value.items():
+                    if _budget[0] <= 0:
+                        pairs.append("...")
+                        break
+                    _budget[0] -= 1
+                    pairs.append(
+                        f"{_safe_repr(k, _budget=_budget, _seen=_seen)}: "
+                        f"{_safe_repr(v, _budget=_budget, _seen=_seen)}"
+                    )
+                return "{" + ", ".join(pairs) + "}"
+            items: list[str] = []
+            for v in value:
+                if _budget[0] <= 0:
+                    items.append("...")
+                    break
+                _budget[0] -= 1
+                items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
+            if isinstance(value, tuple):
+                inner = ", ".join(items)
+                return f"({inner},)" if len(value) == 1 and items != ["..."] else f"({inner})"
+            if isinstance(value, list):
+                return "[" + ", ".join(items) + "]"
+            if isinstance(value, set):
+                return "set()" if not value else "{" + ", ".join(items) + "}"
+            return "frozenset()" if not value else "frozenset({" + ", ".join(items) + "})"
+        finally:
+            _seen.discard(obj_id)
+    try:
+        return repr(value)
+    except ValueError:
+        return f"<{type(value).__name__}>"
+
+
 def _require_finite_number(name: str, value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} must be a finite real number (got {value!r})")
+        raise TypeError(f"{name} must be a finite real number (got {_safe_repr(value)})")
     try:
         fval = float(value)
     except OverflowError as exc:
-        raise ValueError(f"{name} is out of float range") from exc
+        raise ValueError(f"{name} is out of float range (got {_safe_repr(value)})") from exc
     if not math.isfinite(fval):
-        raise ValueError(f"{name} must be a finite real number (got {value!r})")
+        raise ValueError(f"{name} must be a finite real number (got {_safe_repr(value)})")
     return fval
 
 
 def _require_int_value(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an integer (got {value!r})")
+        raise TypeError(f"{name} must be an integer (got {_safe_repr(value)})")
     return value
 
 
@@ -130,7 +189,9 @@ class CostProfile:
 
     def __post_init__(self) -> None:
         if self.mode not in ("cloud", "local"):
-            raise ValueError(f"CostProfile.mode must be 'cloud' or 'local' (got {self.mode!r})")
+            raise ValueError(
+                f"CostProfile.mode must be 'cloud' or 'local' (got {_safe_repr(self.mode)})"
+            )
         for field_name, val in (
             ("stt_usd_per_min", self.stt_usd_per_min),
             ("llm_input_usd_per_1m", self.llm_input_usd_per_1m),
@@ -141,7 +202,7 @@ class CostProfile:
             if rate < 0.0 or rate > _MAX_COST_RATE_USD:
                 raise ValueError(
                     f"CostProfile.{field_name} must be in [0, {_MAX_COST_RATE_USD:.0f}] "
-                    f"(got {val!r})"
+                    f"(got {_safe_repr(val)})"
                 )
 
 
@@ -240,27 +301,73 @@ _IDIOMATIC_RIGHT_RE = re.compile(
     r"(?:,\s*(?:all\s+)?right\s*\??(?=\s|$|[.!?])|\ball\s+right\b|\bright\s+(?:now|away|here|there)\b)",
     re.IGNORECASE,
 )
-_NON_SPATIAL_HYPHEN_COMPOUND_RE = re.compile(
-    r"\b("
-    r"close|pop|stand|follow|heads|back|set|check|warm|turn|sign|log|start|build|clean|"
-    r"line|round|wrap|pick|mix|make|scale|speed|hook|mock|mash|hang|dress|push|pull|sit|step|catch|"
-    r"drop|shut|lock|top|run|break|slow|cool|count|melt|mark|hand|show|touch|tear|write|cut|crack|"
-    r"draw|fall|knock|lay|let|low|narrow|put|take|wind"
-    r")-(up|down)(s?)\b",
+_UNICODE_DASHES: tuple[str, ...] = (
+    "\u2010",  # HYPHEN
+    "\u2011",  # NON-BREAKING HYPHEN
+    "\u2012",  # FIGURE DASH
+    "\u2013",  # EN DASH
+    "\u2014",  # EM DASH
+    "\u2015",  # HORIZONTAL BAR
+    "\u2212",  # MINUS SIGN
+)
+_SPATIAL_HYPHEN_ALLOWLIST: frozenset[str] = frozenset(
+    {"up-left", "up-right", "down-left", "down-right"}
+)
+_COMMAND_HYPHEN_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "look-up",
+        "look-down",
+        "tilt-up",
+        "tilt-down",
+        "glance-up",
+        "glance-down",
+        "point-up",
+        "point-down",
+        "wake-up",
+        "power-down",
+    }
+)
+_HYPHEN_UP_DOWN_COMPOUND_RE = re.compile(
+    r"\b(?:[a-z]+(?:-[a-z]+)*-(?:up|down)s?|(?:up|down)-[a-z]+(?:-[a-z]+)*)\b",
+    re.IGNORECASE,
+)
+_NOUN_MODIFIER_PREFIX_RE = re.compile(
+    r"\b(?:the|a|an|my|your|his|her|its|our|their|this|that|these|those|some|any|no|"
+    r"at|about|for|of|with|on|in)\s+$",
     re.IGNORECASE,
 )
 
 
+def _neutralize_hyphen_up_down(text: str) -> str:
+    """Collapse hyphenated up/down compounds unless allowlisted as spatial or bare command verbs."""
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token in _SPATIAL_HYPHEN_ALLOWLIST:
+            return token
+        if token in _COMMAND_HYPHEN_ALLOWLIST:
+            prefix = text[: match.start()]
+            if not _NOUN_MODIFIER_PREFIX_RE.search(prefix):
+                return token
+        return token.replace("-", "")
+
+    return _HYPHEN_UP_DOWN_COMPOUND_RE.sub(_replace, text)
+
+
 def _normalize_text(text: str) -> str:
     lowered = text.strip().lower()
+    # Normalize Unicode dashes to ASCII '-' first so compound collapsing and unary minus see one form.
+    for dash in _UNICODE_DASHES:
+        lowered = lowered.replace(dash, "-")
     # Normalize curly/grave apostrophes to ASCII ', treat comma-decimals like 30,5 as 30.5,
     # turn sentence periods into spaces while keeping decimal points between digits,
     # preserve unary minus before digits, and replace remaining punctuation with spaces.
     for apos in ("\u2018", "\u2019", "\u02bc", "`"):
         lowered = lowered.replace(apos, "'")
-    # Collapse non-spatial hyphenated compounds (e.g. close-up, drop-down, shut-down) into single
-    # tokens before stripping hyphens so trailing -up/-down never triggers LOOK_UP/LOOK_DOWN.
-    lowered = _NON_SPATIAL_HYPHEN_COMPOUND_RE.sub(r"\1\2\3", lowered)
+    # Collapse hyphenated -up/-down compounds into single tokens except allowlisted spatial
+    # diagonals and bare command verb pairs, so nouns like cover-up/upside-down/wake-up call
+    # never spuriously trigger LOOK_UP/LOOK_DOWN/WAKE/SLEEP.
+    lowered = _neutralize_hyphen_up_down(lowered)
     # Strip thousands separators (e.g. 1,000 or 1,000,000) before normalizing decimal commas (e.g. 30,5).
     lowered = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", lowered)
     lowered = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))", ".", lowered)
@@ -321,7 +428,7 @@ _NON_DIRECTIONAL_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
     (
         Intent.WAKE,
         (
-            r"\bwake\s*up\b",
+            r"\bwake\s+up\b",
             r"\bwake\b",
             r"\bgood\s+morning\b",
             r"\brise\s+and\s+shine\b",
@@ -488,7 +595,7 @@ class RockyBrain:
     def __init__(self, *, allow_wake_on_command: bool = False) -> None:
         if not isinstance(allow_wake_on_command, bool):
             raise TypeError(
-                f"allow_wake_on_command must be a bool (got {allow_wake_on_command!r})"
+                f"allow_wake_on_command must be a bool (got {_safe_repr(allow_wake_on_command)})"
             )
         self.allow_wake_on_command = allow_wake_on_command
         self.state: EyeState = EyeState.IDLE
@@ -744,7 +851,7 @@ def estimate_monthly_cost(
     reply_chars = _require_int_value("avg_reply_chars", avg_reply_chars)
 
     if not isinstance(profile, CostProfile):
-        raise TypeError(f"profile must be a CostProfile (got {profile!r})")
+        raise TypeError(f"profile must be a CostProfile (got {_safe_repr(profile)})")
     if interactions < 0.0 or interactions > _MAX_INTERACTIONS_PER_DAY:
         raise ValueError(
             f"interactions_per_day must be in [0, {_MAX_INTERACTIONS_PER_DAY:.0f}]"

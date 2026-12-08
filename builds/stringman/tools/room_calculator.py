@@ -41,6 +41,7 @@ import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -69,6 +70,8 @@ PULL_INTERVAL_TOL = 1e-12
 SUPPLY_V = 24.0
 AWG30_OHM_PER_M = 0.3386  # annealed copper at 20 C
 POWER_LINE_CONDUCTORS = 2  # supply and return, out and back
+MAX_POWER_CONDUCTORS = 64
+MAX_GRID_COUNT = 500
 POWER_LOADS_W = (5.0, 10.0, 15.0)
 
 STATUS_OK = "ok"
@@ -81,18 +84,62 @@ Vec3 = tuple[float, float, float]
 Quad = tuple[float, float, float, float]
 
 
-def _safe_repr(value: object, *, _depth: int = 0) -> str:
+def _safe_repr(
+    value: object, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+) -> str:
     """Format values safely without tripping Python's 4300-digit int->str limit."""
+    if _budget is None:
+        _budget = [32]
+    if _seen is None:
+        _seen = set()
     if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
         digits = int(value.bit_length() * 0.30103) + 1
         return f"<int (~{digits} digits)>"
-    if _depth < 3:
-        if isinstance(value, tuple):
-            inner = ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value)
-            return f"({inner},)" if len(value) == 1 else f"({inner})"
-        if isinstance(value, list):
-            return "[" + ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value) + "]"
-    return repr(value)
+    if isinstance(value, Fraction):
+        return (
+            f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
+            f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+        )
+    if isinstance(value, (tuple, list, set, frozenset, dict)):
+        obj_id = id(value)
+        if obj_id in _seen or _budget[0] <= 0:
+            return f"<{type(value).__name__}(...)>"
+        _budget[0] -= 1
+        _seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                pairs: list[str] = []
+                for k, v in value.items():
+                    if _budget[0] <= 0:
+                        pairs.append("...")
+                        break
+                    _budget[0] -= 1
+                    pairs.append(
+                        f"{_safe_repr(k, _budget=_budget, _seen=_seen)}: "
+                        f"{_safe_repr(v, _budget=_budget, _seen=_seen)}"
+                    )
+                return "{" + ", ".join(pairs) + "}"
+            items: list[str] = []
+            for v in value:
+                if _budget[0] <= 0:
+                    items.append("...")
+                    break
+                _budget[0] -= 1
+                items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
+            if isinstance(value, tuple):
+                inner = ", ".join(items)
+                return f"({inner},)" if len(value) == 1 and items != ["..."] else f"({inner})"
+            if isinstance(value, list):
+                return "[" + ", ".join(items) + "]"
+            if isinstance(value, set):
+                return "set()" if not value else "{" + ", ".join(items) + "}"
+            return "frozenset()" if not value else "frozenset({" + ", ".join(items) + "})"
+        finally:
+            _seen.discard(obj_id)
+    try:
+        return repr(value)
+    except ValueError:
+        return f"<{type(value).__name__}>"
 
 
 def _is_finite_real(value: object) -> bool:
@@ -829,8 +876,14 @@ def _sample(spec: RoomSpec, x: float, y: float, z: float) -> Sample:
 
 
 def _require_grid_count(name: str, count: object) -> int:
-    if isinstance(count, bool) or not isinstance(count, int) or count < 2:
-        raise ValueError(f"{name} must be an integer >= 2, got {_safe_repr(count)}")
+    if (
+        isinstance(count, bool)
+        or not isinstance(count, int)
+        or not (2 <= count <= MAX_GRID_COUNT)
+    ):
+        raise ValueError(
+            f"{name} must be an integer in [2, {MAX_GRID_COUNT}], got {_safe_repr(count)}"
+        )
     return count
 
 
@@ -930,9 +983,25 @@ def power_line_budget(
     ):
         if not (_is_finite_real(val) and val > 0.0):
             raise ValueError(f"{name} must be finite and > 0, got {_safe_repr(val)}")
-    if isinstance(conductors, bool) or not isinstance(conductors, int) or conductors < 1:
-        raise ValueError(f"conductors must be an integer >= 1, got {_safe_repr(conductors)}")
-    resistance = ohm_per_m * length_m * conductors
+    if (
+        isinstance(conductors, bool)
+        or not isinstance(conductors, int)
+        or not (1 <= conductors <= MAX_POWER_CONDUCTORS)
+    ):
+        raise ValueError(
+            f"conductors must be an integer in [1, {MAX_POWER_CONDUCTORS}], "
+            f"got {_safe_repr(conductors)}"
+        )
+    try:
+        resistance = ohm_per_m * length_m * conductors
+    except OverflowError as exc:
+        raise ValueError(
+            f"loop resistance overflows IEEE-754 float (conductors={_safe_repr(conductors)})"
+        ) from exc
+    if not math.isfinite(resistance) or resistance <= 0.0:
+        raise ValueError(
+            f"loop resistance must be finite and positive, got {_safe_repr(resistance)}"
+        )
     rows: list[tuple[float, float | None, float | None]] = []
     for load in loads_w:
         if not (_is_finite_real(load) and load >= 0.0):
@@ -1933,9 +2002,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.svg is not None and not args.svg.strip():
             raise ValueError("--svg path must not be empty")
         if not (2 <= args.grid <= MAX_CLI_GRID):
-            raise ValueError(f"--grid must be between 2 and {MAX_CLI_GRID}, got {args.grid}")
+            raise ValueError(
+                f"--grid must be between 2 and {MAX_CLI_GRID}, got {_safe_repr(args.grid)}"
+            )
         if not (2 <= args.levels <= MAX_CLI_LEVELS):
-            raise ValueError(f"--levels must be between 2 and {MAX_CLI_LEVELS}, got {args.levels}")
+            raise ValueError(
+                f"--levels must be between 2 and {MAX_CLI_LEVELS}, got {_safe_repr(args.levels)}"
+            )
         spec = RoomSpec(
             length_m=args.length,
             width_m=args.width,

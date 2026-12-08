@@ -90,17 +90,61 @@ MAX_BATTERY_CELLS = 16
 MAX_DESIGN_BYTES = 10 * 1024 * 1024
 
 
-def _safe_repr(value: Any, *, _depth: int = 0) -> str:
+def _safe_repr(
+    value: Any, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+) -> str:
+    if _budget is None:
+        _budget = [32]
+    if _seen is None:
+        _seen = set()
     if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
         digits = int(value.bit_length() * 0.30103) + 1
         return f"<int (~{digits} digits)>"
-    if _depth < 3:
-        if isinstance(value, tuple):
-            inner = ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value)
-            return f"({inner},)" if len(value) == 1 else f"({inner})"
-        if isinstance(value, list):
-            return "[" + ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value) + "]"
-    return repr(value)
+    if isinstance(value, Fraction):
+        return (
+            f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
+            f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+        )
+    if isinstance(value, (tuple, list, set, frozenset, dict)):
+        obj_id = id(value)
+        if obj_id in _seen or _budget[0] <= 0:
+            return f"<{type(value).__name__}(...)>"
+        _budget[0] -= 1
+        _seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                pairs: list[str] = []
+                for k, v in value.items():
+                    if _budget[0] <= 0:
+                        pairs.append("...")
+                        break
+                    _budget[0] -= 1
+                    pairs.append(
+                        f"{_safe_repr(k, _budget=_budget, _seen=_seen)}: "
+                        f"{_safe_repr(v, _budget=_budget, _seen=_seen)}"
+                    )
+                return "{" + ", ".join(pairs) + "}"
+            items: list[str] = []
+            for v in value:
+                if _budget[0] <= 0:
+                    items.append("...")
+                    break
+                _budget[0] -= 1
+                items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
+            if isinstance(value, tuple):
+                inner = ", ".join(items)
+                return f"({inner},)" if len(value) == 1 and items != ["..."] else f"({inner})"
+            if isinstance(value, list):
+                return "[" + ", ".join(items) + "]"
+            if isinstance(value, set):
+                return "set()" if not value else "{" + ", ".join(items) + "}"
+            return "frozenset()" if not value else "frozenset({" + ", ".join(items) + "})"
+        finally:
+            _seen.discard(obj_id)
+    try:
+        return repr(value)
+    except ValueError:
+        return f"<{type(value).__name__}>"
 
 
 def _require_finite(name: str, value: Any) -> float:
@@ -462,16 +506,32 @@ def joint_positions(leg: Leg, angles: JointAngles) -> tuple[Vec3, Vec3, Vec3, Ve
     return p0, p1, p2, p3
 
 
-def _format_angle_deg(val_deg: float, bound_deg: float) -> str:
-    """Format an angle with enough precision that near-boundary violations never round onto the bound."""
-    s2 = f"{val_deg:.2f}"
-    if abs(float(s2) - bound_deg) < 1e-9:
-        for prec in (4, 6, 8):
-            sp = f"{val_deg:.{prec}f}"
-            if abs(float(sp) - bound_deg) >= 1e-12:
-                return sp
-        return f"{val_deg:.9f}"
-    return s2
+def _format_bound_deg(bound_deg: float) -> str:
+    """Format a joint limit bound to 1 decimal when exact, or minimal higher precision otherwise."""
+    if abs(round(bound_deg, 1) - bound_deg) < 1e-9:
+        return f"{bound_deg:.1f}"
+    for prec in (2, 3, 4, 5, 6, 8):
+        if abs(round(bound_deg, prec) - bound_deg) < 1e-9:
+            return f"{bound_deg:.{prec}f}"
+    return f"{bound_deg:.6f}".rstrip("0").rstrip(".")
+
+
+def _format_violation_pair_deg(
+    val_deg: float, bound_deg: float, *, below: bool
+) -> tuple[str, str]:
+    """Format (value, violated_bound) so printed numbers strictly preserve the violation inequality."""
+    bound_str = _format_bound_deg(bound_deg)
+    for prec in (2, 4, 6, 8, 9):
+        val_str = f"{val_deg:.{prec}f}"
+        b_str = (
+            bound_str
+            if prec == 2 or abs(float(bound_str) - bound_deg) < 1e-12
+            else f"{bound_deg:.{prec}f}"
+        )
+        fv, fb = float(val_str), float(b_str)
+        if (below and fv < fb) or ((not below) and fv > fb):
+            return val_str, b_str
+    return f"{val_deg:.9f}", f"{bound_deg:.9f}"
 
 
 def joint_limit_violations(leg: Leg, angles: JointAngles) -> list[str]:
@@ -479,12 +539,18 @@ def joint_limit_violations(leg: Leg, angles: JointAngles) -> list[str]:
     for joint, (lo, hi) in leg.limits.bounds().items():
         value = getattr(angles, joint)
         if value < lo - ANGLE_TOL_RAD or value > hi + ANGLE_TOL_RAD:
-            bound_deg = math.degrees(lo if value < lo else hi)
-            val_str = _format_angle_deg(math.degrees(value), bound_deg)
-            out.append(
-                f"{joint} {val_str} deg outside "
-                f"[{math.degrees(lo):.1f}, {math.degrees(hi):.1f}] deg"
-            )
+            lo_deg, hi_deg = math.degrees(lo), math.degrees(hi)
+            if value < lo:
+                val_str, lo_str = _format_violation_pair_deg(
+                    math.degrees(value), lo_deg, below=True
+                )
+                hi_str = _format_bound_deg(hi_deg)
+            else:
+                val_str, hi_str = _format_violation_pair_deg(
+                    math.degrees(value), hi_deg, below=False
+                )
+                lo_str = _format_bound_deg(lo_deg)
+            out.append(f"{joint} {val_str} deg outside [{lo_str}, {hi_str}] deg")
     return out
 
 
@@ -529,6 +595,10 @@ def inverse_kinematics(leg: Leg, target: Sequence[float]) -> JointAngles:
     :class:`SingularityError` for targets on the coxa axis or with the knee (nearly)
     straight or folded.
     """
+    if isinstance(target, (str, bytes)) or not isinstance(target, Sequence):
+        raise TypeError(
+            f"{leg.name}: target must be a 3-coordinate sequence, got {_safe_repr(target)}"
+        )
     if len(target) != 3:
         raise ValueError(f"{leg.name}: target must have 3 coordinates, got {len(target)}")
     coords: list[float] = []
@@ -1118,6 +1188,7 @@ class GaitReport:
     boundary_samples: tuple[PhaseSample, ...] = ()
     targets_total: int | None = None
     extremum_angles: tuple[JointAngles, ...] = ()
+    torque_peaks: tuple[tuple[str, float, str, float], ...] = ()
 
     @property
     def total_targets(self) -> int:
@@ -1158,21 +1229,41 @@ class GaitReport:
     def mean_margin_mm(self) -> float:
         return sum(self.margins) / len(self.samples)
 
+    @property
+    def has_torque_samples(self) -> bool:
+        return bool(self.torque_peaks) or any(
+            s.femur_torque_nm or s.tibia_torque_nm for s in self.all_samples
+        )
+
     def peak_torque(self, joint: str) -> tuple[float, str, float]:
         """(peak N*m, where, fraction of stall torque) for ``femur`` or ``tibia``."""
         if joint not in ("femur", "tibia"):
             raise ValueError("joint must be 'femur' or 'tibia'")
-        best = (0.0, "-", 0.0)
+        candidates: list[tuple[float, str, float]] = []
         for s in self.all_samples:
             table = s.femur_torque_nm if joint == "femur" else s.tibia_torque_nm
             for leg, tau in table.items():
                 if not math.isfinite(tau) or not math.isfinite(self.stall_torque_nm):
                     return (math.nan, f"{leg} at phi={s.phase:.3f}", math.nan)
-                if tau > best[0] + 1e-12:  # near-ties keep the earliest phase (platform-stable)
-                    best = (tau, f"{leg} at phi={s.phase:.3f}", tau / self.stall_torque_nm)
-        return best
+                candidates.append((s.phase, leg, tau))
+        for pk_joint, pk_phase, pk_leg, pk_tau in self.torque_peaks:
+            if pk_joint != joint:
+                continue
+            if not math.isfinite(pk_tau) or not math.isfinite(self.stall_torque_nm):
+                return (math.nan, f"{pk_leg} at phi={pk_phase:.3f}", math.nan)
+            candidates.append((pk_phase, pk_leg, pk_tau))
+        if not candidates:
+            return (0.0, "-", 0.0)
+        max_tau = max(tau for _, _, tau in candidates)
+        if max_tau <= 1e-12:
+            return (0.0, "-", 0.0)
+        near_max = [(ph, lg) for ph, lg, tau in candidates if tau >= max_tau - 1e-12]
+        best_phase, best_leg = min(near_max)
+        return (max_tau, f"{best_leg} at phi={best_phase:.3f}", max_tau / self.stall_torque_nm)
 
     def torque_status(self) -> str:
+        if not self.has_torque_samples:
+            return "n/a"
         f_frac = self.peak_torque("femur")[2]
         t_frac = self.peak_torque("tibia")[2]
         if not (math.isfinite(f_frac) and math.isfinite(t_frac)):
@@ -1217,7 +1308,7 @@ class GaitReport:
         )
 
     def passed(self, required_margin_mm: float = 0.0) -> bool:
-        return self.stability_ok(required_margin_mm) and self.torque_status() != "FAIL"
+        return self.stability_ok(required_margin_mm) and self.torque_status() not in ("FAIL", "n/a")
 
     def to_dict(self, required_margin_mm: float = 0.0) -> dict[str, Any]:
         best = self.min_sample
@@ -1478,15 +1569,18 @@ def _refine_leg_cycle_extrema(
         )
         for m_idx, sign in objectives:
             vals = [sign * row[m_idx] for row in grid_m]
-            brackets: list[int] = []
+            intervals: list[tuple[float, float]] = []
             for q in range(1, n_sub):
                 if vals[q] <= vals[q - 1] and vals[q] <= vals[q + 1]:
-                    brackets.append(q)
-            if not brackets:
+                    intervals.append((ps[q - 1], ps[q + 1]))
+            if vals[0] <= vals[1]:
+                intervals.append((ps[0], ps[1]))
+            if vals[n_sub] <= vals[n_sub - 1]:
+                intervals.append((ps[n_sub - 1], ps[n_sub]))
+            if not intervals:
                 q_best = min(range(n_sub + 1), key=vals.__getitem__)
-                if 0 < q_best < n_sub:
-                    brackets.append(q_best)
-            for q in brackets:
+                intervals.append((ps[max(0, q_best - 1)], ps[min(n_sub, q_best + 1)]))
+            for lo_p, hi_p in intervals:
                 def _obj(p_val: float, idx: int = m_idx, sgn: float = sign, ic: bool = in_contact) -> float:
                     t = _leg_target_for_progress(
                         hexapod,
@@ -1500,7 +1594,7 @@ def _refine_leg_cycle_extrema(
                     )
                     return sgn * _leg_smooth_metrics(leg, t)[idx]
 
-                p_star = _golden_min(_obj, ps[q - 1], ps[q + 1])
+                p_star = _golden_min(_obj, lo_p, hi_p)
                 if not any(abs(p_star - prev) < 1e-9 for prev in cand_ps):
                     cand_ps.append(p_star)
 
@@ -1521,6 +1615,271 @@ def _refine_leg_cycle_extrema(
             )
             extrema.append((phi_star, target_star))
     return extrema
+
+
+def _fast_load_share_shifted(
+    bx: Sequence[float],
+    by: Sequence[float],
+    base_feet_xy: Sequence[tuple[float, float]],
+    shifted_com: tuple[float, float],
+    weight_n: float,
+) -> list[float] | None:
+    """Fast path for vertical_load_share on already-validated rigidly translated feet."""
+    scx, scy = shifted_com
+    xs = [x - scx for x in bx]
+    ys = [y - scy for y in by]
+    try:
+        f_all = _unconstrained_load_share(xs, ys, weight_n)
+    except ValueError:
+        f_all = None
+    if f_all is not None and min(f_all) >= -1e-9 * weight_n:
+        return [max(f, 0.0) for f in f_all]
+    try:
+        return vertical_load_share(base_feet_xy, shifted_com, weight_n)
+    except ValueError:
+        return None
+
+
+def _fast_leg_torques_at_pt(leg: Leg, pt: Vec3, force_n: float) -> tuple[float, float] | None:
+    """Fast IK + static_joint_torques for a single finite body-frame point (None if unreachable/singular)."""
+    dx, dy = pt.x - leg.mount_x, pt.y - leg.mount_y
+    c_yaw, s_yaw = math.cos(leg.yaw), math.sin(leg.yaw)
+    lx = c_yaw * dx + s_yaw * dy
+    ly = -s_yaw * dx + c_yaw * dy
+    lz = pt.z
+    rho = math.hypot(lx, ly)
+    if rho < MIN_COXA_RADIUS_MM:
+        return None
+    coxa = math.atan2(ly, lx)
+    r = rho - leg.coxa
+    reach = math.hypot(r, lz)
+    if reach > leg.max_reach + REACH_TOL_MM or reach < leg.min_reach - REACH_TOL_MM:
+        return None
+    cos_knee = (reach * reach - leg.femur**2 - leg.tibia**2) / (2.0 * leg.femur * leg.tibia)
+    tibia = -math.acos(max(-1.0, min(1.0, cos_knee)))
+    if abs(math.sin(tibia)) < math.sin(math.radians(KNEE_SINGULARITY_MARGIN_DEG)):
+        return None
+    femur = wrap_angle(
+        math.atan2(lz, r)
+        - math.atan2(leg.tibia * math.sin(tibia), leg.femur + leg.tibia * math.cos(tibia))
+    )
+    bounds = leg.limits.bounds()
+    lo_c, hi_c = bounds["coxa"]
+    lo_f, hi_f = bounds["femur"]
+    lo_t, hi_t = bounds["tibia"]
+    if (
+        coxa < lo_c - ANGLE_TOL_RAD
+        or coxa > hi_c + ANGLE_TOL_RAD
+        or femur < lo_f - ANGLE_TOL_RAD
+        or femur > hi_f + ANGLE_TOL_RAD
+        or tibia < lo_t - ANGLE_TOL_RAD
+        or tibia > hi_t + ANGLE_TOL_RAD
+    ):
+        return None
+    femur_arm_mm = abs(rho - leg.coxa)
+    tibia_arm_mm = abs(leg.tibia * math.cos(femur + tibia))
+    return force_n * femur_arm_mm / 1000.0, force_n * tibia_arm_mm / 1000.0
+
+
+def _refine_cycle_peak_torques(
+    hexapod: Hexapod,
+    gait: Gait,
+    event_phases: Sequence[Fraction],
+    *,
+    stride_mm: float,
+    heading_deg: float,
+    com: tuple[float, float],
+) -> list[tuple[str, float, str, float]]:
+    """Refine continuous femur/tibia peak static torques over each smooth stance interval."""
+    ux, uy = math.cos(math.radians(heading_deg)), math.sin(math.radians(heading_deg))
+    ev = list(event_phases) if event_phases else [Fraction(0)]
+    intervals: list[tuple[Fraction, Fraction]] = []
+    for idx in range(len(ev) - 1):
+        if ev[idx + 1] > ev[idx]:
+            intervals.append((ev[idx], ev[idx + 1]))
+    wrap_end = ev[0] + 1
+    if wrap_end > ev[-1]:
+        intervals.append((ev[-1], wrap_end))
+
+    leg_by_name = {leg.name: leg for leg in hexapod.legs}
+    neutrals = {leg.name: hexapod.neutral_foot(leg) for leg in hexapod.legs}
+    duty_frac = float(gait.duty_factor)
+    weight_n = hexapod.weight_n
+    n_sub = 4
+    us = [q / n_sub for q in range(n_sub + 1)]
+
+    # Pass 1: coarse grid on each rigidly translating contact interval (hull computed once per interval).
+    interval_data: list[tuple[Any, ...]] = []
+    global_grid_max = [0.0, 0.0]
+
+    for a_frac, b_frac in intervals:
+        mid_phi = ((a_frac + b_frac) / 2) % 1
+        contacts = tuple(
+            leg.name for leg in hexapod.legs if leg_phase(gait, leg.name, mid_phi)[0]
+        )
+        if len(contacts) < 3:
+            continue
+        a_f = float(a_frac)
+        span_f = float(b_frac - a_frac)
+        dp = span_f / duty_frac
+        dx_span = -stride_mm * dp * ux
+        dy_span = -stride_mm * dp * uy
+        base_pts: dict[str, Vec3] = {}
+        for name in contacts:
+            since_lift = (a_frac - gait.swing_start[name]) % 1
+            p0 = float((since_lift - gait.swing_fraction) / gait.duty_factor)
+            along0 = stride_mm / 2.0 - stride_mm * p0
+            n = neutrals[name]
+            base_pts[name] = Vec3(n.x + along0 * ux, n.y + along0 * uy, n.z)
+        base_feet_xy = [(base_pts[nm].x, base_pts[nm].y) for nm in contacts]
+        bx = [p[0] for p in base_feet_xy]
+        by = [p[1] for p in base_feet_xy]
+        base_hull = convex_hull(base_feet_xy)
+        if len(base_hull) < 3:
+            continue
+        m0 = stability_margin(base_hull, com)
+        m1 = stability_margin(base_hull, (com[0] - dx_span, com[1] - dy_span))
+        always_stable = (m0 > 0.0) and (m1 > 0.0)
+
+        grid: list[tuple[dict[str, float], dict[str, float]] | None] = []
+        for u in us:
+            shifted_com = (com[0] - u * dx_span, com[1] - u * dy_span)
+            if not always_stable and not (stability_margin(base_hull, shifted_com) > 0.0):
+                grid.append(None)
+                continue
+            forces = _fast_load_share_shifted(bx, by, base_feet_xy, shifted_com, weight_n)
+            if forces is None:
+                grid.append(None)
+                continue
+            fem: dict[str, float] = {}
+            tib: dict[str, float] = {}
+            for nm, force in zip(contacts, forces):
+                bp = base_pts[nm]
+                pt = Vec3(bp.x + u * dx_span, bp.y + u * dy_span, bp.z)
+                res = _fast_leg_torques_at_pt(leg_by_name[nm], pt, force)
+                if res is None:
+                    continue
+                ft, tt = res
+                fem[nm] = ft
+                tib[nm] = tt
+                if math.isfinite(ft) and ft > global_grid_max[0]:
+                    global_grid_max[0] = ft
+                if math.isfinite(tt) and tt > global_grid_max[1]:
+                    global_grid_max[1] = tt
+            grid.append((fem, tib))
+        if any(row is not None for row in grid):
+            interval_data.append(
+                (
+                    a_f,
+                    span_f,
+                    contacts,
+                    base_pts,
+                    base_feet_xy,
+                    bx,
+                    by,
+                    base_hull,
+                    dx_span,
+                    dy_span,
+                    always_stable,
+                    grid,
+                )
+            )
+
+    # Pass 2: golden-section refine only candidate (interval, leg, joint) curves near the cycle max.
+    peaks: list[tuple[str, float, str, float]] = []
+    for (
+        a_f,
+        span_f,
+        contacts,
+        base_pts,
+        base_feet_xy,
+        bx,
+        by,
+        base_hull,
+        dx_span,
+        dy_span,
+        always_stable,
+        grid,
+    ) in interval_data:
+        contact_idx = {nm: i for i, nm in enumerate(contacts)}
+        for joint_idx, joint_name in ((0, "femur"), (1, "tibia")):
+            cutoff = 0.80 * global_grid_max[joint_idx]
+            for nm in contacts:
+                vals = [
+                    -(row[joint_idx][nm])
+                    if (row is not None and nm in row[joint_idx])
+                    else 1.0
+                    for row in grid
+                ]
+                q_min = min(range(n_sub + 1), key=vals.__getitem__)
+                best_neg = vals[q_min]
+                if best_neg > 0.0:
+                    continue
+                best_u = us[q_min]
+                if -best_neg < cutoff:
+                    peaks.append((joint_name, (a_f + best_u * span_f) % 1.0, nm, -best_neg))
+                    continue
+
+                leg_obj = leg_by_name[nm]
+                bp_nm = base_pts[nm]
+                idx_nm = contact_idx[nm]
+
+                def _neg_tau(
+                    u_val: float,
+                    *,
+                    _leg: Leg = leg_obj,
+                    _bp: Vec3 = bp_nm,
+                    _idx: int = idx_nm,
+                    _jidx: int = joint_idx,
+                    _bx: list[float] = bx,
+                    _by: list[float] = by,
+                    _bf: list[tuple[float, float]] = base_feet_xy,
+                    _bh: list[tuple[float, float]] = base_hull,
+                    _dx: float = dx_span,
+                    _dy: float = dy_span,
+                    _ok: bool = always_stable,
+                ) -> float:
+                    s_com = (com[0] - u_val * _dx, com[1] - u_val * _dy)
+                    if not _ok and not (stability_margin(_bh, s_com) > 0.0):
+                        return 1.0
+                    forces = _fast_load_share_shifted(_bx, _by, _bf, s_com, weight_n)
+                    if forces is None:
+                        return 1.0
+                    pt = Vec3(_bp.x + u_val * _dx, _bp.y + u_val * _dy, _bp.z)
+                    res = _fast_leg_torques_at_pt(_leg, pt, forces[_idx])
+                    if res is None:
+                        return 1.0
+                    val = res[_jidx]
+                    return -val if math.isfinite(val) else 1.0
+
+                sub_brackets: list[tuple[float, float]] = []
+                for q in range(1, n_sub):
+                    if vals[q] <= vals[q - 1] and vals[q] <= vals[q + 1]:
+                        sub_brackets.append((us[q - 1], us[q + 1]))
+                if vals[0] <= vals[1]:
+                    h0 = us[1] - us[0]
+                    if (
+                        _neg_tau(us[0] + 1e-4 * h0) < vals[0]
+                        or _neg_tau(us[0] + _GOLDEN_INVPHI2 * h0) < vals[0]
+                    ):
+                        sub_brackets.append((us[0], us[1]))
+                if vals[n_sub] <= vals[n_sub - 1]:
+                    h1 = us[n_sub] - us[n_sub - 1]
+                    if (
+                        _neg_tau(us[n_sub] - 1e-4 * h1) < vals[n_sub]
+                        or _neg_tau(us[n_sub] - _GOLDEN_INVPHI2 * h1) < vals[n_sub]
+                    ):
+                        sub_brackets.append((us[n_sub - 1], us[n_sub]))
+
+                for lo_u, hi_u in sub_brackets:
+                    u_star = _golden_min(_neg_tau, lo_u, hi_u, iters=38)
+                    v_star = _neg_tau(u_star)
+                    if v_star < best_neg:
+                        best_neg = v_star
+                        best_u = u_star
+                if best_neg <= 0.0:
+                    peaks.append((joint_name, (a_f + best_u * span_f) % 1.0, nm, -best_neg))
+    return peaks
 
 
 def simulate_gait(
@@ -1611,8 +1970,9 @@ def simulate_gait(
                     failures.append(msg)
 
     # Interior swing (including apex p=0.5) and mid-stance grid checkpoints, followed by
-    # continuous golden-section extremum refinement per leg over each swing and stance interval
-    # so reachability verdicts, joint-limit margins, and joint ranges are invariant to --steps.
+    # continuous golden-section extremum refinement per leg and per smooth stance interval
+    # so reachability/torque verdicts (and, on passing gaits, joint-limit margins, joint
+    # ranges, and peak static torques) are invariant to --steps.
     event_set = set(event_phases)
     interior_phases: set[Fraction] = set()
     for leg in hexapod.legs:
@@ -1660,6 +2020,15 @@ def simulate_gait(
             if margin < joint_margin[0]:
                 joint_margin = (margin, f"{leg.name} {joint}")
 
+    torque_peaks = _refine_cycle_peak_torques(
+        hexapod,
+        g,
+        event_phases,
+        stride_mm=stride_mm,
+        heading_deg=heading_deg,
+        com=com,
+    )
+
     return GaitReport(
         gait=g.name,
         duty_factor=float(g.duty_factor),
@@ -1678,6 +2047,7 @@ def simulate_gait(
         boundary_samples=tuple(boundary_samples),
         targets_total=targets_total,
         extremum_angles=tuple(extremum_angles),
+        torque_peaks=tuple(torque_peaks),
     )
 
 
@@ -1726,9 +2096,13 @@ def format_gait_report(
             f"required > {required_margin_mm:g} mm -> {stable}"
         ),
         (
-            f"  Static servo load: peak femur {femur[0]:.2f} N*m ({femur[2]:.0%} of stall, "
-            f"{femur[1]}), peak tibia {tibia[0]:.2f} N*m ({tibia[2]:.0%}, {tibia[1]}); "
-            f"warn at {TORQUE_WARN_FRACTION:.0%} -> {report.torque_status()}"
+            "  Static servo load: torque n/a (no statically stable sample)"
+            if report.torque_status() == "n/a"
+            else (
+                f"  Static servo load: peak femur {femur[0]:.2f} N*m ({femur[2]:.0%} of stall, "
+                f"{femur[1]}), peak tibia {tibia[0]:.2f} N*m ({tibia[2]:.0%}, {tibia[1]}); "
+                f"warn at {TORQUE_WARN_FRACTION:.0%} -> {report.torque_status()}"
+            )
         ),
     ]
     for failure in report.failures[:5]:
@@ -1765,8 +2139,17 @@ RAIL_CONTINUOUS_WARN_FRACTION = 0.8
 FUSE_HEADROOM = 1.25
 
 
+def _require_awg(awg: int) -> int:
+    if isinstance(awg, bool) or not isinstance(awg, int):
+        raise TypeError(f"awg must be an integer in [0, 60], got {_safe_repr(awg)}")
+    if not (0 <= awg <= 60):
+        raise ValueError(f"awg must be in [0, 60], got {_safe_repr(awg)}")
+    return awg
+
+
 def awg_diameter_mm(awg: int) -> float:
-    return 0.127 * 92.0 ** ((36 - awg) / 39.0)
+    gauge = _require_awg(awg)
+    return 0.127 * 92.0 ** ((36 - gauge) / 39.0)
 
 
 def awg_resistance_ohm_per_m(awg: int) -> float:
@@ -1776,8 +2159,8 @@ def awg_resistance_ohm_per_m(awg: int) -> float:
 
 
 def chassis_ampacity_a(awg: int) -> float:
-    if awg not in CHASSIS_AMPACITY_A:
-        raise ValueError(f"no ampacity entry for AWG {awg}; use an even gauge 6-30")
+    if isinstance(awg, bool) or not isinstance(awg, int) or awg not in CHASSIS_AMPACITY_A:
+        raise ValueError(f"no ampacity entry for AWG {_safe_repr(awg)}; use an even gauge 6-30")
     return CHASSIS_AMPACITY_A[awg]
 
 
@@ -2085,7 +2468,8 @@ def design_from_dict(data: Mapping[str, Any]) -> PowerDesign:
         allowed = {f.name for f in fields(PowerDesign)}
         unknown = set(data) - allowed
         if unknown:
-            raise ValueError(f"invalid design: unknown keys {sorted(unknown)}")
+            bad_keys = sorted(_safe_repr(k) for k in unknown)
+            raise ValueError(f"invalid design: unknown keys {bad_keys}")
         if (
             "rails" not in data
             or isinstance(data["rails"], (str, bytes))

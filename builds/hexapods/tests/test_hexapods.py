@@ -1763,4 +1763,127 @@ def test_r6_main_drop_ampacity_startup_svg_negative_roundtrip_steps_invariance_a
             hs.inverse_kinematics(HEX.legs[0], (huge, 0, 0))
 
 
+def test_r7_endpoint_extrema_torque_invariance_bounds_na_ik_type_and_safe_repr(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # NEON-R6-2: endpoint-adjacent interior extremum (RM stance p=0.0420) is invariant to --steps
+    b0 = hs.default_hexapod(stance_height=90.0)
+    lim_fail = hs.JointLimits(coxa_deg=(-65.0, 65.0), femur_deg=(20.83884, 90.0), tibia_deg=(-150.0, -20.0))
+    bf = dataclasses.replace(
+        b0, legs=tuple(dataclasses.replace(lg, limits=lim_fail) if lg.name == "RM" else lg for lg in b0.legs)
+    )
+    reps_rm = [
+        hs.simulate_gait(bf, "ripple", steps=st, stride_mm=120.0, lift_mm=25.0, heading_deg=30.0)
+        for st in (1, 12, 60, 120, 1000)
+    ]
+    assert all(not r.passed() for r in reps_rm)
+    for r in reps_rm:
+        assert r.failures
+        assert "20.84 deg outside [20.8," not in r.failures[0]
+        assert "[20.83884, 90.0]" in r.failures[0]
+
+    lim_pass = hs.JointLimits(coxa_deg=(-65.0, 65.0), femur_deg=(20.83, 90.0), tibia_deg=(-150.0, -20.0))
+    bp = dataclasses.replace(
+        b0, legs=tuple(dataclasses.replace(lg, limits=lim_pass) if lg.name == "RM" else lg for lg in b0.legs)
+    )
+    reps_pass = [
+        hs.simulate_gait(bp, "ripple", steps=st, stride_mm=120.0, lift_mm=25.0, heading_deg=30.0)
+        for st in (1, 12, 60, 120, 1000)
+    ]
+    assert all(r.passed() for r in reps_pass)
+    for r in reps_pass[1:]:
+        assert r.min_joint_margin_deg == pytest.approx(reps_pass[0].min_joint_margin_deg, abs=1e-6)
+
+    # NEON-R6-2: custom non-tenth bound formatting never contradicts itself
+    custom_leg = dataclasses.replace(
+        HEX.legs[0],
+        limits=hs.JointLimits(coxa_deg=(-65.0, 65.0), femur_deg=(-70.0, 90.0), tibia_deg=(-150.06, -20.0)),
+    )
+    v_msgs = hs.joint_limit_violations(
+        custom_leg,
+        hs.JointAngles(0.0, 0.0, math.radians(-150.07)),
+    )
+    assert len(v_msgs) == 1
+    assert "[-150.06, -20.0]" in v_msgs[0]
+    assert "[-150.1," not in v_msgs[0]
+
+    # OPUS-R6-2 / NEON-R6-2: peak_torque(), torque_status(), passed(), and CLI exit code are --steps invariant
+    for mass in (3.057697, 3.057441652):
+        bt = hs.default_hexapod(mass_kg=mass, com_offset=(20.0, 20.0))
+        reps_t = [
+            hs.simulate_gait(bt, "ripple", steps=st, stride_mm=140.0, heading_deg=45.0)
+            for st in (1, 7, 120, 2000, 10000)
+        ]
+        statuses = {r.torque_status() for r in reps_t}
+        assert statuses == {"FAIL"}, (mass, statuses)
+        assert all(not r.passed() for r in reps_t)
+        frac_1 = reps_t[0].peak_torque("femur")[2]
+        frac_10k = reps_t[-1].peak_torque("femur")[2]
+        assert abs(frac_1 - frac_10k) < 1e-9, (mass, frac_1, frac_10k)
+
+    for st in ("1", "7", "120", "2000"):
+        rc_cli = hs.main(
+            [
+                "--gait",
+                "ripple",
+                "--steps",
+                st,
+                "--stride",
+                "140",
+                "--heading",
+                "45",
+                "--com",
+                "20",
+                "20",
+                "--mass",
+                "3.057697",
+            ]
+        )
+        assert rc_cli == 1
+        capsys.readouterr()
+
+    # OPUS-R6-9: zero statically stable samples -> torque n/a in text and JSON (never -> PASS)
+    assert hs.main(["--gait", "tripod", "--com", "250", "0"]) == 1
+    txt250 = capsys.readouterr().out
+    assert "torque n/a (no statically stable sample)" in txt250
+    assert "-> PASS" not in txt250
+
+    assert hs.main(["--gait", "tripod", "--com", "250", "0", "--json"]) == 1
+    j250 = json.loads(capsys.readouterr().out)
+    assert j250["gaits"]["tripod"]["torque_status"] == "n/a"
+
+    # OPUS-R6-9: inverse_kinematics rejects non-sequence targets with a clean domain TypeError
+    for bad_target in (None, 123, "123", b"123"):
+        with pytest.raises(TypeError, match="3-coordinate sequence"):
+            hs.inverse_kinematics(HEX.legs[0], bad_target)  # type: ignore[arg-type]
+
+    # NEON-R6-4 / OPUS-R6-6: AWG validators, Rail/PowerDesign/design_from_dict, and deep/set/Fraction safe repr
+    big = 10**5000
+    base_dict = hs.design_to_dict(hs.recommended_design())
+    bad_rail_dict = {**base_dict, "rails": [{**base_dict["rails"][0], "wire_awg": big}]}
+    bad_feed_dict = {**base_dict, "main_feed_awg": big}
+    for fn, exc_cls in (
+        (lambda: hs.chassis_ampacity_a(big), ValueError),
+        (lambda: hs.awg_diameter_mm(big), ValueError),
+        (lambda: hs.awg_resistance_ohm_per_m(big), ValueError),
+        (lambda: hs.awg_diameter_mm(True), TypeError),  # type: ignore[arg-type]
+        (lambda: hs.Rail("r", "s", 6.0, 10.0, 20.0, wire_awg=big), ValueError),
+        (lambda: hs.PowerDesign("d", hs.recommended_design().rails, main_feed_awg=big), ValueError),
+        (lambda: hs.design_from_dict(bad_rail_dict), ValueError),
+        (lambda: hs.design_from_dict(bad_feed_dict), ValueError),
+    ):
+        with pytest.raises(exc_cls) as exc_info:
+            fn()
+        assert "4300" not in str(exc_info.value)
+
+    for bad_obj in ([[[[big]]]], ((((big,),),),), {big}, frozenset({big}), {"k": big}, Fraction(big, 3)):
+        with pytest.raises(TypeError) as exc_info:
+            hs.default_hexapod(mass_kg=bad_obj)  # type: ignore[arg-type]
+        assert "4300" not in str(exc_info.value)
+        with pytest.raises(TypeError) as exc_info2:
+            hs.inverse_kinematics(HEX.legs[0], (bad_obj, 0.0, 0.0))  # type: ignore[arg-type]
+        assert "4300" not in str(exc_info2.value)
+
+
+
 

@@ -922,3 +922,81 @@ def test_r6_overflow_angle_clamp_hyphenated_compounds_and_ascii_json_conflict() 
     )
     assert proc.returncode == 2, (proc.returncode, proc.stdout, proc.stderr)
     assert "--ascii" in proc.stderr and "--json" in proc.stderr
+
+
+def test_r7_hyphen_allowlist_unicode_dashes_and_node_budgeted_safe_repr() -> None:
+    from fractions import Fraction
+
+    # NEON-R6-5 / OPUS-R6-3: allowlist hyphen handling + Unicode dashes neutralize non-commands
+    for phrase in (
+        "look at the cover-up",
+        "look at the upside-down photo",
+        "look at the face-down card",
+        "look at the button-down shirt",
+        "look at the tie-down strap",
+        "look at the hand-me-down jacket",
+        "look at the grown-up",
+        "look at the up-to-date list",
+        "look at the down-to-earth guy",
+        "look at the bottom-up design",
+        "look at the close\u2013up",
+        "look at the close\u2014up",
+        "look at the close\u2011up",
+        "look at the close\u2010up",
+        "look at the close\u2212up",
+        "look at the wake-up call",
+        "look at the power-down menu",
+        "look at the look-up table",
+    ):
+        brain = rocky_brain.RockyBrain()
+        frame = brain.handle_command(phrase)
+        assert frame.intent == rocky_brain.Intent.UNKNOWN.value, (phrase, frame)
+        assert frame.pan_deg == 0.0 and frame.tilt_deg == 0.0, (phrase, frame)
+
+    # Controls: genuine directional, diagonal, and bare wake-up/power-down commands still work
+    for cmd, exp_intent, exp_pan, exp_tilt in (
+        ("look up", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("look down 10", rocky_brain.Intent.LOOK_DOWN, 0.0, -10.0),
+        ("look-up 20 degrees", rocky_brain.Intent.LOOK_UP, 0.0, 20.0),
+        ("look-left 30 degrees", rocky_brain.Intent.LOOK_LEFT, -30.0, 0.0),
+        ("tilt up", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("look up-left", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("up", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("down", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0),
+        ("wake-up", rocky_brain.Intent.WAKE, 0.0, 0.0),
+        ("power-down", rocky_brain.Intent.SLEEP, 0.0, -20.0),
+    ):
+        frame = rocky_brain.RockyBrain().handle_command(cmd)
+        assert frame.intent == exp_intent.value, (cmd, frame)
+        assert frame.pan_deg == exp_pan and frame.tilt_deg == exp_tilt, (cmd, frame)
+
+    # NEON-R6-4 / OPUS-R6-6: 10**5000 and deep/set/frozenset/dict/Fraction safe repr in Rocky validators
+    big = 10**5000
+    for bad_obj in (big, [[[[big]]]], ((((big,),),),), {big}, frozenset({big}), {"k": big}, Fraction(big, 3)):
+        with pytest.raises(TypeError) as exc_wake:
+            rocky_brain.RockyBrain(allow_wake_on_command=bad_obj)  # type: ignore[arg-type]
+        assert "4300" not in str(exc_wake.value)
+
+        with pytest.raises(ValueError) as exc_mode:
+            rocky_brain.CostProfile("bad", bad_obj, 0.0, 0.0, 0.0, 0.0, "")  # type: ignore[arg-type]
+        assert "4300" not in str(exc_mode.value)
+
+        with pytest.raises(TypeError) as exc_prof:
+            rocky_brain.estimate_monthly_cost(profile=bad_obj)  # type: ignore[arg-type]
+        assert "4300" not in str(exc_prof.value)
+
+        if bad_obj is not big:
+            with pytest.raises(TypeError) as exc_tok:
+                rocky_brain.estimate_monthly_cost(avg_input_tokens=bad_obj)  # type: ignore[arg-type]
+            assert "4300" not in str(exc_tok.value)
+            with pytest.raises(TypeError) as exc_inter:
+                rocky_brain.estimate_monthly_cost(interactions_per_day=bad_obj)  # type: ignore[arg-type]
+            assert "4300" not in str(exc_inter.value)
+        else:
+            with pytest.raises(ValueError) as exc_tok_big:
+                rocky_brain.estimate_monthly_cost(avg_input_tokens=big)
+            assert "4300" not in str(exc_tok_big.value)
+            with pytest.raises(ValueError) as exc_inter_big:
+                rocky_brain.estimate_monthly_cost(interactions_per_day=big)
+            assert "4300" not in str(exc_inter_big.value)
+

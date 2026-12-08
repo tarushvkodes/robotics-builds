@@ -29,6 +29,7 @@ import math
 import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 
 DEFAULT_WHEEL_AZIMUTHS_DEG: tuple[float, float, float] = (0.0, 120.0, 240.0)
 DEFAULT_WHEEL_RADIUS_M: float = 0.050  # 100 mm (4-inch) omni wheel
@@ -55,18 +56,62 @@ _DEFAULT_CONTACTOR_COIL_W: float = 1.92  # Typical 12 V / 160 mA automotive SPST
 _STS3215_STALL_CURRENT_7V4_A: float = 2.7  # Datasheet approximation at 7.4V
 
 
-def _safe_repr(value: object, *, _depth: int = 0) -> str:
+def _safe_repr(
+    value: object, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+) -> str:
     """Format values safely without tripping Python's 4300-digit int->str limit."""
+    if _budget is None:
+        _budget = [32]
+    if _seen is None:
+        _seen = set()
     if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
         digits = int(value.bit_length() * 0.30103) + 1
         return f"<int (~{digits} digits)>"
-    if _depth < 3:
-        if isinstance(value, tuple):
-            inner = ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value)
-            return f"({inner},)" if len(value) == 1 else f"({inner})"
-        if isinstance(value, list):
-            return "[" + ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value) + "]"
-    return repr(value)
+    if isinstance(value, Fraction):
+        return (
+            f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
+            f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+        )
+    if isinstance(value, (tuple, list, set, frozenset, dict)):
+        obj_id = id(value)
+        if obj_id in _seen or _budget[0] <= 0:
+            return f"<{type(value).__name__}(...)>"
+        _budget[0] -= 1
+        _seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                pairs: list[str] = []
+                for k, v in value.items():
+                    if _budget[0] <= 0:
+                        pairs.append("...")
+                        break
+                    _budget[0] -= 1
+                    pairs.append(
+                        f"{_safe_repr(k, _budget=_budget, _seen=_seen)}: "
+                        f"{_safe_repr(v, _budget=_budget, _seen=_seen)}"
+                    )
+                return "{" + ", ".join(pairs) + "}"
+            items: list[str] = []
+            for v in value:
+                if _budget[0] <= 0:
+                    items.append("...")
+                    break
+                _budget[0] -= 1
+                items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
+            if isinstance(value, tuple):
+                inner = ", ".join(items)
+                return f"({inner},)" if len(value) == 1 and items != ["..."] else f"({inner})"
+            if isinstance(value, list):
+                return "[" + ", ".join(items) + "]"
+            if isinstance(value, set):
+                return "set()" if not value else "{" + ", ".join(items) + "}"
+            return "frozenset()" if not value else "frozenset({" + ", ".join(items) + "})"
+        finally:
+            _seen.discard(obj_id)
+    try:
+        return repr(value)
+    except ValueError:
+        return f"<{type(value).__name__}>"
 
 
 def _require_finite(name: str, value: float) -> float:
@@ -762,8 +807,12 @@ def estimate_power_budget(
             valid = ", ".join(sorted(POWER_PROFILES))
             raise ValueError(f"Unknown power profile '{profile}'. Valid profiles: {valid}.")
         prof = POWER_PROFILES[profile]
-    else:
+    elif isinstance(profile, PowerProfile):
         prof = profile
+    else:
+        raise TypeError(
+            f"profile must be a profile name (str) or PowerProfile (got {_safe_repr(profile)})."
+        )
 
     for label, duty in (
         ("arm_duty", prof.arm_duty),
@@ -772,7 +821,7 @@ def estimate_power_budget(
     ):
         val = _require_finite(label, duty)
         if not (0.0 <= val <= 1.0):
-            raise ValueError(f"{label} must be within [0.0, 1.0] (got {duty!r}).")
+            raise ValueError(f"{label} must be within [0.0, 1.0] (got {_safe_repr(duty)}).")
     _require_finite_non_negative("sbc_load_w", prof.sbc_load_w)
     _require_int_min("camera_count", prof.camera_count, 0)
 
@@ -780,6 +829,8 @@ def estimate_power_budget(
         raise TypeError(
             f"include_onboard_sbc must be a bool or None (got {_safe_repr(include_onboard_sbc)})."
         )
+    if battery is not None and not isinstance(battery, BatterySpec):
+        raise TypeError(f"battery must be a BatterySpec or None (got {_safe_repr(battery)}).")
     bat = battery or BatterySpec()
     use_sbc = prof.include_onboard_sbc if include_onboard_sbc is None else include_onboard_sbc
 

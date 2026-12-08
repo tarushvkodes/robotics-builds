@@ -42,6 +42,7 @@ import re
 import sys
 from collections import Counter
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal
 
@@ -66,20 +67,21 @@ EXPECTED_BOM_HEADERS: tuple[str, ...] = (
 )
 
 _NEGATED_VOLT_RE = re.compile(
-    r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+(?:DC\s*)?\d+(?:\.\d+)?\s*-?\s*V(?:DC|OLTS?)?"
-    r"(?:\s*(?:/|\b(?:OR|NOR)\b)\s*(?:DC\s*)?\d+(?:\.\d+)?\s*-?\s*V(?:DC|OLTS?)?)*(?![A-Z])",
+    r"\b(?:NOT|NEVER|NO|NON|NEITHER|EXCLUDE|EXCLUDING)\s+(?:DC\s*)?\d+(?:\.\d+)?\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])"
+    r"(?:\s*(?:/|,(?:\s*\b(?:OR|NOR)\b)?|\b(?:OR|NOR)\b)\s*(?:DC\s*)?\d+(?:\.\d+)?\s*-?\s*V(?:DC|OLTS?)?(?![A-Z])"
+    r"(?!\s*\d+(?:\.\d+)?\s*-?\s*A(?:MP(?:S|ERES?)?)?(?![A-Z])))*",
     re.IGNORECASE,
 )
 _NEGATED_RATIO_RE = re.compile(
-    r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+"
+    r"\b(?:NOT|NEVER|NO|NON|EXCLUDE|EXCLUDING)\s+(?:(?:GEAR(?:\s+RATIO)?|RATIO)\s*[:=]?\s*)?"
     r"(?:1(?:\.0+)?\s*[:/]\s*\d{2,4}(?:\.\d+)?|\d{2,4}(?:\.\d+)?\s*[:/]\s*1(?:\.0+)?)(?![.\d])(?!/\d)",
     re.IGNORECASE,
 )
 _AC_MAINS_VOLT_RE = re.compile(
-    r"(?:\bAC\s*)?(?<![.\d])(?:85|90|100|110|115|120)\s*(?:V(?:AC|OLTS?)?)?\s*[-–~/]\s*"
-    r"(?:220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?:\s*AC)?(?![A-Z])"
-    r"|\bAC\s*(?:85|90|100|110|115|120|220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?![A-Z])"
-    r"|(?<![.\d])(?:85|90|100|110|115|120|220|230|240|250|264|265)\s*-?\s*V(?:AC|\s*AC)\b",
+    r"(?:\bAC\s*)?(?<![.\d])(?:85|90|100|110|115|120|200|210|220|230)\s*(?:V(?:AC|OLTS?)?)?\s*[-–~/]\s*"
+    r"(?:220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?:\s*AC)?(?![A-Z])(?!\s*DC\b)"
+    r"|\bAC\s*(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?![A-Z])"
+    r"|(?<![.\d])(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|\s*AC)\b",
     re.IGNORECASE,
 )
 _TWELVE_V_RE = re.compile(
@@ -95,7 +97,13 @@ _AMP_RE = re.compile(
     re.IGNORECASE,
 )
 _GEAR_RATIO_RE = re.compile(
-    r"(?<!\d/)(?<![.\d])(?:1(?:\.0+)?\s*[:/]\s*(\d{2,4}(?:\.\d+)?)|(\d{2,4}(?:\.\d+)?)\s*[:/]\s*1(?:\.0+)?)(?![.\d])(?!/\d)"
+    r"(?<!\d/)(?<![.\d])(?:"
+    r"1(?:\.0+)?\s*[:/]\s*(\d{2,4}(?:\.\d+)?)"
+    r"|(\d{2,4}(?:\.\d+)?)\s*:\s*1(?:\.0+)?"
+    r"|((?:345|191|147)(?:\.0+)?)\s*/\s*1(?:\.0+)?"
+    r")(?![.\d])(?!/\d)"
+    r"|\b(?:gear(?:\s+ratio)?|ratio)\s*[:=]?\s*(\d{2,4}(?:\.\d+)?)\s*/\s*1(?:\.0+)?(?![.\d])(?!/\d)",
+    re.IGNORECASE,
 )
 _C_CODE_RE = re.compile(r"(?:(?<![A-Z0-9])|STS?3215[-_ ]?)(C\d{3})(?![A-Z0-9])")
 _SERVO_CONTENT_RE = re.compile(
@@ -106,7 +114,7 @@ _PSU_CONTENT_RE = re.compile(
     r"\b(?:PSU|POWER\s+SUPPL(?:Y|IES)|SWITCHING\s+(?:POWER\s+)?SUPPL(?:Y|IES)|POWER\s+BRICK|"
     r"(?:AC\s*/?\s*DC|DC)\s+BRICK|POWER\s+ADAPTER|WALL\s+ADAPTER|WALL\s+WART|DC\s+ADAPTER|"
     r"AC\s*/?\s*DC\s+ADAPTER|PHONE\s+CHARGER|BATTERY\s+CHARGER|CHARGER|BARREL\s+SUPPLY|"
-    r"POWER\s*BANK|WALL\s+PLUG|(?:AC|DC|USB(?:-?C)?|GAN|PD)\s+PLUG|GAN|"
+    r"POWER[\s-]*BANK|WALL\s+PLUG|(?:AC|DC|USB(?:-?C)?|GAN|PD)\s+PLUG|GAN(?:\d+\w*)?|"
     r"PD\s+TRIGGER|TRIGGER\s+(?:CABLE|MODULE|BOARD|ADAPTER|PIGTAIL)|DECOY|"
     r"(?:PD|POWER\s+DELIVERY)\s+MODULE|"
     r"DC[-\s]*DC|BUCK|BOOST|STEP[-\s]*DOWN|STEP[-\s]*UP|"
@@ -114,13 +122,35 @@ _PSU_CONTENT_RE = re.compile(
     r"SMPS|LRS-\d+|SUPPLY)\b",
     re.IGNORECASE,
 )
-_USB_DATA_CABLE_BLOCKLIST_RE = re.compile(
-    r"(?:\b(?:trigger|decoy|barrel|buck|boost|converter|regulator|power\s*bank|"
-    r"power\s+delivery\s+module|pd\s+module|"
-    r"gan|wall|plug|brick|charger|adapter|supply|psu|dc[-\s]*dc|step[-\s]*down|step[-\s]*up)\b"
-    r"|(?<![.\d])5\.5(?![.\d]))",
+_DRIVER_PSU_KIT_RE = re.compile(
+    r"\b(?:PSU|KIT|CHARGER|BRICK|WALL\s+ADAPTER|WALL\s+WART|POWER\s+ADAPTER|"
+    r"DC\s+ADAPTER|AC\s*/?\s*DC|SMPS|LRS-\d+|POWER[\s-]*BANK|BARREL\s+SUPPLY|"
+    r"PD\s+TRIGGER|DECOY|BUCK|BOOST)\b",
     re.IGNORECASE,
 )
+_USB_DATA_CABLE_BLOCKLIST_RE = re.compile(
+    r"(?:\b(?:trigger|decoy|barrel|buck|boost|converter|regulator|power[\s-]*bank|"
+    r"power\s+delivery\s+module|pd\s+module|pd\s+sink|sink|active|emulat\w*|spoof\w*|"
+    r"gan(?:\d+\w*)?|wall|plug|brick|charger|adapter|supply|psu|dc[-\s]*dc|"
+    r"step[-\s]*down|step[-\s]*up|jack|output|dc|"
+    r"dc\s*(?:jack|plug|male|female|barrel|output)|"
+    r"to\s+(?:\d+(?:\.\d+)?\s*-?\s*v\s+)?dc)\b"
+    r"|(?<![.\d])(?:dc\s*)?55\d\d(?![.\d])"
+    r"|(?<![.\d])5\.5(?![.\d])"
+    r"|(?<![.\d])2\.[15]\s*mm\b)",
+    re.IGNORECASE,
+)
+_NEGATED_DATA_RE = re.compile(
+    r"\b(?:"
+    r"(?:no|not|non|without|zero)\s+(?:a\s+|usb\s+)?data\b"
+    r"|non[- ]data\b"
+    r"|does\s+not\s+(?:support|carry|transfer|have)\s+data\b"
+    r"|data[- ](?:free|less|disabled|blocked)\b"
+    r"|(?:charging|charge|power)[- ]only\b"
+    r")",
+    re.IGNORECASE,
+)
+_PASSIVE_USBC_VOLTS_V: tuple[float, ...] = (5.0, 20.0, 48.0)
 _SERVO_NON_ACTUATOR_EXCLUDE = (
     "cable",
     "wire",
@@ -138,6 +168,9 @@ _SERVO_NON_ACTUATOR_EXCLUDE = (
     "bracket",
     "clamp",
     "tester",
+    "webcam",
+    "camera",
+    "mount",
 )
 
 _MAX_MANIFEST_BYTES = 10_000_000
@@ -235,46 +268,96 @@ def _check_finite_json_tree(value: Any, path: str = "$") -> None:
             _check_finite_json_tree(item, f"{path}[{idx}]")
 
 
-def _safe_int_repr(value: Any, *, _depth: int = 0) -> str:
+def _safe_int_repr(
+    value: Any, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+) -> str:
     """Format values safely without triggering Python's 4300-digit int-to-str limit."""
+    if _budget is None:
+        _budget = [32]
+    if _seen is None:
+        _seen = set()
     if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 64:
         return f"<int({value.bit_length()} bits)>"
-    if _depth < 3:
-        if isinstance(value, tuple):
-            inner = ", ".join(_safe_int_repr(v, _depth=_depth + 1) for v in value)
-            return f"({inner},)" if len(value) == 1 else f"({inner})"
-        if isinstance(value, list):
-            return "[" + ", ".join(_safe_int_repr(v, _depth=_depth + 1) for v in value) + "]"
-        if isinstance(value, dict):
-            pairs = ", ".join(
-                f"{_safe_int_repr(k, _depth=_depth + 1)}: {_safe_int_repr(v, _depth=_depth + 1)}"
-                for k, v in value.items()
-            )
-            return "{" + pairs + "}"
-    return repr(value)
+    if isinstance(value, Fraction):
+        return (
+            f"Fraction({_safe_int_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
+            f"{_safe_int_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+        )
+    if isinstance(value, (tuple, list, set, frozenset, dict)):
+        obj_id = id(value)
+        if obj_id in _seen or _budget[0] <= 0:
+            return f"<{type(value).__name__}(...)>"
+        _budget[0] -= 1
+        _seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                pairs: list[str] = []
+                for k, v in value.items():
+                    if _budget[0] <= 0:
+                        pairs.append("...")
+                        break
+                    _budget[0] -= 1
+                    pairs.append(
+                        f"{_safe_int_repr(k, _budget=_budget, _seen=_seen)}: "
+                        f"{_safe_int_repr(v, _budget=_budget, _seen=_seen)}"
+                    )
+                return "{" + ", ".join(pairs) + "}"
+            items: list[str] = []
+            for v in value:
+                if _budget[0] <= 0:
+                    items.append("...")
+                    break
+                _budget[0] -= 1
+                items.append(_safe_int_repr(v, _budget=_budget, _seen=_seen))
+            if isinstance(value, tuple):
+                inner = ", ".join(items)
+                return f"({inner},)" if len(value) == 1 and items != ["..."] else f"({inner})"
+            if isinstance(value, list):
+                return "[" + ", ".join(items) + "]"
+            if isinstance(value, set):
+                return "set()" if not value else "{" + ", ".join(items) + "}"
+            return "frozenset()" if not value else "frozenset({" + ", ".join(items) + "})"
+        finally:
+            _seen.discard(obj_id)
+    try:
+        return repr(value)
+    except ValueError:
+        return f"<{type(value).__name__}>"
 
 
 def _safe_str(value: Any) -> str:
     """Stringify arbitrary values without hitting Python's 4300-digit int-to-str limit."""
     if isinstance(value, str):
         return value
-    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 64:
-        return _safe_int_repr(value)
-    if isinstance(value, (tuple, list, dict)):
-        return _safe_int_repr(value)
-    return str(value)
+    return _safe_int_repr(value)
 
 
-def _sanitize_summary_value(value: Any) -> Any:
+def _sanitize_summary_value(
+    value: Any, *, _depth: int = 0, _seen: set[int] | None = None
+) -> Any:
     """Ensure manifest summary fields never leak NaN/Inf or huge ints into strict RFC-8259 JSON."""
+    if _seen is None:
+        _seen = set()
     if isinstance(value, float):
         return repr(value) if not math.isfinite(value) else value
     if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 64:
         return _safe_int_repr(value)
-    if isinstance(value, dict):
-        return {_safe_str(k): _sanitize_summary_value(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_sanitize_summary_value(v) for v in value]
+    if isinstance(value, (dict, list)):
+        obj_id = id(value)
+        if obj_id in _seen or _depth >= _MAX_JSON_DEPTH:
+            return _safe_int_repr(value)
+        _seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                return {
+                    _safe_str(k): _sanitize_summary_value(v, _depth=_depth + 1, _seen=_seen)
+                    for k, v in value.items()
+                }
+            return [_sanitize_summary_value(v, _depth=_depth + 1, _seen=_seen) for v in value]
+        finally:
+            _seen.discard(obj_id)
+    if isinstance(value, (tuple, set, frozenset, Fraction)):
+        return _safe_int_repr(value)
     return value
 
 
@@ -563,8 +646,8 @@ def _extract_gear_ratios(text: str) -> list[str]:
     """Return normalized '1/NNN' gear ratios present in non-negated text."""
     cleaned = _strip_negated_ratios(text)
     ratios: list[str] = []
-    for fwd_denom, rev_denom in _GEAR_RATIO_RE.findall(cleaned):
-        denom = fwd_denom or rev_denom
+    for fwd_denom, rev_colon, rev_slash, cued_slash in _GEAR_RATIO_RE.findall(cleaned):
+        denom = fwd_denom or rev_colon or rev_slash or cued_slash
         ratios.append(f"1/{_format_ratio_denom(denom)}")
     return ratios
 
@@ -625,7 +708,7 @@ def normalize_gear_ratio(raw: str | None) -> str | None:
         return None
     m = _GEAR_RATIO_RE.fullmatch(text)
     if m is not None:
-        denom = m.group(1) or m.group(2)
+        denom = m.group(1) or m.group(2) or m.group(3) or m.group(4)
         return f"1/{_format_ratio_denom(denom)}"
     return text.replace(":", "/").replace(" ", "") or None
 
@@ -1198,20 +1281,24 @@ def _is_driver_board_row(item: str, part_number: str) -> bool:
         for v in volts
     )
     has_psu_amps = any(a >= 3.0 for a in amps)
-    # Never treat a servo, servo+controller kit, or power supply row as a bare driver board.
+    # Never treat a servo, servo+controller kit, or high-voltage/high-current PSU row as a driver board.
     if (
         _C_CODE_RE.search(upper)
         or _SERVO_CONTENT_RE.search(combined)
-        or _PSU_CONTENT_RE.search(combined)
         or has_non_logic_v
         or has_psu_amps
     ):
         return False
-    pn_upper = part_number.strip().upper()
-    if pn_upper in _DRIVER_BOARD_PARTS or any(code in pn_upper for code in _DRIVER_BOARD_PARTS):
-        return True
     low = combined.lower()
     if any(excl in low for excl in _DRIVER_BOARD_EXCLUDE):
+        return False
+    pn_upper = part_number.strip().upper()
+    has_explicit_va = bool(volts and amps)
+    if pn_upper in _DRIVER_BOARD_PARTS or any(code in pn_upper for code in _DRIVER_BOARD_PARTS):
+        # Accept Waveshare's own WS-25514 listing ("Integrates Servo Power Supply And Control Circuit")
+        # unless the row carries PSU-kit evidence (explicit V+A rating, kit/PSU/charger/brick tokens).
+        return not (has_explicit_va or _DRIVER_PSU_KIT_RE.search(combined))
+    if _PSU_CONTENT_RE.search(combined):
         return False
     return ("servo" in low or "bus" in low) and any(kw in low for kw in _DRIVER_BOARD_PHRASES)
 
@@ -1227,7 +1314,7 @@ def _is_servo_row(item: str, part_number: str) -> bool:
     c_codes = set(_C_CODE_RE.findall(upper))
     if c_codes & _KNOWN_FEETECH_C_CODES:
         return True
-    if c_codes and ("FEETECH" in upper or re.search(r"\bSERVOS?\b", upper)):
+    if c_codes and re.search(r"\b(?:FEETECH|STS\d*|SCS\d*)\b", upper):
         return True
     low = combined.lower()
     if any(excl in low for excl in _SERVO_NON_ACTUATOR_EXCLUDE):
@@ -1236,15 +1323,27 @@ def _is_servo_row(item: str, part_number: str) -> bool:
 
 
 def _is_passive_usb_data_cable(item: str, part_number: str) -> bool:
-    """Return True strictly for passive USB-C data cables (never active power/trigger/barrel devices)."""
+    """Return True strictly for passive USB-C data cables (never active power/trigger/DC/barrel devices)."""
     combined = f"{part_number} {item}".strip()
-    if _PSU_CONTENT_RE.search(combined) or _USB_DATA_CABLE_BLOCKLIST_RE.search(combined):
+    if (
+        _PSU_CONTENT_RE.search(combined)
+        or _USB_DATA_CABLE_BLOCKLIST_RE.search(combined)
+        or _NEGATED_DATA_RE.search(combined)
+    ):
         return False
     low = combined.lower()
-    if "data cable" in low:
-        return True
-    has_usbc = "usb-c" in low or "usb c" in low
-    return has_usbc and "cable" in low and "data" in low
+    has_usbc = bool(re.search(r"\b(?:usb[- ]?c|type[- ]?c)\b", low))
+    has_cable = bool(re.search(r"\bcables?\b", low))
+    has_data = bool(re.search(r"\bdata\b", low))
+    if not (has_usbc and has_cable and has_data):
+        return False
+    # Passive USB-C PD data cables are rated 5 V, 20 V (100 W), or 48 V (240 W) — never 12 V / 15 V / 24 V outputs.
+    clean_volts = _strip_ac_mains_voltages(_strip_negated_voltages(combined))
+    volts = [float(v) for v in _VOLT_RE.findall(clean_volts)]
+    return all(
+        any(math.isclose(v, allowed, abs_tol=0.25) for allowed in _PASSIVE_USBC_VOLTS_V)
+        for v in volts
+    )
 
 
 def _is_passive_wiring_accessory(item: str, part_number: str) -> bool:
@@ -1348,6 +1447,15 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                 )
                 continue
             qty = int(raw_qty)
+            if qty > _MAX_SANE_COUNT:
+                _add_issue(
+                    bom_issues,
+                    "ERROR",
+                    "INVALID_COUNT",
+                    row_loc,
+                    f"BOM qty must be in 1..{_MAX_SANE_COUNT}; got {qty}.",
+                )
+                continue
 
             if _is_driver_board_row(item, part_number):
                 driver_boards += qty

@@ -27,6 +27,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Literal, Protocol
 
 HandSide = Literal["right", "left"]
@@ -66,18 +67,62 @@ SERVOS_PER_HAND = len(FINGER_NAMES) * SERVOS_PER_FINGER  # 8
 _SCS0009_PREFIX_RE = re.compile(r"^SCS0009[-_\s]*")
 
 
-def _safe_repr(value: object, *, _depth: int = 0) -> str:
+def _safe_repr(
+    value: object, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+) -> str:
     """Format values safely without tripping Python's 4300-digit int->str limit."""
+    if _budget is None:
+        _budget = [32]
+    if _seen is None:
+        _seen = set()
     if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 1024:
         digits = int(value.bit_length() * 0.30103) + 1
         return f"<int (~{digits} digits)>"
-    if _depth < 3:
-        if isinstance(value, tuple):
-            inner = ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value)
-            return f"({inner},)" if len(value) == 1 else f"({inner})"
-        if isinstance(value, list):
-            return "[" + ", ".join(_safe_repr(v, _depth=_depth + 1) for v in value) + "]"
-    return repr(value)
+    if isinstance(value, Fraction):
+        return (
+            f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
+            f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+        )
+    if isinstance(value, (tuple, list, set, frozenset, dict)):
+        obj_id = id(value)
+        if obj_id in _seen or _budget[0] <= 0:
+            return f"<{type(value).__name__}(...)>"
+        _budget[0] -= 1
+        _seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                pairs: list[str] = []
+                for k, v in value.items():
+                    if _budget[0] <= 0:
+                        pairs.append("...")
+                        break
+                    _budget[0] -= 1
+                    pairs.append(
+                        f"{_safe_repr(k, _budget=_budget, _seen=_seen)}: "
+                        f"{_safe_repr(v, _budget=_budget, _seen=_seen)}"
+                    )
+                return "{" + ", ".join(pairs) + "}"
+            items: list[str] = []
+            for v in value:
+                if _budget[0] <= 0:
+                    items.append("...")
+                    break
+                _budget[0] -= 1
+                items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
+            if isinstance(value, tuple):
+                inner = ", ".join(items)
+                return f"({inner},)" if len(value) == 1 and items != ["..."] else f"({inner})"
+            if isinstance(value, list):
+                return "[" + ", ".join(items) + "]"
+            if isinstance(value, set):
+                return "set()" if not value else "{" + ", ".join(items) + "}"
+            return "frozenset()" if not value else "frozenset({" + ", ".join(items) + "})"
+        finally:
+            _seen.discard(obj_id)
+    try:
+        return repr(value)
+    except ValueError:
+        return f"<{type(value).__name__}>"
 
 
 def _require_finite_float(
@@ -672,7 +717,12 @@ def deg_to_scs_ticks_with_clamp(
     angle = _require_finite_float("angle_deg", angle_deg)
     center = _validate_center_tick(center_tick)
     ticks_per_deg = SCS0009_MAX_TICK / SCS0009_TRAVEL_DEG
-    raw = round(center + (angle * ticks_per_deg))
+    raw_f = center + (angle * ticks_per_deg)
+    if not math.isfinite(raw_f) or raw_f > SCS0009_MAX_TICK + 1.0:
+        return (SCS0009_MAX_TICK, True) if angle > 0.0 else (SCS0009_MIN_TICK, True)
+    if raw_f < SCS0009_MIN_TICK - 1.0:
+        return SCS0009_MIN_TICK, True
+    raw = round(raw_f)
     clamped = max(SCS0009_MIN_TICK, min(SCS0009_MAX_TICK, raw))
     return clamped, (clamped != raw)
 
@@ -833,9 +883,9 @@ class SO101HandBridge:
         self.kinematics = kinematics or DifferentialKinematicsParams()
 
     def _require_hand(self, hand_side: HandSide) -> dict[FingerName, tuple[int, int]]:
-        if hand_side not in self.report.allocations:
+        if not isinstance(hand_side, str) or hand_side not in self.report.allocations:
             raise KeyError(
-                f"Hand '{hand_side}' is not registered on this bridge "
+                f"Hand {_safe_repr(hand_side)} is not registered on this bridge "
                 f"(configured: {sorted(self.report.allocations)})."
             )
         return self.report.allocations[hand_side]
@@ -905,9 +955,9 @@ class SO101HandBridge:
         time_ms: int = 200,
     ) -> BridgeCommandResult:
         """Apply a named soft-grip preset ('open', 'pinch', 'power_grasp', 'point')."""
-        if preset_name not in PRESET_POSES:
+        if not isinstance(preset_name, str) or preset_name not in PRESET_POSES:
             raise ValueError(
-                f"Unknown preset '{preset_name}'. Available presets: {sorted(PRESET_POSES)}."
+                f"Unknown preset {_safe_repr(preset_name)}. Available presets: {sorted(PRESET_POSES)}."
             )
         return self.command_finger_targets(
             PRESET_POSES[preset_name],
@@ -936,7 +986,7 @@ class SO101HandBridge:
             raise ValueError(f"scale must be 'percent' or 'unit', got {_safe_repr(scale)}.")
         if grip_preset not in ("power_grasp", "pinch"):
             raise ValueError(
-                f"grip_preset must be 'power_grasp' or 'pinch', got '{grip_preset}'."
+                f"grip_preset must be 'power_grasp' or 'pinch', got {_safe_repr(grip_preset)}."
             )
         raw_val = _require_finite_float("closure_value", closure_value)
         unit_closure = (raw_val / 100.0) if scale == "percent" else raw_val
