@@ -34,7 +34,7 @@ import sys
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -1170,6 +1170,18 @@ class Validator:
         if so101 is not None:
             for row in so101.rows:
                 so101_cat_sums[row.category] = so101_cat_sums.get(row.category, bs.ZERO) + row.line_usd
+        so101_official_ref = (
+            next(
+                (
+                    d
+                    for lbl, raw in so101.info.compare
+                    if "official" in lbl.lower() and (d := bs.parse_decimal(raw)) is not None
+                ),
+                Decimal("229.88"),
+            )
+            if so101 is not None and so101.info is not None
+            else Decimal("229.88")
+        )
         so101_wowrobo_ref = (
             next(
                 (
@@ -1407,6 +1419,7 @@ class Validator:
         # Each anchor specifies (rel_path, regex, expected_per_capture_group, label, min_matches).
         # Every capture group in EVERY match (not just the first match) is checked unconditionally.
         anchors: list[tuple[str, str, tuple[Decimal, ...], str, int]] = []
+        pct_anchors: list[tuple[str, str, Decimal, str, int]] = []
         registered_cost_docs: list[str] = []
 
         def _register_doc(rel: str) -> None:
@@ -1416,22 +1429,50 @@ class Validator:
         if so101 is not None:
             rel = "builds/so-101/SO101-BUILD.md"
             _register_doc(rel)
-            anchors.append(
+            anchors.extend(
                 (
-                    rel,
-                    r"^\|\s*\*\*Honest all-in US-retail self-source total\*\*[^|\n]*\|[^|\n]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
-                    (so101.total,),
-                    "SO-101 all-in BOM total",
-                    1,
-                )
-            )
-            anchors.append(
-                (
-                    rel,
-                    r"^###\s+Self-Source\s*\(\$([0-9,]+\.\d{2})\s+US Retail",
-                    (so101.total,),
-                    "SO-101 self-source heading total",
-                    1,
+                    (
+                        rel,
+                        r"\(over the \$([0-9,]+(?:\.\d{2})?) WowRobo kit\)",
+                        (so101_wowrobo_ref,),
+                        "SO-101 status header WowRobo kit benchmark",
+                        1,
+                    ),
+                    (
+                        rel,
+                        r"^\|\s*\*\*Official SO-101 pair BOM \(Alibaba baseline\)\*\*[^|\n]*\|[^|\n]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                        (so101_official_ref,),
+                        "SO-101 official Alibaba BOM benchmark",
+                        1,
+                    ),
+                    (
+                        rel,
+                        r"Not in official \$([0-9,]+\.\d{2}) BOM",
+                        (so101_official_ref,),
+                        "SO-101 filament/camera official BOM note",
+                        2,
+                    ),
+                    (
+                        rel,
+                        r"^\|\s*\*\*Honest all-in US-retail self-source total\*\*[^|\n]*\|[^|\n]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                        (so101.total,),
+                        "SO-101 all-in BOM total",
+                        1,
+                    ),
+                    (
+                        rel,
+                        r"^###\s+Self-Source\s*\(\$([0-9,]+\.\d{2})\s+US Retail[^\n]*vs WowRobo Unassembled Pair Kit\s*\(\$([0-9,]+(?:\.\d{2})?)\)",
+                        (so101.total, so101_wowrobo_ref),
+                        "SO-101 self-source heading total & WowRobo benchmark",
+                        1,
+                    ),
+                    (
+                        rel,
+                        r"\*\*WowRobo \$([0-9,]+(?:\.\d{2})?) kit\*\*",
+                        (so101_wowrobo_ref,),
+                        "SO-101 WowRobo kit bullet benchmark",
+                        1,
+                    ),
                 )
             )
             if ws_unit is not None and psu_unit is not None and ah_addon_1psu is not None:
@@ -2082,6 +2123,20 @@ class Validator:
                     (
                         (
                             rel,
+                            r"official SO-101\s+`\$([0-9,]+\.\d{2})`",
+                            (so101_official_ref,),
+                            "XLeRobot upstream Alibaba SO-101 official benchmark",
+                            1,
+                        ),
+                        (
+                            rel,
+                            r"the\s+`\$([0-9,]+\.\d{2})`\s+official SO-101 Alibaba BOM",
+                            (so101_official_ref,),
+                            "XLeRobot carry-over SO-101 official benchmark note",
+                            1,
+                        ),
+                        (
+                            rel,
                             r"Phase-1 SO-101 US-retail all-in carry-over[^\n]*:\*\*\s*\*\*`\$([0-9,]+\.\d{2})`\*\*",
                             (so101.total,),
                             "XLeRobot Phase-1 SO-101 carry-over total",
@@ -2249,18 +2304,42 @@ class Validator:
                 anchors.append(
                     (
                         roadmap_rel,
-                        r"Self-sourcing costs\s+\$([0-9,]+\.\d{2})\s+more at US-retail BOM prices\s*\(\$([0-9,]+\.\d{2})\s+vs\s+\$([0-9,]+(?:\.\d{2})?)",
-                        (so101_vs_wowrobo_delta, so101.total, so101_wowrobo_ref),
-                        "ROADMAP SO-101 delta, US-retail BOM total & WowRobo benchmark",
+                        (
+                            r"WowRobo's\s+\$([0-9,]+(?:\.\d{2})?)\s+unassembled kit\.\s+"
+                            r"Self-sourcing costs\s+\$([0-9,]+\.\d{2})\s+more at US-retail BOM prices\s*"
+                            r"\(\$([0-9,]+\.\d{2})\s+vs\s+\$([0-9,]+(?:\.\d{2})?),\s*[+-]\d+\.\d%\)"
+                        ),
+                        (so101_wowrobo_ref, so101_vs_wowrobo_delta, so101.total, so101_wowrobo_ref),
+                        "ROADMAP SO-101 WowRobo benchmark, delta & US-retail BOM total",
                         1,
                     )
                 )
+                if so101_wowrobo_ref > bs.ZERO:
+                    expected_wowrobo_pct = (
+                        (so101_vs_wowrobo_delta * Decimal(100)) / so101_wowrobo_ref
+                    ).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+                    pct_anchors.append(
+                        (
+                            roadmap_rel,
+                            (
+                                r"WowRobo's\s+\$[0-9,]+(?:\.\d{2})?\s+unassembled kit\.\s+"
+                                r"Self-sourcing costs\s+\$[0-9,]+\.\d{2}\s+more at US-retail BOM prices\s*"
+                                r"\(\$[0-9,]+\.\d{2}\s+vs\s+\$[0-9,]+(?:\.\d{2})?,\s*([+-]\d+\.\d)%\)"
+                            ),
+                            expected_wowrobo_pct,
+                            "ROADMAP SO-101 WowRobo delta percentage",
+                            1,
+                        )
+                    )
             else:
                 anchors.append(
                     (
                         roadmap_rel,
-                        r"at US-retail BOM prices\s*\(\$([0-9,]+\.\d{2})\s+vs\s+\$([0-9,]+(?:\.\d{2})?)",
-                        (so101.total, so101_wowrobo_ref),
+                        (
+                            r"WowRobo's\s+\$([0-9,]+(?:\.\d{2})?)\s+unassembled kit[^\n]*"
+                            r"at US-retail BOM prices\s*\(\$([0-9,]+\.\d{2})\s+vs\s+\$([0-9,]+(?:\.\d{2})?)"
+                        ),
+                        (so101_wowrobo_ref, so101.total, so101_wowrobo_ref),
                         "ROADMAP SO-101 US-retail BOM total & WowRobo benchmark",
                         1,
                     )
@@ -2271,16 +2350,16 @@ class Validator:
                 (
                     (
                         arch_rel,
-                        r"vs\s+`\$([0-9,]+\.\d{2})`\s+US-retail all-in[^\n]*on\s+`SO-101`\s*\(`\$([0-9,]+\.\d{2})`\s+all-in\)",
-                        (so101.total, so101.total),
-                        "Architectures study SO-101 all-in totals",
+                        r"vs\s+`\$([0-9,]+\.\d{2})`\s+US-retail all-in\s*\(`\$([0-9,]+\.\d{2})`\s+official Alibaba\)[^\n]*on\s+`SO-101`\s*\(`\$([0-9,]+\.\d{2})`\s+all-in\)",
+                        (so101.total, so101_official_ref, so101.total),
+                        "Architectures study SO-101 all-in & official Alibaba totals",
                         1,
                     ),
                     (
                         arch_rel,
-                        r"an all-in\s+`SO-101`\s+pair\s*\(`\$([0-9,]+\.\d{2})`\s+US retail",
-                        (so101.total,),
-                        "Architectures study SO-101 pair total",
+                        r"an all-in\s+`SO-101`\s+pair\s*\(`\$([0-9,]+\.\d{2})`\s+US retail\s*/\s*`\$([0-9,]+\.\d{2})`\s+Alibaba\)",
+                        (so101.total, so101_official_ref),
+                        "Architectures study SO-101 pair & official Alibaba totals",
                         1,
                     ),
                 )
@@ -2293,9 +2372,9 @@ class Validator:
             anchors.append(
                 (
                     portfolio_rel,
-                    r'SO101\["SO-101 Pair \(\$([0-9,]+\.\d{2})\s+US retail',
-                    (so101.total,),
-                    "Portfolio mermaid SO-101 total",
+                    r'SO101\["SO-101 Pair \(\$([0-9,]+\.\d{2})\s+US retail\s*/\s*\$([0-9,]+\.\d{2})\s+Alibaba',
+                    (so101.total, so101_official_ref),
+                    "Portfolio mermaid SO-101 total & official Alibaba benchmark",
                     1,
                 )
             )
@@ -2303,9 +2382,9 @@ class Validator:
                 anchors.append(
                     (
                         portfolio_rel,
-                        r"^\|\s*\*\*1\.\s*SO-101\*\*[^|\n]*\|[^|\n]*\|[^|\n]*US retail official parts\s+`\$([0-9,]+\.\d{2})`[^|\n]*\*\*All-in `\$([0-9,]+\.\d{2})`\*\*",
-                        (so101_official_us, so101.total),
-                        "Portfolio SO-101 US-retail & all-in totals",
+                        r"^\|\s*\*\*1\.\s*SO-101\*\*[^|\n]*\|[^|\n]*vs\s+`\$([0-9,]+(?:\.\d{2})?)`\s+WowRobo kit[^|\n]*\|[^|\n]*Official BOM\s+`\$([0-9,]+\.\d{2})`[^|\n]*US retail official parts\s+`\$([0-9,]+\.\d{2})`[^|\n]*\*\*All-in `\$([0-9,]+\.\d{2})`\*\*",
+                        (so101_wowrobo_ref, so101_official_ref, so101_official_us, so101.total),
+                        "Portfolio SO-101 WowRobo, official BOM, US-retail & all-in totals",
                         1,
                     )
                 )
@@ -2313,9 +2392,9 @@ class Validator:
                 anchors.append(
                     (
                         portfolio_rel,
-                        r"^\|\s*\*\*1\.\s*SO-101\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\*\*All-in `\$([0-9,]+\.\d{2})`\*\*",
-                        (so101.total,),
-                        "Portfolio SO-101 all-in total",
+                        r"^\|\s*\*\*1\.\s*SO-101\*\*[^|\n]*\|[^|\n]*vs\s+`\$([0-9,]+(?:\.\d{2})?)`\s+WowRobo kit[^|\n]*\|[^|\n]*Official BOM\s+`\$([0-9,]+\.\d{2})`[^|\n]*\*\*All-in `\$([0-9,]+\.\d{2})`\*\*",
+                        (so101_wowrobo_ref, so101_official_ref, so101.total),
+                        "Portfolio SO-101 WowRobo, official BOM & all-in totals",
                         1,
                     )
                 )
@@ -2484,6 +2563,33 @@ class Validator:
                             f"{label} states ${raw_amt}, but BOM totals {bs.usd(expected)}",
                         )
 
+        for rel, pattern, expected_pct, label, min_matches in pct_anchors:
+            text = doc_texts.get(rel)
+            if text is None:
+                continue
+            matches = list(re.finditer(pattern, text, flags=re.MULTILINE))
+            if len(matches) < min_matches:
+                self.error(
+                    "sync",
+                    rel,
+                    None,
+                    f"missing expected {label} ({expected_pct:+.1f}%; "
+                    f"found {len(matches)}, expected >= {min_matches})",
+                )
+                continue
+            for match in matches:
+                line_no = text.count("\n", 0, match.start()) + 1
+                raw_pct = match.group(1)
+                found_pct = bs.parse_decimal(raw_pct)
+                expected_sign = "+" if expected_pct >= bs.ZERO else "-"
+                if found_pct is None or found_pct != expected_pct or not raw_pct.startswith(expected_sign):
+                    self.error(
+                        "sync",
+                        rel,
+                        line_no,
+                        f"{label} states {raw_pct}%, but BOM implies {expected_pct:+.1f}%",
+                    )
+
         # Validate live cost figures embedded in BOM CSV `item` and `trap_warning` prose
         # (propagated into docs/dashboard.html #bom-data.traps by sync_docs.py).
         def _check_csv_prose_anchor(
@@ -2598,6 +2704,17 @@ class Validator:
                             (ah_addon_2psu, ah_pair_2psu, ah_pair_1psu),
                             "AmazingHand pair PSU carry-over add-on note",
                         )
+        if so101 is not None:
+            for row in so101.rows:
+                if row.id in {"SO101-FIL-01", "SO101-VIS-01"}:
+                    _check_csv_prose_anchor(
+                        row.source,
+                        row,
+                        row.trap_warning,
+                        r"Not in official \$([0-9,]+\.\d{2}) BOM",
+                        (so101_official_ref,),
+                        "SO-101 official Alibaba BOM benchmark note",
+                    )
         if xlerobot is not None:
             for row in xlerobot.rows:
                 if row.id == "XLE-00" and so101 is not None:
@@ -2605,9 +2722,10 @@ class Validator:
                         row.source,
                         row,
                         row.item,
+                        r"\$([0-9,]+\.\d{2}) official Alibaba base excl\. cam/filament, "
                         r"\$([0-9,]+\.\d{2}) US-retail Phase-1 all-in",
-                        (so101.total,),
-                        "XLeRobot carry-over SO-101 all-in item note",
+                        (so101_official_ref, so101.total),
+                        "XLeRobot carry-over SO-101 official & US-retail item note",
                     )
                 elif row.id == "XLE-06":
                     _check_csv_prose_anchor(
@@ -2786,6 +2904,7 @@ class Validator:
             *rocky_subsystems.values(),
             so101.total if so101 is not None else None,
             amazinghand.total if amazinghand is not None else None,
+            ah_seeed_ref if amazinghand is not None else None,
             stringman.total if stringman is not None else None,
         )
         if rocky is not None and rocky_pla is not None:
@@ -2882,6 +3001,11 @@ class Validator:
             r"\b(?:total(?!\s+kinematics\b)|subtotal|all-in|cash-out|checkout)\b",
             re.IGNORECASE,
         )
+        compare_ref_line_re = re.compile(
+            r"\b(?:WowRobo|official(?:\s+SO-101)?(?:\s+pair)?(?:\s+Alibaba)?\s+(?:\$[0-9,]+\.\d{2}\s+)?BOM(?!\s+link\b)|"
+            r"official\s+SO-101\s+`?\$|Seeed(?:\s+Studio)?(?:\s+complete)?(?:\s+right-hand)?\s+kit)\b",
+            re.IGNORECASE,
+        )
         key_part_line_re = re.compile(r"\b(?:PSU-5V-5A-5521|WS-25514)\b")
         exact_usd_re = re.compile(
             r"(?<![~≈])\$([0-9,]+\.\d{2})(?!\s*/\s*(?:mo(?:nth)?|1M|min|hr|k)\b)",
@@ -2904,7 +3028,7 @@ class Validator:
                     for m in exact_usd_re.finditer(span_m.group(1)):
                         if m.group(1) not in suspects:
                             suspects.append(m.group(1))
-                if total_line_re.search(line):
+                if total_line_re.search(line) or compare_ref_line_re.search(line):
                     for m in exact_usd_re.finditer(line):
                         if m.group(1) not in suspects:
                             suspects.append(m.group(1))

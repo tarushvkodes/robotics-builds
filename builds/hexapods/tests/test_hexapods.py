@@ -2852,3 +2852,48 @@ def test_r18_format_render_svg_overflow_real_and_nonfinite_mutant_kill() -> None
             hs.render_svg(hp, rep, required_margin_mm=non_real)  # type: ignore[arg-type]
 
 
+def test_r19_format_gait_report_consistency_and_c2_render_svg_mutant_kill() -> None:
+    import dataclasses
+
+    hp = hs.default_hexapod()
+    rep_ok = hs.simulate_gait(hp, "tripod", steps=6)
+    # Build an unstable gait report (CoM shifted outside the support polygon so min_margin_mm < 0).
+    hp_bad = dataclasses.replace(hp, com_offset=(250.0, 0.0))
+    rep_bad = hs.simulate_gait(hp_bad, "tripod", steps=6)
+    assert rep_bad.min_margin_mm < 0.0
+
+    # CARBON-R18-4: format_gait_report never prints self-contradictory "required > -5 mm -> FAIL"
+    # or "required > -inf mm -> FAIL"; effective threshold is clamped to >= 0 mm for finite inputs
+    # and flagged as non-finite otherwise.
+    for neg_req in (-5.0, -0.0):
+        txt_bad = hs.format_gait_report(hp_bad, rep_bad, required_margin_mm=neg_req)
+        assert "required > 0 mm -> FAIL" in txt_bad, (neg_req, txt_bad)
+        assert f"required > {neg_req:g} mm" not in txt_bad or neg_req == 0.0
+        assert "required > -0 mm" not in txt_bad, txt_bad
+        txt_ok = hs.format_gait_report(hp, rep_ok, required_margin_mm=neg_req)
+        assert "required > 0 mm -> PASS" in txt_ok, (neg_req, txt_ok)
+        assert "required > -0 mm" not in txt_ok, txt_ok
+
+    # OPUS-R18-5 (C2 mutant kill) & CARBON-R18-4: non-finite margins produce explicit non-finite
+    # diagnostics in BOTH format_gait_report() and render_svg().
+    for nf_val, nf_label in (
+        (math.nan, "nan"),
+        (math.inf, "inf"),
+        (-math.inf, "-inf"),
+        (10**400, "inf"),
+        (-(10**400), "-inf"),
+    ):
+        txt_nf = hs.format_gait_report(hp, rep_ok, required_margin_mm=nf_val)  # type: ignore[arg-type]
+        assert f"invalid required margin ({nf_label} mm, non-finite) -> FAIL" in txt_nf, (
+            nf_val,
+            txt_nf,
+        )
+        assert "required > -inf mm" not in txt_nf and "required > nan mm" not in txt_nf
+        svg_nf = hs.render_svg(hp, rep_ok, required_margin_mm=nf_val)  # type: ignore[arg-type]
+        assert f"required stability margin ({nf_label} mm) is not finite" in svg_nf, (
+            nf_val,
+            svg_nf,
+        )
+
+
+

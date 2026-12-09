@@ -15,6 +15,7 @@ import pytest
 
 from ..tools.omni_kinematics import (
     DEFAULT_MAX_WHEEL_RPM,
+    POWER_PROFILES,
     BatterySpec,
     ChassisTwist,
     OmniBaseGeometry,
@@ -1181,6 +1182,17 @@ def test_r15_power_profile_plain_str_validation() -> None:
     assert json.loads(json.dumps({"profile_name": rep.profile_name}, allow_nan=False)) == {
         "profile_name": "custom"
     }
+
+
+def test_r19_power_profiles_registry_is_immutable() -> None:
+    from collections.abc import Mapping
+
+    assert isinstance(POWER_PROFILES, Mapping)
+    with pytest.raises(TypeError):
+        POWER_PROFILES["idle_standby"] = PowerProfile("x", "y", 0.5, 0.5, 0.5, 5.0)  # type: ignore[index]
+    with pytest.raises(TypeError):
+        POWER_PROFILES["custom"] = PowerProfile("x", "y", 0.5, 0.5, 0.5, 5.0)  # type: ignore[index]
+
 
 
 

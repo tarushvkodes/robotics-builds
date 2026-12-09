@@ -2986,6 +2986,11 @@ def format_gait_report(
     tibia = report.peak_torque("tibia")
     total = report.total_targets
     stable = "PASS" if report.stability_ok(req) else "FAIL"
+    if not math.isfinite(req):
+        req_clause = f"invalid required margin ({req:g} mm, non-finite) -> FAIL"
+    else:
+        eff_req = max(0.0, req)
+        req_clause = f"required > {eff_req:g} mm -> {stable}"
     lines = [
         (
             f"Gait {report.gait}: duty factor {report.duty_factor:.3f}, "
@@ -3018,7 +3023,7 @@ def format_gait_report(
         (
             f"  Stability: min margin {best.margin_mm:.1f} mm at phi={best.phase:.3f} "
             f"(grounded {', '.join(best.contacts)}), mean {report.mean_margin_mm:.1f} mm, "
-            f"required > {req:g} mm -> {stable}"
+            f"{req_clause}"
         ),
         (
             "  Static servo load: torque n/a (no statically stable sample)"

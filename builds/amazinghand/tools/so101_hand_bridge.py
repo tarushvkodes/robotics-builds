@@ -29,7 +29,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -723,32 +723,42 @@ class BridgeCommandResult:
 
 
 # Soft-grip preset poses tailored for flexible Filaflex 82A / eSUN TPE 83A finger shells
-PRESET_POSES: dict[str, dict[FingerName, FingerPose]] = {
-    "open": {
-        "index": FingerPose(flex_deg=0.0, abd_deg=8.0),
-        "middle": FingerPose(flex_deg=0.0, abd_deg=0.0),
-        "ring": FingerPose(flex_deg=0.0, abd_deg=-8.0),
-        "thumb": FingerPose(flex_deg=5.0, abd_deg=15.0),
-    },
-    "pinch": {
-        "index": FingerPose(flex_deg=58.0, abd_deg=-10.0),
-        "middle": FingerPose(flex_deg=18.0, abd_deg=4.0),
-        "ring": FingerPose(flex_deg=22.0, abd_deg=6.0),
-        "thumb": FingerPose(flex_deg=52.0, abd_deg=-16.0),
-    },
-    "power_grasp": {
-        "index": FingerPose(flex_deg=78.0, abd_deg=-3.0),
-        "middle": FingerPose(flex_deg=82.0, abd_deg=0.0),
-        "ring": FingerPose(flex_deg=84.0, abd_deg=3.0),
-        "thumb": FingerPose(flex_deg=66.0, abd_deg=-14.0),
-    },
-    "point": {
-        "index": FingerPose(flex_deg=0.0, abd_deg=0.0),
-        "middle": FingerPose(flex_deg=82.0, abd_deg=0.0),
-        "ring": FingerPose(flex_deg=85.0, abd_deg=4.0),
-        "thumb": FingerPose(flex_deg=60.0, abd_deg=-12.0),
-    },
-}
+PRESET_POSES: Mapping[str, Mapping[FingerName, FingerPose]] = _FrozenMapping(
+    {
+        "open": _FrozenMapping(
+            {
+                "index": FingerPose(flex_deg=0.0, abd_deg=8.0),
+                "middle": FingerPose(flex_deg=0.0, abd_deg=0.0),
+                "ring": FingerPose(flex_deg=0.0, abd_deg=-8.0),
+                "thumb": FingerPose(flex_deg=5.0, abd_deg=15.0),
+            }
+        ),
+        "pinch": _FrozenMapping(
+            {
+                "index": FingerPose(flex_deg=58.0, abd_deg=-10.0),
+                "middle": FingerPose(flex_deg=18.0, abd_deg=4.0),
+                "ring": FingerPose(flex_deg=22.0, abd_deg=6.0),
+                "thumb": FingerPose(flex_deg=52.0, abd_deg=-16.0),
+            }
+        ),
+        "power_grasp": _FrozenMapping(
+            {
+                "index": FingerPose(flex_deg=78.0, abd_deg=-3.0),
+                "middle": FingerPose(flex_deg=82.0, abd_deg=0.0),
+                "ring": FingerPose(flex_deg=84.0, abd_deg=3.0),
+                "thumb": FingerPose(flex_deg=66.0, abd_deg=-14.0),
+            }
+        ),
+        "point": _FrozenMapping(
+            {
+                "index": FingerPose(flex_deg=0.0, abd_deg=0.0),
+                "middle": FingerPose(flex_deg=82.0, abd_deg=0.0),
+                "ring": FingerPose(flex_deg=85.0, abd_deg=4.0),
+                "thumb": FingerPose(flex_deg=60.0, abd_deg=-12.0),
+            }
+        ),
+    }
+)
 
 
 def validate_servo_variant(variant: str) -> str:
@@ -837,6 +847,16 @@ def allocate_hand_ids(
     return allocation
 
 
+def _parse_finite_cost(raw: str, *, allow_zero: bool = False) -> Decimal | None:
+    """Parse a finite non-negative (or strictly positive) Decimal cost cell safely."""
+    val = Decimal(raw)
+    if not val.is_finite():
+        return None
+    if allow_zero:
+        return val if val >= 0 else None
+    return val if val > 0 else None
+
+
 def _load_bom_remediation_costs() -> tuple[Decimal, Decimal, Decimal] | None:
     """Derive live WS-25514 unit, PSU-5V-5A-5521 unit, and pair BOM total from sibling CSVs."""
     try:
@@ -852,17 +872,22 @@ def _load_bom_remediation_costs() -> tuple[Decimal, Decimal, Decimal] | None:
                 rid = (row.get("id") or "").strip()
                 raw_unit = (row.get("unit_usd") or "").strip()
                 if rid == "SO101-ELC-01":
-                    ws_unit = Decimal(raw_unit)
+                    ws_unit = _parse_finite_cost(raw_unit)
                 elif rid == "SO101-PWR-01":
-                    psu_unit = Decimal(raw_unit)
+                    psu_unit = _parse_finite_cost(raw_unit)
         if ws_unit is None or psu_unit is None:
             return None
         pair_total = Decimal("0.00")
         with pair_bom.open("r", encoding="utf-8-sig", newline="") as handle:
             for row in csv.DictReader(handle):
-                pair_total += Decimal((row.get("line_usd") or "0").strip())
+                line_val = _parse_finite_cost((row.get("line_usd") or "").strip(), allow_zero=True)
+                if line_val is None:
+                    return None
+                pair_total += line_val
+        if not (pair_total.is_finite() and pair_total > 0):
+            return None
         return ws_unit, psu_unit, pair_total
-    except (OSError, InvalidOperation, IndexError, KeyError):
+    except (OSError, ValueError, ArithmeticError, csv.Error, IndexError, KeyError):
         return None
 
 
@@ -871,21 +896,28 @@ def _format_psu_remediation(*, dual_hand: bool) -> str:
     costs = _load_bom_remediation_costs()
     if dual_hand:
         if costs is not None:
-            ws_u, psu_u, pair_tot = costs
-            two_psu = psu_u * 2
-            addon_2 = ws_u + two_psu
-            addon_1 = ws_u + psu_u
-            pair_2 = pair_tot + addon_2
-            pair_1 = pair_tot + addon_1
-            return (
-                f"dedicated 3rd Waveshare driver board (${ws_u:.2f}, WS-25514) + "
-                f"2x dedicated 5 V / 5 A PSUs (${two_psu:.2f}, 2x PSU-5V-5A-5521, one per hand on separate "
-                "split V+ rails with shared common GND — never tied together in parallel / no back-feed; "
-                f"+${addon_2:.2f} total -> ${pair_2:.2f} baseline for 16x SCS0009 ~6.4 A rated draw; "
-                "or a single regulated 5 V / 10 A+ rail with bench-verified board input current; "
-                f"downgrade to 1x PSU-5V-5A-5521 at +${addon_1:.2f} / ${pair_1:.2f} only if inline bench ammeter "
-                "testing confirms < 4.0 A)"
-            )
+            try:
+                ws_u, psu_u, pair_tot = costs
+                two_psu = psu_u * 2
+                addon_2 = ws_u + two_psu
+                addon_1 = ws_u + psu_u
+                pair_2 = pair_tot + addon_2
+                pair_1 = pair_tot + addon_1
+                if all(
+                    v.is_finite() and v > 0
+                    for v in (ws_u, psu_u, pair_tot, two_psu, addon_2, addon_1, pair_2, pair_1)
+                ):
+                    return (
+                        f"dedicated 3rd Waveshare driver board (${ws_u:.2f}, WS-25514) + "
+                        f"2x dedicated 5 V / 5 A PSUs (${two_psu:.2f}, 2x PSU-5V-5A-5521, one per hand on separate "
+                        "split V+ rails with shared common GND — never tied together in parallel / no back-feed; "
+                        f"+${addon_2:.2f} total -> ${pair_2:.2f} baseline for 16x SCS0009 ~6.4 A rated draw; "
+                        "or a single regulated 5 V / 10 A+ rail with bench-verified board input current; "
+                        f"downgrade to 1x PSU-5V-5A-5521 at +${addon_1:.2f} / ${pair_1:.2f} only if inline bench ammeter "
+                        "testing confirms < 4.0 A)"
+                    )
+            except (ValueError, ArithmeticError):
+                pass
         return (
             "dedicated 3rd Waveshare driver board (WS-25514) + "
             "2x dedicated 5 V / 5 A PSUs (2x PSU-5V-5A-5521, one per hand on separate "
@@ -895,12 +927,16 @@ def _format_psu_remediation(*, dual_hand: bool) -> str:
             "downgrade to 1x PSU-5V-5A-5521 only if inline bench ammeter testing confirms < 4.0 A)"
         )
     if costs is not None:
-        ws_u, psu_u, _ = costs
-        addon_1 = ws_u + psu_u
-        return (
-            f"dedicated 3rd Waveshare driver board (${ws_u:.2f}, WS-25514) + "
-            f"dedicated 5 V / 5 A PSU (${psu_u:.2f}, PSU-5V-5A-5521; +${addon_1:.2f} total)"
-        )
+        try:
+            ws_u, psu_u, _ = costs
+            addon_1 = ws_u + psu_u
+            if all(v.is_finite() and v > 0 for v in (ws_u, psu_u, addon_1)):
+                return (
+                    f"dedicated 3rd Waveshare driver board (${ws_u:.2f}, WS-25514) + "
+                    f"dedicated 5 V / 5 A PSU (${psu_u:.2f}, PSU-5V-5A-5521; +${addon_1:.2f} total)"
+                )
+        except (ValueError, ArithmeticError):
+            pass
     return (
         "dedicated 3rd Waveshare driver board (WS-25514) + "
         "dedicated 5 V / 5 A PSU (PSU-5V-5A-5521)"
@@ -1196,6 +1232,14 @@ def compute_scs_checksum(body: bytes) -> int:
     return (~sum(body)) & 0xFF
 
 
+def _require_scs_servo_id(servo_id: int, *, allow_broadcast: bool = False) -> int:
+    """Validate an SCS0009 servo ID (1..253; optionally 0xFE broadcast for writes only)."""
+    sid = _require_int("servo_id", servo_id)
+    if 1 <= sid <= SCS_MAX_SERVO_ID or (allow_broadcast and sid == SCS_BROADCAST_ID):
+        return sid
+    raise ValueError(f"Invalid SCS servo ID {_safe_int_str(sid)}.")
+
+
 def encode_scs_write_goal_position(
     servo_id: int,
     position_ticks: int,
@@ -1208,12 +1252,10 @@ def encode_scs_write_goal_position(
     SCS protocol uses BIG-ENDIAN 16-bit fields (POS_H, POS_L, TIME_H, TIME_L, SPD_H, SPD_L),
     unlike SO-101 STS3215 servos which use LITTLE-ENDIAN 16-bit fields.
     """
-    servo_id = _require_int("servo_id", servo_id)
+    servo_id = _require_scs_servo_id(servo_id, allow_broadcast=True)
     position_ticks = _require_int("position_ticks", position_ticks)
     time_ms = _require_int("time_ms", time_ms)
     speed = _require_int("speed", speed)
-    if not (1 <= servo_id <= SCS_MAX_SERVO_ID or servo_id == SCS_BROADCAST_ID):
-        raise ValueError(f"Invalid SCS servo ID {_safe_int_str(servo_id)}.")
     if not (SCS0009_MIN_TICK <= position_ticks <= SCS0009_MAX_TICK):
         raise ValueError(f"SCS0009 position_ticks {_safe_int_str(position_ticks)} out of 0..1023.")
     if not (0 <= time_ms <= 0xFFFF):
@@ -1295,7 +1337,8 @@ class SimulatedSCSBus:
 
     def read_present_positions(self, servo_ids: Sequence[int]) -> dict[int, int]:
         self.supply_voltage_v = validate_supply_voltage(self.supply_voltage_v)
-        return {sid: self.positions.get(sid, SCS0009_CENTER_TICK) for sid in servo_ids}
+        validated_ids = [_require_scs_servo_id(sid, allow_broadcast=False) for sid in servo_ids]
+        return {sid: self.positions.get(sid, SCS0009_CENTER_TICK) for sid in validated_ids}
 
 
 class SO101HandBridge:
@@ -1312,6 +1355,10 @@ class SO101HandBridge:
         shared_physical_bus: bool = False,
         allow_mixed_protocol: bool = False,
     ) -> None:
+        if kinematics is not None and not isinstance(kinematics, DifferentialKinematicsParams):
+            raise TypeError(
+                f"kinematics must be a DifferentialKinematicsParams or None, got {_safe_repr(kinematics)}."
+            )
         hand_list = list(hands)
         single_bus_v: float | None = None
         normalized_buses: dict[str, SCSBusAdapter] | None = None
@@ -1328,7 +1375,7 @@ class SO101HandBridge:
         else:
             single_bus_v = validate_supply_voltage(bus.supply_voltage_v)
 
-        self.report = validate_bus_topology(
+        self._report = validate_bus_topology(
             hand_list,
             arm_bus_name=arm_bus_name,
             arm_sts_ids=arm_sts_ids,
@@ -1407,10 +1454,27 @@ class SO101HandBridge:
         self._hands: Mapping[HandSide, HandConfig] = _FrozenMapping({h.side: h for h in hand_list})
         self._buses: Mapping[str, SCSBusAdapter] = _BusRegistryView(bound_buses)
         self._hand_buses: dict[HandSide, SCSBusAdapter] = hand_buses
-        self.bus: SCSBusAdapter | None = (
+        self._bus: SCSBusAdapter | None = (
             next(iter(bound_buses.values())) if len(bound_buses) == 1 else None
         )
-        self.kinematics = kinematics or DifferentialKinematicsParams()
+        self._kinematics: DifferentialKinematicsParams = (
+            kinematics if kinematics is not None else DifferentialKinematicsParams()
+        )
+
+    @property
+    def report(self) -> BusValidationReport:
+        """Read-only validated bus topology report."""
+        return self._report
+
+    @property
+    def bus(self) -> SCSBusAdapter | None:
+        """Read-only single attached SCSBusAdapter, or None when multiple buses are bound."""
+        return self._bus
+
+    @property
+    def kinematics(self) -> DifferentialKinematicsParams:
+        """Read-only validated differential kinematics parameters."""
+        return self._kinematics
 
     @property
     def hands(self) -> Mapping[HandSide, HandConfig]:

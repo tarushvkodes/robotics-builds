@@ -2597,7 +2597,7 @@ def test_r17_dynamic_bom_doc_costs_all_docs_partial_checkout_and_mutant_pins(
             ),
         ),
         ("builds/rocky-desk/ROCKY-BUILD.md", (("$348.18", "$352.18"),)),
-        ("ROADMAP.md", (("$89.18", "$93.18"), ("$348.18", "$352.18"))),
+        ("ROADMAP.md", (("$89.18", "$93.18"), ("$348.18", "$352.18"), ("+34.4%", "+36.0%"))),
         (
             "study/TOTAL_KINEMATICS_PORTFOLIO.md",
             (
@@ -2649,6 +2649,7 @@ def test_r17_dynamic_bom_doc_costs_all_docs_partial_checkout_and_mutant_pins(
         ("builds/amazinghand/bom.csv", "+$22.60", "+$20.60"),
         ("builds/amazinghand/bom_pair.csv", "$321.36 pair", "$317.36 pair"),
         ("builds/xlerobot/bom.csv", "$352.18 US-retail Phase-1 all-in", "$348.18 US-retail Phase-1 all-in"),
+        ("ROADMAP.md", "+36.0%", "+34.4%"),
     ):
         target = psu_clone / rel_file
         orig = target.read_text(encoding="utf-8")
@@ -2704,8 +2705,9 @@ def test_r18_validate_repo_roadmap_ref_layer2_bold_whole_scoped_and_partial_chec
             i.check == "sync" and i.path == "ROADMAP.md" for i in rep_rm.errors
         ), rep_rm.errors
 
-        # Repricing the WowRobo benchmark dynamically in CATALOG + ROADMAP.md MUST pass without
-        # failing on a hardcoded \$259 regex literal.
+        # Repricing the WowRobo benchmark dynamically in CATALOG + every referencing doc MUST
+        # pass full validate(strict=True) without failing on a hardcoded \$259 regex literal,
+        # while ANY stale $259 or stale +34.4% percentage MUST fail --strict (OPUS-R18-3).
         new_catalog = tuple(
             dataclasses.replace(
                 info,
@@ -2720,13 +2722,47 @@ def test_r18_validate_repo_roadmap_ref_layer2_bold_whole_scoped_and_partial_chec
         )
         monkeypatch.setattr(bs, "CATALOG", new_catalog)
         monkeypatch.setattr(bs, "CATALOG_BY_SLUG", {i.slug: i for i in new_catalog})
-        roadmap_path.write_text(
-            orig_roadmap.replace("vs $259", "vs $269").replace("$89.18", "$79.18"),
-            encoding="utf-8",
-        )
-        assert sync_docs.main(["--root", str(clone)]) == 0
-        rep_dyn = vr.validate(clone, strict=True)
-        assert [i for i in rep_dyn.errors if i.path == "ROADMAP.md"] == [], rep_dyn.errors
+        so101_guide_path = clone / "builds/so-101/SO101-BUILD.md"
+        portfolio_path = clone / "study/TOTAL_KINEMATICS_PORTFOLIO.md"
+        orig_so101_guide = so101_guide_path.read_text(encoding="utf-8")
+        orig_portfolio = portfolio_path.read_text(encoding="utf-8")
+        try:
+            roadmap_path.write_text(
+                orig_roadmap.replace("$259", "$269")
+                .replace("$89.18", "$79.18")
+                .replace("+34.4%", "+29.4%"),
+                encoding="utf-8",
+            )
+            so101_guide_path.write_text(orig_so101_guide.replace("$259", "$269"), encoding="utf-8")
+            portfolio_path.write_text(orig_portfolio.replace("$259", "$269"), encoding="utf-8")
+            assert sync_docs.main(["--root", str(clone)]) == 0
+            rep_dyn = vr.validate(clone, strict=True)
+            assert rep_dyn.ok, rep_dyn.render()
+
+            # Negative checks: stale +34.4%, stale leading WowRobo's $259, and stale $259 at
+            # SO101-BUILD.md:4 / :95 / :96 MUST all fail validate(strict=True).
+            for target_path, rel_name, new_s, old_s, expected_line in (
+                (roadmap_path, "ROADMAP.md", "+29.4%", "+34.4%", 66),
+                (roadmap_path, "ROADMAP.md", "WowRobo's $269", "WowRobo's $259", 66),
+                (so101_guide_path, "builds/so-101/SO101-BUILD.md", "(over the $269 WowRobo kit)", "(over the $259 WowRobo kit)", 4),
+                (so101_guide_path, "builds/so-101/SO101-BUILD.md", "Pair Kit ($269)", "Pair Kit ($259)", 95),
+                (so101_guide_path, "builds/so-101/SO101-BUILD.md", "**WowRobo $269 kit**", "**WowRobo $259 kit**", 96),
+            ):
+                synced_txt = target_path.read_text(encoding="utf-8")
+                assert new_s in synced_txt, (rel_name, new_s)
+                try:
+                    target_path.write_text(synced_txt.replace(new_s, old_s, 1), encoding="utf-8")
+                    rep_stale = vr.validate(clone, strict=True)
+                    assert not rep_stale.ok, (rel_name, old_s)
+                    assert any(
+                        i.check == "sync" and i.path == rel_name and i.line == expected_line
+                        for i in rep_stale.errors
+                    ), (rel_name, expected_line, rep_stale.errors)
+                finally:
+                    target_path.write_text(synced_txt, encoding="utf-8")
+        finally:
+            so101_guide_path.write_text(orig_so101_guide, encoding="utf-8")
+            portfolio_path.write_text(orig_portfolio, encoding="utf-8")
     finally:
         monkeypatch.undo()
         roadmap_path.write_text(orig_roadmap, encoding="utf-8")
@@ -2788,5 +2824,125 @@ def test_r18_validate_repo_roadmap_ref_layer2_bold_whole_scoped_and_partial_chec
     (partial_min_ah / "builds" / "amazinghand" / "AMAZINGHAND-BOM.md").unlink()
     rep_min_ah = vr.validate(partial_min_ah, allow_empty_builds=True)
     assert [i for i in rep_min_ah.errors if i.check == "sync"] == [], rep_min_ah.errors
+
+
+def test_r19_official_benchmark_sync_and_e3_key_part_mutant_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dataclasses
+    import os
+    import shutil
+
+    def _copy_writable(src: Path, dst: Path) -> Path:
+        shutil.copytree(
+            src,
+            dst,
+            ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"
+            ),
+            copy_function=shutil.copy,
+        )
+        for dirpath, dirnames, filenames in os.walk(dst):
+            dp = Path(dirpath)
+            dp.chmod(dp.stat().st_mode | 0o700)
+            for fname in filenames:
+                fp = dp / fname
+                fp.chmod(fp.stat().st_mode | 0o200)
+            for dname in dirnames:
+                sub = dp / dname
+                sub.chmod(sub.stat().st_mode | 0o700)
+        return dst
+
+    clone = _copy_writable(ROOT, tmp_path / "r19_ref_e3_clone")
+
+    # OPUS-R18-5 (E3 mutant kill) & R19 compare_ref_line_re kill: bumping $10.60 at
+    # XLEROBOT-BUILD.md:99 / AMAZINGHAND-BOM.md:19 OR bumping $99 on a Seeed-kit prose line
+    # (AMAZINGHAND-BOM.md:118, ROCKY-BUILD.md:11) MUST produce a sync error at that exact line.
+    for rel_file, line_no, old_tok, new_tok in (
+        ("builds/xlerobot/XLEROBOT-BUILD.md", 99, "$10.60", "$10.70"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", 19, "$10.60", "$10.70"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", 118, "$99", "$109"),
+        ("builds/rocky-desk/ROCKY-BUILD.md", 11, "$99", "$109"),
+    ):
+        target = clone / rel_file
+        orig = target.read_text(encoding="utf-8")
+        lines = orig.splitlines(keepends=True)
+        assert old_tok in lines[line_no - 1], (rel_file, line_no, lines[line_no - 1])
+        lines[line_no - 1] = lines[line_no - 1].replace(old_tok, new_tok, 1)
+        try:
+            target.write_text("".join(lines), encoding="utf-8")
+            rep_e3 = vr.validate(clone, strict=True)
+            assert not rep_e3.ok, (rel_file, line_no)
+            assert any(
+                i.check == "sync" and i.path == rel_file and i.line == line_no
+                for i in rep_e3.errors
+            ), (rel_file, line_no, rep_e3.errors)
+        finally:
+            target.write_text(orig, encoding="utf-8")
+
+    # OPUS-R18-3: repricing the Official SO-101 BOM benchmark ($229.88 -> $239.88) across CATALOG,
+    # docs, and BOM trap notes passes validate(strict=True) when all mentions sync, and reverting
+    # ANY single stale $229.88 source line (including SO101-BUILD.md:91/92, bom.csv:10/11,
+    # XLEROBOT-BUILD.md:17/18, xlerobot/bom.csv:2, TOTAL_KINEMATICS_PORTFOLIO.md:21/101,
+    # ARCHITECTURES_AND_LIGHTWEIGHTING.md:54/71) MUST fail validate(strict=True).
+    new_catalog = tuple(
+        dataclasses.replace(
+            info,
+            compare=tuple(
+                (lbl, "239.88") if "official" in lbl.lower() else (lbl, val)
+                for lbl, val in info.compare
+            ),
+        )
+        if info.slug == "so-101"
+        else info
+        for info in bs.CATALOG
+    )
+    ref_files = (
+        "builds/so-101/SO101-BUILD.md",
+        "builds/so-101/bom.csv",
+        "builds/xlerobot/XLEROBOT-BUILD.md",
+        "builds/xlerobot/bom.csv",
+        "study/TOTAL_KINEMATICS_PORTFOLIO.md",
+        "study/ARCHITECTURES_AND_LIGHTWEIGHTING.md",
+    )
+    monkeypatch.setattr(bs, "CATALOG", new_catalog)
+    monkeypatch.setattr(bs, "CATALOG_BY_SLUG", {i.slug: i for i in new_catalog})
+    for rel_file in ref_files:
+        p = clone / rel_file
+        p.write_text(p.read_text(encoding="utf-8").replace("$229.88", "$239.88"), encoding="utf-8")
+    assert sync_docs.main(["--root", str(clone)]) == 0
+    rep_ref_ok = vr.validate(clone, strict=True)
+    assert rep_ref_ok.ok, rep_ref_ok.render()
+
+    for rel_file, line_no in (
+        ("builds/so-101/SO101-BUILD.md", 89),
+        ("builds/so-101/SO101-BUILD.md", 91),
+        ("builds/so-101/SO101-BUILD.md", 92),
+        ("builds/so-101/bom.csv", 10),
+        ("builds/so-101/bom.csv", 11),
+        ("builds/xlerobot/XLEROBOT-BUILD.md", 17),
+        ("builds/xlerobot/XLEROBOT-BUILD.md", 18),
+        ("builds/xlerobot/bom.csv", 2),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 21),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 101),
+        ("study/ARCHITECTURES_AND_LIGHTWEIGHTING.md", 54),
+        ("study/ARCHITECTURES_AND_LIGHTWEIGHTING.md", 71),
+    ):
+        target = clone / rel_file
+        synced_txt = target.read_text(encoding="utf-8")
+        lines = synced_txt.splitlines(keepends=True)
+        assert "$239.88" in lines[line_no - 1], (rel_file, line_no, lines[line_no - 1])
+        lines[line_no - 1] = lines[line_no - 1].replace("$239.88", "$229.88", 1)
+        try:
+            target.write_text("".join(lines), encoding="utf-8")
+            rep_stale = vr.validate(clone, strict=True)
+            assert not rep_stale.ok, (rel_file, line_no)
+            assert any(
+                i.check == "sync" and i.path == rel_file and i.line == line_no
+                for i in rep_stale.errors
+            ), (rel_file, line_no, rep_stale.errors)
+        finally:
+            target.write_text(synced_txt, encoding="utf-8")
+
 
 

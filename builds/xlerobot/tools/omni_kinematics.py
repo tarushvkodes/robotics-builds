@@ -27,9 +27,10 @@ import argparse
 import json
 import math
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from fractions import Fraction
+from types import MappingProxyType
 
 DEFAULT_WHEEL_AZIMUTHS_DEG: tuple[float, float, float] = (0.0, 120.0, 240.0)
 DEFAULT_WHEEL_RADIUS_M: float = 0.050  # 100 mm (4-inch) omni wheel
@@ -725,32 +726,34 @@ class PowerProfile:
             )
 
 
-POWER_PROFILES: dict[str, PowerProfile] = {
-    "idle_standby": PowerProfile(
-        name="idle_standby",
-        description="Arms holding pose, base parked, cameras streaming over Wi-Fi",
-        arm_duty=0.10,
-        base_duty=0.00,
-        head_duty=0.05,
-        sbc_load_w=5.5,
-    ),
-    "chore_teleop": PowerProfile(
-        name="chore_teleop",
-        description="Active bimanual household chore with intermittent omni-base moves",
-        arm_duty=0.45,
-        base_duty=0.30,
-        head_duty=0.25,
-        sbc_load_w=8.0,
-    ),
-    "heavy_navigation": PowerProfile(
-        name="heavy_navigation",
-        description="Sustained mobile navigation + active dual-arm manipulation",
-        arm_duty=0.65,
-        base_duty=0.75,
-        head_duty=0.40,
-        sbc_load_w=10.0,
-    ),
-}
+POWER_PROFILES: Mapping[str, PowerProfile] = MappingProxyType(
+    {
+        "idle_standby": PowerProfile(
+            name="idle_standby",
+            description="Arms holding pose, base parked, cameras streaming over Wi-Fi",
+            arm_duty=0.10,
+            base_duty=0.00,
+            head_duty=0.05,
+            sbc_load_w=5.5,
+        ),
+        "chore_teleop": PowerProfile(
+            name="chore_teleop",
+            description="Active bimanual household chore with intermittent omni-base moves",
+            arm_duty=0.45,
+            base_duty=0.30,
+            head_duty=0.25,
+            sbc_load_w=8.0,
+        ),
+        "heavy_navigation": PowerProfile(
+            name="heavy_navigation",
+            description="Sustained mobile navigation + active dual-arm manipulation",
+            arm_duty=0.65,
+            base_duty=0.75,
+            head_duty=0.40,
+            sbc_load_w=10.0,
+        ),
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)

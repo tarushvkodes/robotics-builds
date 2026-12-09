@@ -1052,17 +1052,14 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
     ).strip()
     for intent, tok_dir, patterns in _BARE_DIRECTION_PATTERNS:
         for pattern in patterns:
-            m = re.search(pattern, dir_norm)
-            if m and not _PRE_TOKEN_CONTRAST_RE.search(dir_norm[: m.start()]):
+            if re.search(pattern, dir_norm):
                 if _has_conflicting_spatial_cue(tok_dir, dir_norm):
                     continue
                 return intent, 0.9
-            if clean_bare != dir_norm:
-                m_clean = re.search(pattern, clean_bare)
-                if m_clean and not _PRE_TOKEN_CONTRAST_RE.search(clean_bare[: m_clean.start()]):
-                    if _has_conflicting_spatial_cue(tok_dir, clean_bare):
-                        continue
-                    return intent, 0.9
+            if clean_bare != dir_norm and re.search(pattern, clean_bare):
+                if _has_conflicting_spatial_cue(tok_dir, clean_bare):
+                    continue
+                return intent, 0.9
     return None
 
 

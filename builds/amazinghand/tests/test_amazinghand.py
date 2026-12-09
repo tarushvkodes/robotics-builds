@@ -1826,3 +1826,151 @@ def test_r18_immutable_hands_deepcopy_bus_registry_and_read_rail_validation() ->
     assert sim_bus.read_present_positions([1, 2]) == {1: 512, 2: 512}
 
 
+def test_r19_preset_immutability_readonly_props_malformed_csv_servo_id_and_b3_kill(
+    tmp_path: Path,
+) -> None:
+    import copy
+    import importlib.util
+    import pickle
+    from collections.abc import Mapping
+    from typing import Any
+
+    # CARBON-R18-3: PRESET_POSES outer and inner mappings are deeply immutable.
+    assert isinstance(PRESET_POSES, Mapping)
+    with pytest.raises(TypeError):
+        PRESET_POSES["custom"] = {}  # type: ignore[index]
+    for preset_name, pose_map in PRESET_POSES.items():
+        assert isinstance(pose_map, Mapping), preset_name
+        with pytest.raises(TypeError):
+            pose_map["index"] = FingerPose(35.0, 15.0)  # type: ignore[index]
+
+    # NEON-R18-4: report, bus, and kinematics are read-only properties; invalid kinematics fails __init__.
+    sim_bus = SimulatedSCSBus(supply_voltage_v=5.0)
+    with pytest.raises(TypeError, match="DifferentialKinematicsParams"):
+        SO101HandBridge(
+            [HandConfig(side="right", start_id=1)],
+            bus=sim_bus,
+            kinematics="not-params",  # type: ignore[arg-type]
+        )
+
+    bridge = SO101HandBridge([HandConfig(side="right", start_id=1)], bus=sim_bus)
+    with pytest.raises(AttributeError):
+        bridge.report = bridge.report  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        bridge.bus = SimulatedSCSBus(supply_voltage_v=5.0)  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        bridge.kinematics = None  # type: ignore[assignment,misc]
+
+    # copy.copy, copy.deepcopy, and pickle round-trips stay intact with read-only properties.
+    shallow = copy.copy(bridge)
+    assert shallow.bus is bridge.bus and shallow.kinematics == bridge.kinematics
+    deep = copy.deepcopy(bridge)
+    assert deep.bus is not None and deep.bus is not bridge.bus
+    assert deep.buses["scs_hand_bus"] is deep.bus
+    assert deep.command_preset("open", hand_side="right").hand_side == "right"
+    unpickled = pickle.loads(pickle.dumps(bridge))
+    assert unpickled.bus is not None and unpickled.buses["scs_hand_bus"] is unpickled.bus
+    assert unpickled.command_preset("pinch", hand_side="right").hand_side == "right"
+
+    # OPUS-R18-5 (B3 mutant kill): explicit start_id=1 matches allocation 1..8, so ONLY the
+    # `hand.side != hand_side` guard catches side-mismatch tampering on both write and read paths.
+    b3_bus = SimulatedSCSBus(supply_voltage_v=5.0)
+    b3_bridge = SO101HandBridge([HandConfig(side="right", start_id=1)], bus=b3_bus)
+    object.__setattr__(
+        b3_bridge,
+        "_hands",
+        type(b3_bridge.hands)({"right": HandConfig(side="left", start_id=1, supply_voltage_v=5.0)}),
+    )
+    with pytest.raises(ValueError, match="Registered hand side mismatch"):
+        b3_bridge.command_preset("pinch", hand_side="right")
+    with pytest.raises(ValueError, match="Registered hand side mismatch"):
+        b3_bridge.read_hand_state(hand_side="right")
+    assert len(b3_bus.packet_log) == 0
+
+    # CARBON-R18-3: SimulatedSCSBus.read_present_positions rejects bool, 0, broadcast (254), and >253.
+    sim_bus.write_goal_positions({1: 700})
+    with pytest.raises(TypeError, match="servo_id"):
+        sim_bus.read_present_positions([True])
+    for bad_id in (0, -1, 254, 999):
+        with pytest.raises(ValueError, match="Invalid SCS servo ID"):
+            sim_bus.read_present_positions([bad_id])
+    assert sim_bus.read_present_positions([1, 253]) == {1: 700, 253: 512}
+
+    # NEON-R18-4, CARBON-R18-3 & OPUS-R18-4: malformed sibling BOM CSVs degrade cleanly to the
+    # static cost-free remediation fallback without crashing __init__ or printing $NaN/$Infinity/$-.
+    builds_root = Path(__file__).resolve().parents[2]
+
+    def _load_isolated_bridge(case_name: str, mutate_fn: Any) -> Any:
+        dst_builds = tmp_path / f"r19_csv_{case_name}" / "builds"
+        (dst_builds / "so-101").mkdir(parents=True)
+        (dst_builds / "amazinghand" / "tools").mkdir(parents=True)
+        (dst_builds / "so-101" / "bom.csv").write_bytes(
+            (builds_root / "so-101" / "bom.csv").read_bytes()
+        )
+        (dst_builds / "amazinghand" / "bom_pair.csv").write_bytes(
+            (builds_root / "amazinghand" / "bom_pair.csv").read_bytes()
+        )
+        mod_path = dst_builds / "amazinghand" / "tools" / "so101_hand_bridge.py"
+        mod_path.write_bytes(
+            (builds_root / "amazinghand" / "tools" / "so101_hand_bridge.py").read_bytes()
+        )
+        mutate_fn(dst_builds)
+        spec = importlib.util.spec_from_file_location(f"_r19_bridge_{case_name}", mod_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _replace_cell(path: Path, old: str, new: str) -> None:
+        txt = path.read_text(encoding="utf-8")
+        assert old in txt, (path, old)
+        path.write_text(txt.replace(old, new, 1), encoding="utf-8")
+
+    malformed_cases: tuple[tuple[str, Any], ...] = (
+        ("bad_utf8", lambda d: (d / "so-101" / "bom.csv").write_bytes(b"\xff\xfe\x00\x80invalid")),
+        (
+            "pair_cp1252",
+            lambda d: (d / "amazinghand" / "bom_pair.csv").write_bytes(
+                (d / "amazinghand" / "bom_pair.csv").read_bytes() + b"\x97"
+            ),
+        ),
+        ("ws_nan", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.60,21.20,", ",2,NaN,21.20,")),
+        ("psu_snan", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.00,20.00,", ",2,sNaN,20.00,")),
+        ("psu_inf", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.00,20.00,", ",2,Infinity,20.00,")),
+        ("ws_neg", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.60,21.20,", ",2,-5.00,21.20,")),
+        (
+            "psu_overflow",
+            lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.00,20.00,", ",2,1e999999999,20.00,"),
+        ),
+        (
+            "pair_nan",
+            lambda d: _replace_cell(d / "amazinghand" / "bom_pair.csv", ",16,9.00,144.00,", ",16,9.00,NaN,"),
+        ),
+    )
+    for case_name, mutator in malformed_cases:
+        iso = _load_isolated_bridge(case_name, mutator)
+        try:
+            if case_name != "psu_overflow":
+                assert iso._load_bom_remediation_costs() is None, case_name
+            iso_bridge = iso.SO101HandBridge(
+                [iso.HandConfig(side="right", start_id=1)],
+                bus=iso.SimulatedSCSBus(supply_voltage_v=5.0),
+            )
+            assert iso_bridge.report.valid
+            for dual in (False, True):
+                rem = iso._format_psu_remediation(dual_hand=dual)
+                assert "WS-25514" in rem and "PSU-5V-5A-5521" in rem, (case_name, dual, rem)
+                for bad_tok in ("$NaN", "$Infinity", "$-", "$sNaN", "$"):
+                    assert bad_tok not in rem, (case_name, dual, rem)
+            # Safety collision exception MUST still be BusCollisionError (never masked by CSV errors).
+            with pytest.raises(iso.BusCollisionError):
+                iso.validate_bus_topology(
+                    [iso.HandConfig(side="right", start_id=1)],
+                    shared_physical_bus=True,
+                )
+        finally:
+            sys.modules.pop(f"_r19_bridge_{case_name}", None)
+
+
+
