@@ -3021,3 +3021,127 @@ def test_r24_det3_and_sequence_buffer_guards() -> None:
         with pytest.raises(ValueError, match="legs"):
             hs.design_from_dict(d2)
 
+
+def test_r25_exact_qp_vertical_load_share_and_phase_sample_immutability() -> None:
+    # CARBON-5: 11-point stable convex hull (margin > 0) must solve to exact minimum-norm KKT optimum.
+    pts_11 = [
+        (91.1, -1.1),
+        (28.1, -50.5),
+        (-85.6, -87.7),
+        (-52.0, -32.5),
+        (36.3, -75.2),
+        (80.0, 89.7),
+        (72.3, 45.7),
+        (-35.6, -80.8),
+        (75.8, -96.4),
+        (72.5, 50.3),
+        (-95.2, 51.4),
+    ]
+    com = (80.0, 80.0)
+    assert hs.stability_margin(pts_11, com) > 1.0
+    loads_11 = hs.vertical_load_share(pts_11, com, 10.0)
+    assert len(loads_11) == 11
+    assert min(loads_11) >= 0.0
+    assert sum(loads_11) == pytest.approx(10.0, abs=1e-9)
+    assert sum((x - com[0]) * f for (x, _), f in zip(pts_11, loads_11)) == pytest.approx(0.0, abs=1e-9)
+    assert sum((y - com[1]) * f for (_, y), f in zip(pts_11, loads_11)) == pytest.approx(0.0, abs=1e-9)
+    # Adding a grounded foot cannot increase the optimal L2 norm^2 vs any 10-point subset.
+    loads_10 = hs.vertical_load_share(pts_11[:1] + pts_11[2:], com, 10.0)
+    assert sum(f * f for f in loads_11) <= sum(f * f for f in loads_10) + 1e-9
+    # Verify exact KKT dual optimality on active set.
+    active = [i for i, f in enumerate(loads_11) if f > 1e-9]
+    assert len(active) >= 3
+    sub_x = [pts_11[i][0] - com[0] for i in active]
+    sub_y = [pts_11[i][1] - com[1] for i in active]
+    n_a = float(len(active))
+    sx, sy = sum(sub_x), sum(sub_y)
+    sxx = sum(x * x for x in sub_x)
+    syy = sum(y * y for y in sub_y)
+    sxy = sum(x * y for x, y in zip(sub_x, sub_y))
+    lam0, lam1, lam2 = hs._solve3(((n_a, sx, sy), (sx, sxx, sxy), (sy, sxy, syy)), (10.0, 0.0, 0.0))
+    for i, (px, py) in enumerate(pts_11):
+        kkt_f = max(0.0, lam0 + lam1 * (px - com[0]) + lam2 * (py - com[1]))
+        assert loads_11[i] == pytest.approx(kkt_f, abs=1e-7)
+
+    # count > 10 degenerate boundary faces (on 2-foot edge, on 4-collinear-foot edge, on vertex, outside hull).
+    pts_edge = [
+        (-50.0, 0.0),
+        (-20.0, 0.0),
+        (20.0, 0.0),
+        (50.0, 0.0),
+        (-40.0, 30.0),
+        (0.0, 50.0),
+        (40.0, 30.0),
+        (-30.0, 60.0),
+        (30.0, 60.0),
+        (-10.0, 70.0),
+        (10.0, 70.0),
+    ]
+    edge_loads = hs.vertical_load_share(pts_edge, (0.0, 0.0), 12.0)
+    assert sum(edge_loads) == pytest.approx(12.0, abs=1e-9)
+    assert sum(edge_loads[:4]) == pytest.approx(12.0, abs=1e-9)
+    assert all(f == pytest.approx(3.0, abs=1e-6) for f in edge_loads[:4])
+    assert all(f == pytest.approx(0.0, abs=1e-9) for f in edge_loads[4:])
+
+    vtx_loads = hs.vertical_load_share(pts_edge, (-50.0, 0.0), 10.0)
+    assert vtx_loads[0] == pytest.approx(10.0, abs=1e-9)
+    assert sum(vtx_loads[1:]) == pytest.approx(0.0, abs=1e-9)
+
+    with pytest.raises(ValueError, match="no non-negative static equilibrium"):
+        hs.vertical_load_share(pts_edge, (0.0, -5.0), 10.0)
+
+    # NEON-R24-8: _FrozenMapping rejects non-Mapping sequences, and PhaseSample validates & freezes internals.
+    with pytest.raises(TypeError, match="Mapping"):
+        hs._FrozenMapping([("a", 1)])  # type: ignore[arg-type]
+
+    sample_ok = hs.PhaseSample(
+        phase=0.25,
+        contacts=["LF", "RM", "LR"],  # type: ignore[arg-type]
+        feet={"LF": hs.Vec3(1.0, 2.0, 3.0)},
+        angles={"LF": hs.JointAngles(0.0, 0.1, -0.2)},
+        hull=[[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],  # type: ignore[arg-type]
+        margin_mm=1.5,
+        loads_n={"LF": 3.0},
+        femur_torque_nm={"LF": 0.1},
+        tibia_torque_nm={"LF": 0.05},
+        left_limit=False,
+    )
+    assert isinstance(sample_ok.contacts, tuple)
+    assert isinstance(sample_ok.hull, tuple) and all(isinstance(pt, tuple) for pt in sample_ok.hull)
+    with pytest.raises(TypeError):
+        hs.PhaseSample(
+            phase=True,  # type: ignore[arg-type]
+            contacts=(),
+            feet={},
+            angles={},
+            hull=(),
+            margin_mm=0.0,
+            loads_n={},
+            femur_torque_nm={},
+            tibia_torque_nm={},
+        )
+    with pytest.raises(ValueError):
+        hs.PhaseSample(
+            phase=0.0,
+            contacts=(),
+            feet={},
+            angles={},
+            hull=(),
+            margin_mm=float("nan"),
+            loads_n={},
+            femur_torque_nm={},
+            tibia_torque_nm={},
+        )
+    with pytest.raises(TypeError):
+        hs.PhaseSample(
+            phase=0.0,
+            contacts=(),
+            feet={"LF": [1.0, 2.0, 3.0]},  # type: ignore[dict-item]
+            angles={},
+            hull=(),
+            margin_mm=0.0,
+            loads_n={},
+            femur_torque_nm={},
+            tibia_torque_nm={},
+        )
+

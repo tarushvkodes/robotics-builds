@@ -2068,9 +2068,12 @@ def test_r21_cost_rounding_ragged_csv_and_duplicate_pair_id_guards(tmp_path: Pat
 
     from ..tools import so101_hand_bridge as bridge
 
-    assert bridge._parse_finite_cost("0.005") is None
-    assert bridge._parse_finite_cost("0.005", allow_zero=True) is None
-    assert bridge._parse_finite_cost("0.0051") == Decimal("0.01")
+    assert bridge._parse_finite_cost("0.004") is None
+    assert bridge._parse_finite_cost("0.004", allow_zero=True) is None
+    assert bridge._parse_finite_cost("0.005") == Decimal("0.01")
+    assert bridge._parse_finite_cost("0.005", allow_zero=True) == Decimal("0.01")
+    assert bridge._parse_finite_cost("1.005") == Decimal("1.01")
+    assert bridge._parse_finite_cost("10.605") == Decimal("10.61")
     assert bridge._parse_finite_cost("10.004") == Decimal("10.00")
     assert bridge._parse_finite_cost("10.004", allow_zero=True) == Decimal("10.00")
     assert bridge._parse_finite_cost("0.00", allow_zero=True) == Decimal("0.00")
@@ -2132,9 +2135,9 @@ def test_r21_cost_rounding_ragged_csv_and_duplicate_pair_id_guards(tmp_path: Pat
     )
 
     for name, fn in (
-        ("half_cent_elc", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.60,21.20,", ",2,0.005,21.20,")),
-        ("half_cent_pwr", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.00,20.00,", ",2,0.005,20.00,")),
-        ("half_cent_pair", lambda d: _replace_cell(d / "amazinghand" / "bom_pair.csv", ",16,9.00,144.00,", ",16,9.00,0.005,")),
+        ("sub_cent_elc", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.60,21.20,", ",2,0.004,21.20,")),
+        ("sub_cent_pwr", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.00,20.00,", ",2,0.004,20.00,")),
+        ("sub_cent_pair", lambda d: _replace_cell(d / "amazinghand" / "bom_pair.csv", ",16,9.00,144.00,", ",16,9.00,0.004,")),
         (
             "ragged_extra_so101",
             lambda d: _replace_cell(
@@ -2283,4 +2286,73 @@ def test_r24_report_validation_buffer_guards_and_strict_bools() -> None:
             SO101HandBridge([hc], bus, shared_physical_bus=True, allow_mixed_protocol=bad_bool)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="clamp must be a bool"):
             finger_to_servos(150.0, 0.0, clamp=bad_bool)  # type: ignore[arg-type]
+
+
+def test_r25_bridge_immutability_params_type_and_bool_float_mutant_kill() -> None:
+    from ..tools.so101_hand_bridge import clamp_finger_pose
+
+    # CARBON-8: direct in-range bool rejection killing removal of `isinstance(value, bool)` in _require_finite_float.
+    with pytest.raises(ValueError):
+        FingerPose(True, 0.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        FingerPose(0.0, False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ServoPairAngles(True, 0.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        finger_to_servos(True, 0.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        servos_to_finger(True, 0.0)  # type: ignore[arg-type]
+    bridge_bool = SO101HandBridge([HandConfig("right", start_id=7)], SimulatedSCSBus())
+    with pytest.raises(ValueError):
+        bridge_bool.command_lerobot_gripper(True, hand_side="right")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        DifferentialKinematicsParams(k_flex=True)  # type: ignore[arg-type]
+
+    # NEON-R24-8: BusValidationReport freezes inner pairs to tuples, BridgeCommandResult validates all fields,
+    # and clamp_finger_pose/finger_to_servos/servos_to_finger raise TypeError on bad params.
+    mut_pair = [1, 2]
+    rep = BusValidationReport(
+        valid=True,
+        allocations={"right": {"index": mut_pair}},  # type: ignore[dict-item]
+        servo_count=8,
+        warnings=(),
+    )
+    mut_pair[0] = 99
+    assert rep.allocations["right"]["index"] == (1, 2)
+    assert isinstance(rep.allocations["right"]["index"], tuple)
+
+    with pytest.raises(ValueError):
+        BridgeCommandResult(
+            hand_side="right",
+            finger_poses={"index": FingerPose(0.0, 0.0)},
+            servo_angles_deg={1: float("nan")},
+            servo_ticks={1: 512},
+            packets={1: b"\xff\xff"},
+            any_clamped=False,
+        )
+    with pytest.raises(TypeError):
+        BridgeCommandResult(
+            hand_side="right",
+            finger_poses={"index": FingerPose(0.0, 0.0)},
+            servo_angles_deg={1: 0.0},
+            servo_ticks={1: True},  # type: ignore[dict-item]
+            packets={1: b"\xff\xff"},
+            any_clamped=False,
+        )
+    with pytest.raises(TypeError):
+        BridgeCommandResult(
+            hand_side="right",
+            finger_poses={"index": FingerPose(0.0, 0.0)},
+            servo_angles_deg={1: 0.0},
+            servo_ticks={1: 512},
+            packets={1: bytearray(b"\xff\xff")},  # type: ignore[dict-item]
+            any_clamped=False,
+        )
+
+    with pytest.raises(TypeError, match="params must be a DifferentialKinematicsParams"):
+        clamp_finger_pose(FingerPose(0.0, 0.0), params="bad")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="params must be a DifferentialKinematicsParams"):
+        finger_to_servos(0.0, 0.0, params="bad")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="params must be a DifferentialKinematicsParams"):
+        servos_to_finger(0.0, 0.0, params="bad")  # type: ignore[arg-type]
 

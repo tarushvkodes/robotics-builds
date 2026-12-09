@@ -3546,7 +3546,7 @@ def test_r14_tight_vx_multiport_usb_compat_bundles_glued_c013_and_psu_edges(
     for idx, (ok_item, pn) in enumerate(
         (
             ("Dual USB Charger 5V 6A, 6A per port", "USB-PERPORT"),
-            ("5V 5A Single-Port USB-C Power Supply", "USBC-1P"),
+            ("5V 5A Single-Port DC Power Supply", "PSU-1P"),
             ("5V Power Supply 6A peak 5A continuous", "PSU-PASS2"),
             ("5V Power Supply 5A Peak 6A", "PSU-PASS1"),
         )
@@ -3793,9 +3793,10 @@ def test_r15_glued_12v_port_topology_asins_compat_bundles_and_uniform_forbidden_
         rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r15_psu_ok_{idx}.csv", rows))
         assert rep.ok, (ok_psu, rep.issues)
 
-    # OPUS-R14-6 & OPUS-R15-4: ASIN / URL masking discriminators (kill S9, S10, and S9+S10).
+    # OPUS-R14-6, OPUS-R15-4 & CARBON-1 (R25): ASIN masking is scoped strictly to Amazon URL paths.
     assert vs._find_forbidden_variants("B0C013KQ7Z") == set()
-    assert vs._find_forbidden_variants("B01234C013") == set()
+    assert vs._find_forbidden_variants("B01234C013") == {"C013"}
+    assert vs._find_forbidden_variants_in_url("https://www.amazon.com/dp/B01234C013") == set()
     assert vs._find_forbidden_variants("HSI-C013A") == set()
     assert vs._find_forbidden_variants("HTTPS://AMAZON.COM/DP/B0C013KQ7Z") == set()
     assert vs._find_forbidden_variants("HTTPS://WWW.AMAZON.COM/DP/B0C047KQ7Z") == set()
@@ -4202,9 +4203,9 @@ def test_r16_ac_output_per_port_qualifiers_unified_glued_volts_sku_hygiene_and_m
             rep.issues,
         )
 
-    # S9 BOM-level discriminator: B01234C013 ends in C013 after digit 4
+    # S9 BOM-level discriminator (R25 CARBON-1): Amazon /dp/B01234C013 URL passes while bare PN fails closed.
     rows_s9 = [list(r) for r in base_rows]
-    rows_s9[3][3] = "B01234C013"
+    rows_s9[3][8] = "https://www.amazon.com/dp/B01234C013"
     rep_s9 = vs.validate_bom_csv(_write_bom_csv(tmp_path / "r16_s9_ok.csv", rows_s9))
     assert rep_s9.ok, rep_s9.issues
 
@@ -5272,13 +5273,13 @@ def test_r20_inverted_usbc_guard_front_end_normalizer_sku_and_structural_ac(
     assert vs._extract_volts(vs._normalize_url_for_scan("https://example.com/usb-3-2-5v-5a")) == [5.0]
     assert vs._extract_volts(vs._normalize_url_for_scan("https://example.com/2-in-1-5v-5a")) == [5.0]
 
+    assert vs._extract_volts(vs._normalize_url_for_scan("https://example.com/pd-3-1-5v-5a-psu")) == [5.0]
+    assert vs._extract_volts(vs._normalize_url_for_scan("https://example.com/qc-3-0-5v-5a-psu")) == [5.0]
     for idx, (row_idx, ok_proto_url) in enumerate(
         (
             (4, "https://example.com/usb-3-1-5v-5a-psu"),
             (4, "https://example.com/usb-3-2-5v-5a-psu"),
             (4, "https://example.com/2-in-1-5v-5a-psu"),
-            (4, "https://example.com/pd-3-1-5v-5a-psu"),
-            (4, "https://example.com/qc-3-0-5v-5a-psu"),
             (4, "https://example.com/gen-2-2-5v-5a-psu"),
             (3, "https://example.com/usb-3-1-5v-adapter"),
             (0, "https://example.com/sts3215-c001-6-8-4v"),
@@ -6693,4 +6694,197 @@ def test_r24_inverted_pd_lists_unicode_driver_ac_cables_url_bool_and_mutants(
             vs.validate_manifest(m12, skip_psu_voltage_check=bad_bool)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="skip_psu_voltage_check must be a bool"):
             vs._check_system_peripherals(m12, [], skip_psu_voltage_check=bad_bool)  # type: ignore[arg-type]
+
+
+def test_r25_scoped_asin_driver_psu_identity_elec_lists_ac_pd_and_unicode_guards(
+    tmp_path: Path,
+) -> None:
+    base_rows = _load_repo_bom_rows()
+    bar = "(5.5x2.1mm center-positive barrel)"
+
+    def _run_row(tag: str, idx: int, **updates: str) -> vs.ValidationReport:
+        col_map = {"cat": 1, "item": 2, "pn": 3, "url": 8, "trap": 12}
+        rows = [list(r) for r in base_rows]
+        for key, val in updates.items():
+            rows[idx][col_map[key]] = val
+        return vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r25_{tag}.csv", rows))
+
+    # 1. NEON-R24-5, OPUS-1, OPUS-4: UTS #39 Greek skeletons, Armenian/mixed-script, Cn ignorable & Zs Ogham.
+    for idx, (r_idx, updates) in enumerate(
+        (
+            (4, {"item": f"5V 5A DC Power Supply {bar} + PD DECO\u03a5"}),
+            (3, {"item": "Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter A) + PD DECO\u03a5"}),
+            (3, {"item": "Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter T\u03a5PE B)"}),
+            (4, {"item": f"5V 5A DC Power Supply {bar} + PD DEC\u0555Y"}),
+            (4, {"item": f"5V 5A DC Power Supply {bar} + PD DEC\u0548Y"}),
+            (4, {"item": "AC Power Supply (5V 5A, \u039do DC output, 5.5x2.1mm center-positive barrel)"}),
+            (4, {"item": f"5V / 12\u2065V 5A DC Power Supply {bar}"}),
+            (4, {"item": f"5V / 12\ufff0V 5A DC Power Supply {bar}"}),
+            (4, {"item": f"5V / 12\U000e0080V 5A DC Power Supply {bar}"}),
+            (4, {"item": f"5V / 12\U000e0fffV 5A DC Power Supply {bar}"}),
+            (4, {"item": f"5V 5A DC Power Supply {bar} for STS3215-C0\u206547"}),
+            (4, {"item": f"5V / 12\u1680V 5A DC Power Supply {bar}"}),
+        )
+    ):
+        rep = _run_row(f"uni_bad_{idx}", r_idx, **updates)
+        assert not rep.ok, (updates, rep.issues)
+
+    assert _run_row("uni_ok_not", 4, item=f"5V 5A DC Power Supply (\u039dOT 12V) {bar}").ok
+    assert _run_row(
+        "uni_ok_newton",
+        4,
+        item="5V 5A DC Power Supply (12\u039d latch force, 5.5x2.1mm center-positive barrel)",
+    ).ok
+
+    # 2. CARBON-1 & NEON-R24-6: Scoped Amazon ASIN masking, tracking params, and 2-label hostnames.
+    for idx, (r_idx, updates) in enumerate(
+        (
+            (0, {"url": "https://www.seeedstudio.com/b012vc047x.html"}),
+            (3, {"url": "https://www.waveshare.com/b0ws25515b.htm"}),
+            (4, {"pn": "B012V5APSU", "trap": ""}),
+            (4, {"pn": "B024V5APSU", "trap": ""}),
+            (4, {"url": "https://aliexpress.com/item/b0ch224k12.html"}),
+            (5, {"url": "https://shop.example/cable/b0pdtrig01"}),
+            (0, {"url": "https://www.amazon.com/dp/B09WW69YRD?ref=C046"}),
+            (0, {"url": "https://www.amazon.com/dp/B09WW69YRD?ref=101090142"}),
+            (3, {"url": "https://www.amazon.com/dp/B09WW69YRD?ref=WS-25515"}),
+            (5, {"url": "https://www.amazon.com/dp/B09WW69YRD?ref=charge-only"}),
+            (5, {"url": "https://www.amazon.com/dp/B09WW69YRD?ref=no-data"}),
+            (5, {"url": "https://www.amazon.com/dp/B09WW69YRD?ref=uart-ttl"}),
+            (4, {"url": "https://www.amazon.com/dp/B09WW69YRD?ref=ac-only"}),
+            (4, {"url": "https://example.com/B012V5521A"}),
+            (4, {"url": "https://example.com/B0PDTRIG12"}),
+            (0, {"url": "https://example.com/B0C047SERV"}),
+            (4, {"url": "https://12v-trigger.com/5v-5a-dc-5521"}),
+            (0, {"url": "https://c047-servo.com/sts3215"}),
+        )
+    ):
+        rep = _run_row(f"url_bad_{idx}", r_idx, **updates)
+        assert not rep.ok, (updates, rep.issues)
+
+    for idx, ok_amzn_url in enumerate(
+        (
+            "https://www.amazon.com/dp/B09XYZ12V4",
+            "https://www.amazon.com/gp/product/B09XYZ12V4",
+            "https://www.amazon.com/exec/obidos/ASIN/B09XYZ12V4",
+        )
+    ):
+        assert _run_row(f"amzn_ok_{idx}", 4, url=ok_amzn_url).ok, ok_amzn_url
+
+    # 3. OPUS-2 & NEON-R24-3: Electrical lists (prefixes, ;/:, and/or, plus) & AC/DC dual/negated clauses.
+    for idx, bad_item in enumerate(
+        (
+            f"PD 12/5V 5A DC Power Supply {bar}",
+            f"PD 20/5V 5A DC Power Supply {bar}",
+            f"PD 12-5V 5A DC Power Supply {bar}",
+            f"PD 12~5V 5A DC Power Supply {bar}",
+            f"PD 12 or 5V 5A DC Power Supply {bar}",
+            f"QC 12/5V 5A DC Power Supply {bar}",
+            f"Type 12/5V 5A DC Power Supply {bar}",
+            f"Model 12/5V 5A DC Power Supply {bar}",
+            f"Model 12 - 5V 5A DC Power Supply {bar}",
+            f"Model 8/5V 5A DC Power Supply {bar}",
+            f"5V Type 2/5A DC Power Supply {bar}",
+            f"Class 12/5V 5A DC Power Supply {bar}",
+            f"GaN Gen 12/5V 5A DC Power Supply {bar}",
+            f"Dual Ch 12/5V 5A DC Power Supply {bar}",
+            f"2-Pin 12/5V 5A DC Power Supply {bar}",
+            f"Output Type: 12/5V 5A DC Power Supply {bar}",
+            "5.5mm OD / 2.1mm ID 12/5V 5A DC Power Supply (center-positive barrel)",
+            f"DC Power Supply # 12/5V 5A {bar}",
+            f"12 and/or 5V 5A DC Power Supply {bar}",
+            f"12 or/and 5V 5A DC Power Supply {bar}",
+            f"12 plus 5V 5A DC Power Supply {bar}",
+            f"12- or 5V 5A DC Power Supply {bar}",
+            f"12; 5V 5A DC Power Supply {bar}",
+            f"12: 5V 5A DC Power Supply {bar}",
+            f"5V 2; 5A DC Power Supply {bar}",
+            f"5V 2: 5A DC Power Supply {bar}",
+            f"5V 5A DC / AC Power Supply {bar}",
+            f"5V 5A DC and AC Power Supply {bar}",
+            f"5V 5A DC/AC Adapter {bar}",
+            "AC Power Supply (5V 5A output, does not output 5V DC, 5.5x2.1mm barrel)",
+            "AC Adapter (5V 5A, cannot supply 5V DC, 5.5x2.1mm barrel)",
+            "AC Power Supply (5V 5A, no 5V regulated DC output, 5.5x2.1mm barrel)",
+            "AC Adapter (5V 5A, no internal DC power supply, 5.5x2.1mm barrel)",
+            "AC Power Supply (5V 5A, not for DC output, 5.5x2.1mm barrel)",
+        )
+    ):
+        rep = _run_row(f"elec_ac_bad_{idx}", 4, item=bad_item, pn="PSU-5V5A", url="https://example.com/psu", trap="")
+        assert not rep.ok, (bad_item, rep.issues)
+
+    for idx, ok_item in enumerate(
+        (
+            "Model 2 - 5V 5A DC Power Supply (5.5x2.1mm barrel)",
+            "Qty 2 - 5V 5A DC Power Supply (5.5x2.1mm barrel)",
+            "Pack of 2, 5V 5A DC Power Supply (5.5x2.1mm barrel)",
+        )
+    ):
+        assert _run_row(f"elec_ok_{idx}", 4, item=ok_item, pn="PSU-5V5A", url="https://example.com/psu", trap="").ok
+
+    # 4. NEON-R24-2 & OPUS-3: Positive driver-board & PSU identity, revision letters, and 5-digit SKU scoping.
+    for idx, updates in enumerate(
+        (
+            {"item": "PCA9685 16-Channel PWM Servo Driver Board", "pn": "PCA9685", "url": "https://www.adafruit.com/product/815"},
+            {"item": "Generic UART Servo Driver Board", "pn": "DRV-9999", "url": "https://example.com/servo-driver"},
+            {"item": "ESP32 Serial Bus Servo Driver Board", "pn": "ESP32-SERVO", "url": "https://example.com/esp32-servo"},
+            {"item": "Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter, Model B)"},
+            {"item": "Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter, Version: B)"},
+            {"item": "Waveshare Serial Bus Servo Driver Board B"},
+            {"item": "Waveshare Serial Bus Servo Driver Board (B version)"},
+            {"item": "Waveshare Serial Bus Servo Driver Board (Model: B)"},
+            {"item": "Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter/B)"},
+            {"item": "Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter: B)"},
+        )
+    ):
+        rep = _run_row(f"drv_bad_{idx}", 3, **updates)
+        assert not rep.ok and "SKU_VARIANT_CONFLICT" in {i.code for i in rep.issues}, (updates, rep.issues)
+
+    assert _run_row("drv_lot_ok", 3, pn="WS-25514 lot 20241").ok
+    assert _run_row("drv_seeed_ok", 3, url="https://www.seeedstudio.com/Bus-Servo-Adapter-A-p-10001.html").ok
+
+    for idx, (bad_psu, url_psu) in enumerate(
+        (
+            ("5V 5A USB-C PD 3.0 Charger", "https://example.com/charger"),
+            ("5V 5A USB-C DC Power Supply", "https://example.com/psu"),
+            ("5V 5A Type-C DC Power Adapter", "https://example.com/psu"),
+            ("5V 5A PD 3.0 DC Power Supply (5.5x2.1mm)", "https://example.com/psu"),
+            ("5V 5A Power Delivery DC Power Supply (5.5x2.1mm)", "https://example.com/psu"),
+            ("5V 5A QC 3.0 DC Power Supply (5.5x2.1mm)", "https://example.com/psu"),
+            ("5V 5A PPS DC Power Supply (5.5x2.1mm)", "https://example.com/psu"),
+            ("5V 5A DC Power Supply (5.5x2.1mm)", "https://example.com/pd-3-1-5v-5a-psu"),
+            ("5V 5A DC Power Supply (5.5x2.1mm)", "https://example.com/qc-3-0-5v-5a-psu"),
+        )
+    ):
+        rep = _run_row(f"psu_proto_bad_{idx}", 4, item=bad_psu, pn="PSU-5V-5A", url=url_psu, trap="")
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (bad_psu, url_psu, rep.issues)
+
+    # 5. CARBON-2 & OPUS-5: Decimal-safe PD-trigger clause splitting & benign disclaimers.
+    for idx, updates in enumerate(
+        (
+            {"item": f"5V 5A DC Power Supply {bar}; PD trigger not needed"},
+            {"item": f"5V 5A DC Power Supply {bar}, trigger-free"},
+            {"item": f"5V 5A DC Power Supply {bar}; no PD trigger or decoy needed"},
+            {"item": "5V 5A DC PSU (no PD trigger 5.5x2.1mm)"},
+            {"item": "5V 5A DC PSU (without PD trigger 5.0V)"},
+            {"item": "5V 5A DC PSU (non-PD, 5.5x2.1mm barrel)"},
+            {
+                "item": "5V 5A DC PSU (5.5x2.1mm barrel)",
+                "url": "https://example.com/5V-5A-DC-PSU-no-USB-C-PD-trigger-5.5x2.1mm",
+            },
+        )
+    ):
+        rep = _run_row(f"pd_ok_{idx}", 4, pn="PSU-5V-5A", trap="", **updates)
+        assert rep.ok, (updates, rep.issues)
+
+    for idx, bad_pd in enumerate(
+        (
+            f"5V 5A DC Power Supply {bar}; PD trigger needed",
+            f"5V 5A DC Power Supply {bar}; trigger required",
+            f"5V 5A DC Power Supply {bar}; needs a PD trigger",
+            "5.0V 5A DC PSU PD trigger. No PD trigger",
+        )
+    ):
+        rep = _run_row(f"pd_bad_{idx}", 4, item=bad_pd, pn="PSU-5V-5A", url="https://example.com/psu", trap="")
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (bad_pd, rep.issues)
 

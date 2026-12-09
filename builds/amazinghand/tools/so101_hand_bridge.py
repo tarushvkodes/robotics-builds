@@ -29,7 +29,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -678,13 +678,35 @@ class BusValidationReport:
             )
         normalized_allocs: dict[str, _FrozenMapping[FingerName, tuple[int, int]]] = {}
         for side, fmap in self.allocations.items():
+            if not isinstance(side, str):
+                raise TypeError(f"allocations key must be a str, got {_safe_repr(side)}.")
             if not isinstance(fmap, Mapping):
                 raise TypeError(
                     f"allocations[{_safe_repr(side)}] must be a Mapping, got {_safe_repr(fmap)}."
                 )
-            normalized_allocs[side] = (
-                fmap if isinstance(fmap, _FrozenMapping) else _FrozenMapping(fmap)
-            )
+            clean_fmap: dict[FingerName, tuple[int, int]] = {}
+            for finger, pair in fmap.items():
+                if not isinstance(finger, str):
+                    raise TypeError(
+                        f"allocations[{_safe_repr(side)}] finger key must be a str, got {_safe_repr(finger)}."
+                    )
+                if isinstance(
+                    pair, (str, bytes, bytearray, memoryview, range, Mapping, set, frozenset)
+                ) or not isinstance(pair, Sequence):
+                    raise TypeError(
+                        f"allocations[{_safe_repr(side)}][{_safe_repr(finger)}] must be a 2-int sequence, "
+                        f"got {_safe_repr(pair)}."
+                    )
+                if len(pair) != 2:
+                    raise ValueError(
+                        f"allocations[{_safe_repr(side)}][{_safe_repr(finger)}] must have 2 servo IDs, "
+                        f"got {len(pair)}."
+                    )
+                clean_fmap[str.__str__(finger)] = (  # type: ignore[index]
+                    _require_int(f"allocations[{side!r}][{finger!r}][0]", pair[0]),
+                    _require_int(f"allocations[{side!r}][{finger!r}][1]", pair[1]),
+                )
+            normalized_allocs[str.__str__(side)] = _FrozenMapping(clean_fmap)
         object.__setattr__(self, "allocations", _FrozenMapping(normalized_allocs))
         sc = _require_int("servo_count", self.servo_count)
         if sc < 0:
@@ -734,12 +756,51 @@ class BridgeCommandResult:
         object.__setattr__(self, "hand_side", valid_side)
         if not isinstance(self.any_clamped, bool):
             raise TypeError(f"any_clamped must be a bool, got {_safe_repr(self.any_clamped)}.")
-        for attr in ("finger_poses", "servo_angles_deg", "servo_ticks", "packets"):
-            val = getattr(self, attr)
-            if not isinstance(val, Mapping):
-                raise TypeError(f"{attr} must be a Mapping, got {_safe_repr(val)}.")
-            if not isinstance(val, _FrozenMapping):
-                object.__setattr__(self, attr, _FrozenMapping(val))
+        if not isinstance(self.finger_poses, Mapping):
+            raise TypeError(
+                f"finger_poses must be a Mapping, got {_safe_repr(self.finger_poses)}."
+            )
+        clean_poses: dict[FingerName, FingerPose] = {}
+        for finger, pose in self.finger_poses.items():
+            if not isinstance(finger, str):
+                raise TypeError(f"finger_poses key must be a str, got {_safe_repr(finger)}.")
+            if not isinstance(pose, FingerPose):
+                raise TypeError(
+                    f"finger_poses[{_safe_repr(finger)}] must be a FingerPose, got {_safe_repr(pose)}."
+                )
+            clean_poses[str.__str__(finger)] = pose  # type: ignore[index]
+        object.__setattr__(self, "finger_poses", _FrozenMapping(clean_poses))
+
+        if not isinstance(self.servo_angles_deg, Mapping):
+            raise TypeError(
+                f"servo_angles_deg must be a Mapping, got {_safe_repr(self.servo_angles_deg)}."
+            )
+        clean_angles: dict[int, float] = {}
+        for sid, deg in self.servo_angles_deg.items():
+            clean_angles[_require_int("servo_angles_deg key", sid)] = _require_finite_float(
+                f"servo_angles_deg[{sid!r}]", deg
+            )
+        object.__setattr__(self, "servo_angles_deg", _FrozenMapping(clean_angles))
+
+        if not isinstance(self.servo_ticks, Mapping):
+            raise TypeError(f"servo_ticks must be a Mapping, got {_safe_repr(self.servo_ticks)}.")
+        clean_ticks: dict[int, int] = {}
+        for sid, tick in self.servo_ticks.items():
+            clean_ticks[_require_int("servo_ticks key", sid)] = _require_int(
+                f"servo_ticks[{sid!r}]", tick
+            )
+        object.__setattr__(self, "servo_ticks", _FrozenMapping(clean_ticks))
+
+        if not isinstance(self.packets, Mapping):
+            raise TypeError(f"packets must be a Mapping, got {_safe_repr(self.packets)}.")
+        clean_packets: dict[int, bytes] = {}
+        for sid, pkt in self.packets.items():
+            if not isinstance(pkt, bytes):
+                raise TypeError(
+                    f"packets[{_safe_repr(sid)}] must be immutable bytes, got {_safe_repr(pkt)}."
+                )
+            clean_packets[_require_int("packets key", sid)] = bytes(pkt)
+        object.__setattr__(self, "packets", _FrozenMapping(clean_packets))
 
     def to_dict(self) -> dict[str, Any]:
         """Return a plain, JSON-serializable dictionary representation of this command result."""
@@ -886,7 +947,7 @@ _MIN_NONZERO_COST_USD = Decimal("0.01")
 
 
 def _parse_finite_cost(raw: str, *, allow_zero: bool = False) -> Decimal | None:
-    """Parse and quantize a finite bounded Decimal cost cell to $0.01 (ROUND_HALF_EVEN)."""
+    """Parse and quantize a finite bounded Decimal cost cell to $0.01 (ROUND_HALF_UP)."""
     val = Decimal(raw)
     if not val.is_finite() or val > _MAX_REMEDIATION_COST_USD:
         return None
@@ -895,11 +956,11 @@ def _parse_finite_cost(raw: str, *, allow_zero: bool = False) -> Decimal | None:
             return None
         if val == 0:
             return Decimal("0.00")
-        quantized = val.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_EVEN)
+        quantized = val.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_UP)
         return quantized if quantized >= _MIN_NONZERO_COST_USD else None
     if val <= 0:
         return None
-    quantized = val.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_EVEN)
+    quantized = val.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_UP)
     return quantized if quantized >= _MIN_NONZERO_COST_USD else None
 
 
@@ -1175,12 +1236,26 @@ def _clamp(value: float, low: float, high: float) -> tuple[float, bool]:
     return val, False
 
 
+def _require_kinematics_params(
+    params: DifferentialKinematicsParams | None,
+) -> DifferentialKinematicsParams:
+    if params is None:
+        return DifferentialKinematicsParams()
+    if not isinstance(params, DifferentialKinematicsParams):
+        raise TypeError(
+            f"params must be a DifferentialKinematicsParams or None, got {_safe_repr(params)}."
+        )
+    return params
+
+
 def clamp_finger_pose(
     pose: FingerPose,
     params: DifferentialKinematicsParams | None = None,
 ) -> tuple[FingerPose, bool]:
     """Clamp a 2-DOF finger pose to safe mechanical parallel-linkage limits."""
-    p = params or DifferentialKinematicsParams()
+    if not isinstance(pose, FingerPose):
+        raise TypeError(f"pose must be a FingerPose, got {_safe_repr(pose)}.")
+    p = _require_kinematics_params(params)
     flex, c_flex = _clamp(pose.flex_deg, p.flex_min_deg, p.flex_max_deg)
     abd, c_abd = _clamp(pose.abd_deg, p.abd_min_deg, p.abd_max_deg)
     return FingerPose(flex_deg=flex, abd_deg=abd), (c_flex or c_abd)
@@ -1204,7 +1279,7 @@ def finger_to_servos(
     if not isinstance(clamp, bool):
         raise TypeError(f"clamp must be a bool, got {_safe_repr(clamp)}.")
     valid_side = _require_hand_side(hand_side)
-    p = params or DifferentialKinematicsParams()
+    p = _require_kinematics_params(params)
     orig_flex = _require_finite_float("flex_deg", flex_deg)
     orig_abd = _require_finite_float("abd_deg", abd_deg)
     flex_deg, abd_deg = orig_flex, orig_abd
@@ -1274,7 +1349,7 @@ def servos_to_finger(
     (round-trip error < 1e-12 deg).
     """
     valid_side = _require_hand_side(hand_side)
-    p = params or DifferentialKinematicsParams()
+    p = _require_kinematics_params(params)
     servo_a_deg = _require_finite_float("servo_a_deg", servo_a_deg)
     servo_b_deg = _require_finite_float("servo_b_deg", servo_b_deg)
     lateral_sign = 1.0 if valid_side == "right" else -1.0

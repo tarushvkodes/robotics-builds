@@ -770,7 +770,7 @@ def solve_statics(
     status: str | None = None
     alpha_star = 0.0
     force_scale = max(weight_f, min_t_f, max(abs(t) for t in tp))
-    interval_tol = max(PULL_INTERVAL_TOL * min(1.0, force_scale), 1e-11 * force_scale)
+    interval_tol = PULL_INTERVAL_TOL * force_scale
     lower_tol = 1e-11 * force_scale
     limit_tol = max(1e-9 * min(1.0, force_scale), 1e-11 * max(force_scale, limit_t_f))
     if taut_lo <= taut_hi + interval_tol:
@@ -818,7 +818,7 @@ def solve_statics(
             f"statics postcondition violated: STATUS_OK with min tension {min(tensions):.3e} N < {min_t_f:.3e} N"
         )
     residual = _norm(_sub(columns_times(columns, tensions), wrench))
-    res_tol = max(RESIDUAL_TOLERANCE_N, 1e-11 * weight_f)
+    res_tol = max(RESIDUAL_TOLERANCE_N * min(1.0, weight_f), 1e-11 * weight_f)
     if (
         not all(math.isfinite(t) for t in tensions)
         or not math.isfinite(residual)
@@ -868,25 +868,33 @@ def max_supported_weight_n(
     columns = line_directions(hub_clean, exits_clean)
     n = nullspace_vector(columns)
     unit = min_norm_solution(columns, (0.0, 0.0, 1.0))
-    constraints: list[tuple[float, float, float]] = [(-1.0, 0.0, 0.0)]  # W >= 0
+    constraints: list[tuple[float, float, float, int]] = [(-1.0, 0.0, 0.0, 0)]  # kind 0: W >= 0
     for t, v in zip(unit, n):
-        constraints.append((t, v, limit_t_f))
-        constraints.append((-t, -v, -min_t_f))
+        constraints.append((t, v, limit_t_f, 1))  # kind 1: upper bound T_i <= limit
+        constraints.append((-t, -v, -min_t_f, 2))  # kind 2: lower bound T_i >= min_t
     best: float | None = None
     best_alpha = 0.0
-    for i, (a1, b1, c1) in enumerate(constraints):
-        for a2, b2, c2 in constraints[i + 1 :]:
+    for i, (a1, b1, c1, _k1) in enumerate(constraints):
+        for a2, b2, c2, _k2 in constraints[i + 1 :]:
             det = a1 * b2 - a2 * b1
             if abs(det) < 1e-12:
                 continue
             weight = (c1 * b2 - c2 * b1) / det
             alpha = (a1 * c2 - a2 * c1) / det
+            if not (math.isfinite(weight) and math.isfinite(alpha)):
+                continue
+            t_scale = max(abs(weight), min_t_f, max(abs(weight * t) for t in unit))
+            lower_tol = 1e-11 * t_scale
+            upper_tol = 1e-11 * max(t_scale, limit_t_f)
             feasible = all(
-                a * weight + b * alpha <= c + max(1e-9, 1e-11 * abs(c)) for a, b, c in constraints
+                a * weight + b * alpha <= c + (upper_tol if kind == 1 else lower_tol)
+                for a, b, c, kind in constraints
             )
-            if feasible and (best is None or weight > best):
-                best = weight
-                best_alpha = alpha
+            if feasible:
+                clamped_w = 0.0 if -lower_tol <= weight < 0.0 else weight
+                if best is None or clamped_w > best:
+                    best = clamped_w
+                    best_alpha = alpha
     check_w = best if (best is not None and best > 0.0) else 1.0
     check_t = (
         tuple(best * t + best_alpha * v for t, v in zip(unit, n))
@@ -894,7 +902,7 @@ def max_supported_weight_n(
         else unit
     )
     residual = _norm(_sub(columns_times(columns, check_t), (0.0, 0.0, check_w)))
-    res_tol = max(RESIDUAL_TOLERANCE_N, 1e-11 * check_w)
+    res_tol = max(RESIDUAL_TOLERANCE_N * min(1.0, check_w), 1e-11 * check_w)
     if (
         not all(math.isfinite(t) for t in check_t)
         or not math.isfinite(residual)

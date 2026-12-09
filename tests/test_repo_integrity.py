@@ -3535,21 +3535,37 @@ def test_r24_unicode_case_closure_cart_key_equations_wiring_html_and_anchors(
     for filler in ("\u115f", "\u1160", "\u3164", "\uffa0"):
         assert bs.normalize_unicode_text(f"12{filler}V") == "12V", hex(ord(filler))
 
-    asym_u: list[int] = []
-    asym_l: list[int] = []
+    # Exhaustive 0..0x10FFFF idempotence + strict case-closure sweep (including multi-char upper/casefold
+    # like ß/ẞ, ﬁ/ﬀ, İ) with ONLY visually-divergent UTS #39 Greek pairs (Ν/ν, Υ/υ, Σ/ς/σ, \u0345) exempted.
+    divergent_greek_bases = {"\u039d", "\u03bd", "\u03a5", "\u03c5", "\u03a3", "\u03c2", "\u03c3", "\u0345"}
+    idem_fail: list[int] = []
+    asym_compact: list[int] = []
+    asym_slug: list[int] = []
     for cp in range(0x110000):
         if 0xD800 <= cp <= 0xDFFF:
             continue
         ch = chr(cp)
-        if unicodedata.category(ch) == "Mn":
-            continue
         norm_ch = bs.normalize_unicode_text(ch)
-        if len(ch.upper()) == 1 and norm_ch.upper() != bs.normalize_unicode_text(ch.upper()).upper():
-            asym_u.append(cp)
-        if len(ch.lower()) == 1 and norm_ch.lower() != bs.normalize_unicode_text(ch.lower()).lower():
-            asym_l.append(cp)
-    assert asym_u == [], [hex(cp) for cp in asym_u[:10]]
-    assert asym_l == [], [hex(cp) for cp in asym_l[:10]]
+        if bs.normalize_unicode_text(norm_ch) != norm_ch:
+            idem_fail.append(cp)
+        cat = unicodedata.category(ch)
+        if cat in {"Cn", "Mn", "Mc", "Me", "Cf"}:
+            continue
+        u, lo, cf = ch.upper(), ch.lower(), ch.casefold()
+        if u == ch and lo == ch and cf == ch:
+            continue
+        nfkd = unicodedata.normalize("NFKD", ch)
+        if any(c in divergent_greek_bases for c in nfkd):
+            continue
+        c_forms = {bs.compact(ch), bs.compact(u), bs.compact(lo), bs.compact(cf)}
+        s_forms = {bs.slug_key(ch), bs.slug_key(u), bs.slug_key(lo), bs.slug_key(cf)}
+        if len(c_forms) > 1:
+            asym_compact.append(cp)
+        if len(s_forms) > 1 or bs.compact(ch).lower() != bs.slug_key(ch):
+            asym_slug.append(cp)
+    assert idem_fail == [], [hex(cp) for cp in idem_fail[:10]]
+    assert asym_compact == [], [hex(cp) for cp in asym_compact[:10]]
+    assert asym_slug == [], [hex(cp) for cp in asym_slug[:10]]
 
     # CARBON-1 & OPUS-3 high_risk_labels across lowercase Cyrillic/Greek, Lisu, small-caps, Cherokee.
     for item_txt, pn_txt, expected in (
@@ -3781,4 +3797,178 @@ def test_r24_unicode_case_closure_cart_key_equations_wiring_html_and_anchors(
             ), (rel_file, line_no, old_tok, exp_msg, rep_m.errors)
         finally:
             target.write_text(orig, encoding="utf-8")
+
+
+def test_r25_unicode_cn_zs_sharp_s_cart_key_srcset_equations_and_playbook(
+    tmp_path: Path,
+) -> None:
+    # 1. NEON-R24-5, OPUS-1, OPUS-4, CARBON-6, NEON-R24-9: UTS #39 Greek skeletons, sharp S, Cn & Zs kills.
+    assert bs.normalize_unicode_text("\u039d\u03a5\u03bd\u03c5") == "NYvu"
+    assert bs.normalize_unicode_text("\u039do DC") == "No DC"
+    assert bs.normalize_unicode_text("12\u039d torque") == "12N torque"
+    assert bs.normalize_unicode_text("PD DECO\u03a5 / \u039dO DATA / T\u03a5PE B") == "PD DECOY / NO DATA / TYPE B"
+    assert bs.normalize_unicode_text("PD DEC\u0555Y") == "PD DECOY"
+    assert bs.normalize_unicode_text("\u03a3") == "\u03a3"
+    assert bs.normalize_unicode_text("\u03f9\u03f2\u03c2") == "Ccc"
+    assert bs.normalize_unicode_text("\u00df") == "ss"
+    assert bs.normalize_unicode_text("\u1e9e") == "SS"
+    assert bs.compact("ST\u00df3215") == bs.compact("ST\u1e9e3215") == "STSS3215"
+    assert bs.slug_key("\u00df") == bs.slug_key("\u1e9e") == "ss"
+    assert bs.high_risk_labels("ST\u00df3215") == bs.high_risk_labels("ST\u1e9e3215") == ()
+    assert bs.high_risk_labels("\u00dfT3215") == bs.high_risk_labels("\u1e9eT3215") == ("STS3215",)
+
+    # Direct mutation-killing tests for unassigned Cn default-ignorable stripping & Zs space mapping.
+    for cn_cp in ("\u2065", "\ufff0", "\ufff8", "\U000e0000", "\U000e0080", "\U000e0fff"):
+        assert bs.normalize_unicode_text(f"12{cn_cp}V") == "12V", hex(ord(cn_cp))
+        assert bs.normalize_unicode_text(f"C0{cn_cp}47") == "C047", hex(ord(cn_cp))
+    norm_ogham = bs.normalize_unicode_text("12\u1680V")
+    assert norm_ogham == "12 V" and "\u1680" not in norm_ogham and ord(norm_ogham[2]) == 0x20
+
+    # 2. NEON-R24-1 & CARBON-4: order_planner.cart_key & _part_key variant/voltage/ratio separation & Unicode.
+    def _mk(pn: str, item: str, cat: str = "actuators", build: str = "so-101") -> bs.BomRow:
+        return bs.BomRow(
+            build, "bom.csv", 2, "X", cat, item, pn,
+            Decimal(2), Decimal("20.00"), Decimal("40.00"), "V", "", 5, "not_ordered", (), "",
+        )
+
+    assert op.cart_key(_mk("STS3215-7.4V-C001", "Feetech servo")) == "STS3215-C001"
+    assert op.cart_key(_mk("STS3215-12V-C047", "Feetech servo")) == "STS3215-C047"
+    assert op.cart_key(_mk("STS3215-7.4V-C001", "Feetech servo")) != op.cart_key(
+        _mk("STS3215-12V-C047", "Feetech servo")
+    )
+    assert op.cart_key(_mk("STS3215 (7.4V, C001)", "Feetech servo")) == "STS3215-C001"
+    assert op.cart_key(_mk("STS3215 (C001)", "Feetech Servo 7.4V")) == "STS3215-C001"
+    assert op.cart_key(_mk("STS3215_C001", "Feetech Servo 7.4V")) == "STS3215-C001"
+    assert op.cart_key(_mk("STS3215", "Feetech STS3215 7.4V (1/191 C044)")) == "STS3215-C044"
+    assert op.cart_key(_mk("STS3215", "Feetech STS3215 7.4V (1/345 C001)")) == "STS3215-C001"
+    assert op.cart_key(_mk("STS3215", "Feetech STS3215-C001 7.4V (NOT C047)")) == "STS3215-C001"
+    assert op.cart_key(_mk("STS3215 (Seeed 101090141)", "Feetech servo")) == "STS3215-C044"
+    assert op.cart_key(_mk("STS3215 (Seeed 101090142)", "Feetech servo")) == "STS3215-C046"
+    assert op.cart_key(_mk("STS3215-7.4V", "Feetech servo")) == "STS3215@7.4V"
+    assert op.cart_key(_mk("STS3215-12V", "Feetech servo")) == "STS3215@12V"
+    assert op.cart_key(_mk("STS3215 1/345 7.4V", "Feetech servo")) != op.cart_key(
+        _mk("STS3215 1/191 7.4V", "Feetech servo")
+    )
+    assert op.cart_key(_mk("\u039dEMA17-42", "stepper", cat="hardware")) == op.cart_key(
+        _mk("NEMA17-42", "stepper", cat="hardware")
+    )
+    assert op._part_key("WS-25514 \uff08Rev A\uff09") == "WS25514"
+
+    # 3. CARBON-3: _parse_srcset_urls preserves candidates after descriptor-less data: URIs.
+    assert vr._parse_srcset_urls(
+        "data:image/gif;base64,R0lGODlhAQABAAAAACw=, https://cdn.example.com/evil.png 2x"
+    ) == ["data:image/gif;base64,R0lGODlhAQABAAAAACw=", "https://cdn.example.com/evil.png"]
+    assert vr._parse_srcset_urls(
+        "data:image/gif;base64,R0lGODlhAQABAAAAACw=, missing.png 2x"
+    ) == ["data:image/gif;base64,R0lGODlhAQABAAAAACw=", "missing.png"]
+    assert vr._parse_srcset_urls(
+        "data:image/png;base64,AAAA,https://cdn.example.com/evil.png 2x"
+    ) == ["data:image/png;base64,AAAA", "https://cdn.example.com/evil.png"]
+
+    # End-to-end HTML check for descriptor-less data: srcset leak & missing local asset.
+    for tag, srcset_val in (
+        ("remote", "data:image/gif;base64,R0lGODlhAQABAAAAACw=, https://cdn.example.com/evil.png 2x"),
+        ("missing", "data:image/gif;base64,R0lGODlhAQABAAAAACw=, missing.png 2x"),
+    ):
+        html_root = tmp_path / f"srcset_{tag}"
+        write(html_root, "docs/page.html", f'<img srcset="{srcset_val}" alt="x">\n')
+        rep_h = vr.validate(html_root, allow_empty_builds=True, strict=True)
+        assert rep_h.status("html") == "FAIL", (tag, rep_h.errors)
+
+    # 4. CARBON-7: _canonicalize_equation_line handles three-quarter(s) and per cent accurately.
+    assert "75% of $86.92 = $65.19" in vr._canonicalize_equation_line(
+        "three-quarter of $86.92 = $65.19"
+    )
+    assert "75% of $86.92 = $65.19" in vr._canonicalize_equation_line(
+        "three-quarters of $86.92 = $65.19"
+    )
+    assert "50% of $86.92 = $43.46" in vr._canonicalize_equation_line(
+        "50 per cent of $86.92 = $43.46"
+    )
+
+    # 5. Full clone checks: NEON-R24-1 cross-BOM price conflict, NEON-R24-7 Unicode doc bypass,
+    #    CARBON-7 equation checks, and OPUS-6 SIM_FIRST_PLAYBOOK reconciliation.
+    clone = tmp_path / "repo_r25"
+    shutil.copytree(
+        ROOT,
+        clone,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"),
+        copy_function=shutil.copy,
+    )
+    for dirpath, dirnames, filenames in os.walk(clone):
+        dp = Path(dirpath)
+        dp.chmod(dp.stat().st_mode | 0o700)
+        for fname in filenames:
+            fp = dp / fname
+            fp.chmod(fp.stat().st_mode | 0o200)
+        for dname in dirnames:
+            sub = dp / dname
+            sub.chmod(sub.stat().st_mode | 0o700)
+    assert vr.validate(clone, strict=True).ok
+
+    # NEON-R24-1 end-to-end: separated parenthetical C001 on XLE-03 triggers cross-BOM price conflict.
+    xle_bom = clone / "builds/xlerobot/bom.csv"
+    orig_xle = xle_bom.read_text(encoding="utf-8")
+    try:
+        mut_xle = orig_xle.replace(
+            ",STS3215-C001,3,20.00,60.00,",
+            ",STS3215 (7.4V C001),3,25.00,75.00,",
+            1,
+        )
+        assert mut_xle != orig_xle
+        xle_bom.write_text(mut_xle, encoding="utf-8")
+        rep_p = vr.validate(clone, strict=True)
+        assert any(
+            i.check == "price" and "cross-BOM unit_usd conflict on STS3215-C001" in i.message
+            for i in rep_p.errors
+        ), rep_p.errors
+    finally:
+        xle_bom.write_text(orig_xle, encoding="utf-8")
+
+    # NEON-R24-7 & CARBON-7 end-to-end doc scans on README.md.
+    readme_p = clone / "README.md"
+    orig_readme = readme_p.read_text(encoding="utf-8")
+    try:
+        for bad_line, exp_needle in (
+            ("50\u200b% of $86.92 = $86.92", "derived equation"),
+            ("50 \u0440ercent of $86.92 = $86.92", "derived equation"),
+            ("50 per cent of $86.92 = $86.92", "derived equation"),
+            ("three-quarters of $86.92 = $86.92", "derived equation"),
+            ("Total: **\uff04999.99**", "unreconciled cost figure"),
+            ("Total cost is \uff04999.99 today.", "unreconciled cost figure"),
+        ):
+            readme_p.write_text(orig_readme + "\n" + bad_line + "\n", encoding="utf-8")
+            rep_d = vr.validate(clone, strict=True)
+            assert not rep_d.ok and any(
+                i.check == "sync" and exp_needle in i.message for i in rep_d.errors
+            ), (bad_line, rep_d.errors)
+        # Valid three-quarter arithmetic must NOT trigger a false derived-equation error.
+        readme_p.write_text(
+            orig_readme + "\nthree-quarter of $86.92 = $65.19\n", encoding="utf-8"
+        )
+        rep_ok34 = vr.validate(clone, strict=True)
+        assert not any("derived equation" in i.message for i in rep_ok34.errors), rep_ok34.errors
+    finally:
+        readme_p.write_text(orig_readme, encoding="utf-8")
+
+    # OPUS-6: study/SIM_FIRST_PLAYBOOK.md MAD Components $729.60 figures fail closed on drift.
+    pb_path = clone / "study/SIM_FIRST_PLAYBOOK.md"
+    orig_pb = pb_path.read_text(encoding="utf-8")
+    try:
+        for old_snip, new_snip in (
+            ("paying **`$729.60`**", "paying **`$739.60`**"),
+            ("Before releasing the `$729.60` MAD motor order", "Before releasing the `$739.60` MAD motor order"),
+            ("before un-holding `$729.60` MAD motor order", "before un-holding `$739.60` MAD motor order"),
+        ):
+            assert old_snip in orig_pb
+            pb_path.write_text(orig_pb.replace(old_snip, new_snip, 1), encoding="utf-8")
+            rep_pb = vr.validate(clone, strict=True)
+            assert not rep_pb.ok and any(
+                i.check == "sync"
+                and i.path == "study/SIM_FIRST_PLAYBOOK.md"
+                and "MAD Components" in i.message
+                for i in rep_pb.errors
+            ), (old_snip, rep_pb.errors)
+    finally:
+        pb_path.write_text(orig_pb, encoding="utf-8")
 

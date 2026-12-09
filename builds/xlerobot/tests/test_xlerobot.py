@@ -1338,10 +1338,10 @@ def test_r22_azimuth_reduction_type_guards_per_branch_avg_asdict_json_and_subnor
 def test_r23_bytearray_power_report_finiteness_and_mutant_kills() -> None:
     import dataclasses
 
-    # NEON-6: reject bytearray and memoryview across all 5 sequence validators.
+    # NEON-6 & NEON-R24-8: reject bytearray, memoryview, and range across all 5 sequence validators.
     sat = saturate_wheel_speeds(ChassisTwist(0.5, 0.0, 0.0))
     rep = estimate_power_budget("chore_teleop")
-    for raw_buf in (bytearray([1, 2, 3]), memoryview(b"\x01\x02\x03")):
+    for raw_buf in (bytearray([1, 2, 3]), memoryview(b"\x01\x02\x03"), range(3)):
         with pytest.raises(TypeError):
             forward_kinematics(raw_buf)  # type: ignore[arg-type]
         with pytest.raises(TypeError):

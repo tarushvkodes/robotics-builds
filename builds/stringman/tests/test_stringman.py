@@ -1426,3 +1426,38 @@ def test_r24_statics_force_scale_tolerance_zero_clamp_and_buffer_guards() -> Non
         with pytest.raises(TypeError):
             rc.power_line_budget(5.0, loads_w=bad_loads)  # type: ignore[arg-type]
 
+
+def test_r25_max_supported_weight_scale_invariance_and_tol_mutant_kills() -> None:
+    room = rc.RoomSpec(3.0, 3.0, 2.5)
+    exits = rc.line_exits(room)
+    sq = ((0.0, 0.0, 2.0), (4.0, 0.0, 2.0), (4.0, 4.0, 2.0), (0.0, 4.0, 2.0))
+
+    # NEON-R24-4: max_supported_weight_n uses force-scale-invariant tolerances consistent with solve_statics.
+    for pt, min_t, tlim in (
+        ((0.5, 0.5, 1.25), 8e-11, 1e-10),
+        ((0.01, 0.01, 2.35), 8e-11, 1e-10),
+        ((0.1, 0.1, 2.35), 9.9e-9, 1e-8),
+        ((0.1, 0.1, 2.35), 9.9e-11, 1e-10),
+    ):
+        assert rc.max_supported_weight_n(pt, exits, min_t, tlim) is None
+
+    # Exact linear scale invariance across 1e-10, 1.0, and 1e6 force scales, plus solve_statics agreement.
+    w_unit = rc.max_supported_weight_n((1.5, 1.5, 1.25), exits, 0.1, 1.0)
+    assert w_unit is not None and w_unit > 0.0
+    for scale in (1e-10, 1e-6, 1e4):
+        w_s = rc.max_supported_weight_n((1.5, 1.5, 1.25), exits, 0.1 * scale, 1.0 * scale)
+        assert w_s is not None and w_s == pytest.approx(w_unit * scale, rel=1e-9)
+        sol_s = rc.solve_statics((1.5, 1.5, 1.25), exits, w_s, 0.1 * scale, 1.0 * scale)
+        assert sol_s.feasible, (scale, w_s, sol_s)
+        assert max(sol_s.tensions_n) <= 1.0 * scale * (1.0 + 1e-8)
+        assert min(sol_s.tensions_n) >= 0.1 * scale * (1.0 - 1e-8)
+
+    # NEON-R24-9 (kills M11_room_calc_statics_limit_tol): small-force limit_tol scales with min(1.0, force_scale).
+    sol_small_over = rc.solve_statics((0.5, 0.5, 1.25), exits, 4e-10, 8e-11, 1e-10)
+    assert sol_small_over.status == rc.STATUS_OVER_LIMIT
+
+    # NEON-R24-9 (kills M11b_room_calc_interval_tol): interval_tol scales with force_scale at large boundary forces.
+    sol_big_boundary = rc.solve_statics((0.0, 0.7, 1.1), sq, 1e6, 0.0, 1e7)
+    assert sol_big_boundary.status == rc.STATUS_OK
+    assert min(sol_big_boundary.tensions_n) >= 0.0
+

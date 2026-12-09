@@ -303,7 +303,7 @@ class SaturationResult:
     def __post_init__(self) -> None:
         for field_name in ("wheel_rad_s", "raw_wheel_rad_s"):
             raw_seq = getattr(self, field_name)
-            if isinstance(raw_seq, (str, bytes, bytearray, memoryview)) or not isinstance(
+            if isinstance(raw_seq, (str, bytes, bytearray, memoryview, range)) or not isinstance(
                 raw_seq, Sequence
             ):
                 raise TypeError(f"{field_name} must be a 3-element sequence of finite speeds.")
@@ -388,7 +388,7 @@ class OmniBaseGeometry:
                 f"max_wheel_rad_s={_safe_repr(self.max_wheel_rad_s)} rad/s exceeds maximum supported "
                 f"limit {_MAX_SUPPORTED_WHEEL_RAD_S:.1f} rad/s."
             )
-        if isinstance(self.wheel_azimuths_rad, (str, bytes, bytearray, memoryview)) or not isinstance(
+        if isinstance(self.wheel_azimuths_rad, (str, bytes, bytearray, memoryview, range)) or not isinstance(
             self.wheel_azimuths_rad, Sequence
         ):
             raise TypeError("wheel_azimuths_rad must be a 3-element sequence of finite angles.")
@@ -438,7 +438,7 @@ class OmniBaseGeometry:
         max_wheel_rpm: float = DEFAULT_MAX_WHEEL_RPM,
     ) -> OmniBaseGeometry:
         """Construct an OmniBaseGeometry using degree azimuths and RPM limits."""
-        if isinstance(wheel_azimuths_deg, (str, bytes, bytearray, memoryview)) or not isinstance(
+        if isinstance(wheel_azimuths_deg, (str, bytes, bytearray, memoryview, range)) or not isinstance(
             wheel_azimuths_deg, Sequence
         ):
             raise TypeError("wheel_azimuths_deg must be a 3-element sequence of finite angles.")
@@ -611,7 +611,7 @@ def forward_kinematics(
     geometry: OmniBaseGeometry | None = None,
 ) -> ChassisTwist:
     """Compute chassis twist (vx, vy, omega) from 3 wheel angular velocities (rad/s)."""
-    if isinstance(wheel_rad_s, (str, bytes, bytearray, memoryview)) or not isinstance(
+    if isinstance(wheel_rad_s, (str, bytes, bytearray, memoryview, range)) or not isinstance(
         wheel_rad_s, Sequence
     ):
         raise TypeError("wheel_rad_s must be a 3-element sequence of finite wheel speeds.")
@@ -1045,7 +1045,7 @@ class PowerBudgetReport:
             "estimated_runtime_minutes",
         ):
             object.__setattr__(self, field_name, _require_finite(field_name, getattr(self, field_name)))
-        if isinstance(self.warnings, (str, bytes, bytearray, memoryview)) or not isinstance(
+        if isinstance(self.warnings, (str, bytes, bytearray, memoryview, range)) or not isinstance(
             self.warnings, Sequence
         ):
             raise TypeError(f"warnings must be a sequence of strings (got {_safe_repr(self.warnings)}).")

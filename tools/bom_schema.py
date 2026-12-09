@@ -125,16 +125,15 @@ _UNICODE_CONFUSABLE_TRANS = str.maketrans(
         "\u04af": "y",
         "\u0423": "Y",
         "\u0443": "y",
-        # Greek Latin-lookalike homoglyphs (strictly case-closed)
+        # Greek Latin-lookalike homoglyphs (UTS #39 visual skeletons; bicameral pairs
+        # Ν/ν -> N/v, Υ/υ -> Y/u, Σ/ς -> unmapped/c diverge visually by case)
         "\u0391": "A",
         "\u03b1": "a",
         "\u0392": "B",
         "\u03b2": "b",
         "\u03f9": "C",
         "\u03f2": "c",
-        "\u03a3": "C",
         "\u03c2": "c",
-        "\u03c3": "c",
         "\u0395": "E",
         "\u03b5": "e",
         "\u0397": "H",
@@ -147,20 +146,26 @@ _UNICODE_CONFUSABLE_TRANS = str.maketrans(
         "\u03bc": "m",
         "\u03fa": "M",
         "\u03fb": "m",
+        "\u039d": "N",
+        "\u03bd": "v",
         "\u039f": "O",
         "\u03bf": "o",
         "\u03a1": "P",
         "\u03c1": "p",
         "\u03a4": "T",
         "\u03c4": "t",
-        "\u03a5": "U",
+        "\u03a5": "Y",
         "\u03c5": "u",
-        "\u039d": "V",
-        "\u03bd": "v",
         "\u03a7": "X",
         "\u03c7": "x",
         "\u0396": "Z",
         "\u03b6": "z",
+        # Armenian Latin-lookalike homoglyphs (strictly case-closed)
+        "\u0555": "O",
+        "\u0585": "o",
+        # Latin sharp S (case-closed with casefold/upper -> SS/ss)
+        "\u00df": "ss",
+        "\u1e9e": "SS",
         # Latin extensions, Coptic, math lookalikes, and small capitals (strictly case-closed)
         "\u0131": "i",
         "\ua7ac": "G",
@@ -581,11 +586,11 @@ def has_excessive_url_encoding(url: str, max_passes: int = 8) -> bool:
 
 def compact(text: str) -> str:
     """Uppercase canonical ASCII letters and digits only: 'DM-H6215 motor' -> 'DMH6215MOTOR'."""
-    return re.sub(r"[^A-Z0-9]", "", normalize_unicode_text(text).upper())
+    return re.sub(r"[^A-Z0-9]", "", normalize_unicode_text(text).casefold().upper())
 
 
 def slug_key(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", normalize_unicode_text(text).lower())
+    return re.sub(r"[^a-z0-9]", "", normalize_unicode_text(text).casefold())
 
 
 def high_risk_labels(*texts: str) -> tuple[str, ...]:

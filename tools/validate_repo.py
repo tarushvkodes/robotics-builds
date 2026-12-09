@@ -532,8 +532,16 @@ def _parse_srcset_urls(raw: str) -> list[str]:
             if comma == -1:
                 end = n
             else:
-                ws = re.search(r"\s", raw[comma + 1 :])
-                end = (comma + 1 + ws.start()) if ws else n
+                is_base64 = ";base64" in raw[pos:comma].lower()
+                tail = raw[comma + 1 :]
+                if is_base64:
+                    sep_m = re.search(r"[\s,]", tail)
+                else:
+                    sep_m = re.search(
+                        r"\s|,(?=\s|$|(?:https?:|//|/|\.\.?/|[A-Za-z0-9_-]+\.[A-Za-z0-9]+))",
+                        tail,
+                    )
+                end = (comma + 1 + sep_m.start()) if sep_m else n
             urls.append(raw[pos:end].rstrip(","))
             pos = end
         else:
@@ -550,19 +558,23 @@ def _parse_srcset_urls(raw: str) -> list[str]:
 
 
 _EQ_SPACE_PCT_RE = re.compile(r"\s*%")
-_EQ_PERCENT_WORD_RE = re.compile(r"\bpercent\b", re.IGNORECASE)
-_EQ_HALF_OF_RE = re.compile(r"\bhalf\s+of\b", re.IGNORECASE)
-_EQ_QUARTER_OF_RE = re.compile(r"\bquarter\s+of\b", re.IGNORECASE)
+_EQ_PERCENT_WORD_RE = re.compile(r"\bper\s*cent\b", re.IGNORECASE)
+_EQ_THREE_QUARTERS_OF_RE = re.compile(r"(?<![A-Za-z0-9-])three[-\s]+quarters?\s+of\b", re.IGNORECASE)
+_EQ_TWO_QUARTERS_OF_RE = re.compile(r"(?<![A-Za-z0-9-])two[-\s]+quarters?\s+of\b", re.IGNORECASE)
+_EQ_HALF_OF_RE = re.compile(r"(?<![A-Za-z0-9-])(?:(?:one|a)[-\s]+)?half\s+of\b", re.IGNORECASE)
+_EQ_QUARTER_OF_RE = re.compile(r"(?<![A-Za-z0-9-])(?:(?:one|a)[-\s]+)?quarters?\s+of\b", re.IGNORECASE)
 
 
 def _canonicalize_equation_line(line: str) -> str:
-    """Normalize NFKC, spacing before '%', 'percent', 'half of', and 'quarter of' before equation matching."""
-    canon = unicodedata.normalize("NFKC", line)
+    """Normalize Unicode/NFKC, '%', 'per cent', 'half of', and 'quarter(s) of' before doc/equation scanning."""
+    canon = bs.normalize_unicode_text(unicodedata.normalize("NFKC", line))
     if "$" not in canon:
         return canon
     canon = _EQ_SPACE_PCT_RE.sub("%", canon)
     canon = _EQ_PERCENT_WORD_RE.sub("%", canon)
     canon = _EQ_SPACE_PCT_RE.sub("%", canon)
+    canon = _EQ_THREE_QUARTERS_OF_RE.sub("75% of", canon)
+    canon = _EQ_TWO_QUARTERS_OF_RE.sub("50% of", canon)
     canon = _EQ_HALF_OF_RE.sub("50% of", canon)
     canon = _EQ_QUARTER_OF_RE.sub("25% of", canon)
     return canon
@@ -2931,6 +2943,8 @@ class Validator:
 
         portfolio_rel = "study/TOTAL_KINEMATICS_PORTFOLIO.md"
         _register_doc(portfolio_rel)
+        playbook_rel = "study/SIM_FIRST_PLAYBOOK.md"
+        _register_doc(playbook_rel)
         if so101 is not None:
             anchors.append(
                 (
@@ -3839,18 +3853,24 @@ class Validator:
                         f"from cross-document consensus {tuple(str(v) for v in mad_consensus)}",
                     )
             expected_mad_net = mad_consensus[3]
-            if pf_doc_text is not None:
-                mad_mention_re = re.compile(
-                    r"(?:MAD\s+`?\$([0-9,]+\.\d{2})`?\s+motor|`?\$([0-9,]+\.\d{2})`?\s+(?:MAD\b|`dog1`\s+motor))"
-                )
-                for m_line_no, m_line in enumerate(pf_doc_text.splitlines(), start=1):
-                    for mm in mad_mention_re.finditer(m_line):
+            mad_mention_re = re.compile(
+                r"(?:MAD\s+`?\$([0-9,]+\.\d{2})`?\s+motor|"
+                r"(?:\*\*)?`?\$([0-9,]+\.\d{2})`?(?:\*\*)?\s+"
+                r"(?:for\s+(?:the\s+)?\d+\s+)?(?:MAD\b|`dog1`\s+motor))"
+            )
+            for scan_rel in (portfolio_rel, playbook_rel):
+                scan_text = doc_texts.get(scan_rel)
+                if scan_text is None:
+                    continue
+                for m_line_no, m_line in enumerate(scan_text.splitlines(), start=1):
+                    canon_m_line = bs.normalize_unicode_text(unicodedata.normalize("NFKC", m_line))
+                    for mm in mad_mention_re.finditer(canon_m_line):
                         raw_m = mm.group(1) or mm.group(2)
                         parsed_m = bs.parse_decimal(raw_m.replace(",", ""))
                         if parsed_m is None or bs.to_money(parsed_m) != expected_mad_net:
                             self.error(
                                 "sync",
-                                portfolio_rel,
+                                scan_rel,
                                 m_line_no,
                                 f"MAD Components motor figure ${raw_m} drifts from consensus "
                                 f"{bs.usd(expected_mad_net)}",
@@ -3906,13 +3926,13 @@ class Validator:
             r"(?<![0-9~≈*`])(?:\*\*|`){0,2}\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}\s*\(([^)\n]+)\)"
         )
         pct_of_clause_re = re.compile(
-            r"(?:\*\*|`){0,2}(\d+(?:\.\d+)?)%(?:`|\*\*){0,2}\s+of\s+"
+            r"(?<![A-Za-z0-9-])(?:\*\*|`){0,2}(\d+(?:\.\d+)?)%(?:`|\*\*){0,2}\s+of\s+"
             r"(?:(?:the|our|its|a|an|full|total|whole|entire)\s+){0,3}"
             r"(?:\*\*|`){0,2}\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}(?!\s*=)",
             re.IGNORECASE,
         )
         pct_of_eq_re = re.compile(
-            r"(?:\*\*|`){0,2}(\d+(?:\.\d+)?)%(?:`|\*\*){0,2}\s+of\s+"
+            r"(?<![A-Za-z0-9-])(?:\*\*|`){0,2}(\d+(?:\.\d+)?)%(?:`|\*\*){0,2}\s+of\s+"
             r"(?:(?:the|our|its|a|an|full|total|whole|entire)\s+){0,3}"
             r"(?:\*\*|`){0,2}\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}\s*=\s*"
             r"(?:\*\*|`){0,2}\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}",
@@ -4005,19 +4025,19 @@ class Validator:
                     for m in whole_usd_re.finditer(eq_probe_line):
                         if m.group(1) not in suspects:
                             suspects.append(m.group(1))
-                for span_m in bold_span_re.finditer(line):
+                for span_m in bold_span_re.finditer(canon_line):
                     for m in exact_usd_re.finditer(span_m.group(1)):
                         if m.group(1) not in suspects:
                             suspects.append(m.group(1))
-                if total_line_re.search(line) or compare_ref_line_re.search(line):
-                    for m in exact_usd_re.finditer(line):
+                if total_line_re.search(canon_line) or compare_ref_line_re.search(canon_line):
+                    for m in exact_usd_re.finditer(canon_line):
                         if m.group(1) not in suspects:
                             suspects.append(m.group(1))
-                    for m in whole_usd_re.finditer(line):
+                    for m in whole_usd_re.finditer(canon_line):
                         if m.group(1) not in suspects:
                             suspects.append(m.group(1))
-                elif key_part_line_re.search(line):
-                    for m in exact_usd_re.finditer(line):
+                elif key_part_line_re.search(canon_line):
+                    for m in exact_usd_re.finditer(canon_line):
                         if m.group(1) not in suspects:
                             suspects.append(m.group(1))
                 for raw_amt in suspects:

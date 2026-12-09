@@ -1092,10 +1092,16 @@ class _FrozenMapping(Mapping[Any, Any]):
 
     __slots__ = ("_data",)
 
-    def __init__(self, items: Any = (), /, **kwargs: Any) -> None:
+    def __init__(self, items: Mapping[Any, Any] | None = None, /) -> None:
         if hasattr(self, "_data"):
             raise AttributeError("_FrozenMapping is immutable")
-        object.__setattr__(self, "_data", MappingProxyType(dict(items, **kwargs)))
+        if items is None:
+            data: dict[Any, Any] = {}
+        elif isinstance(items, Mapping):
+            data = dict(items)
+        else:
+            raise TypeError(f"_FrozenMapping requires a Mapping, got {_safe_repr(items)}")
+        object.__setattr__(self, "_data", MappingProxyType(data))
 
     def __getitem__(self, key: Any) -> Any:
         return self._data[key]
@@ -1129,14 +1135,14 @@ class _FrozenMapping(Mapping[Any, Any]):
         raise AttributeError("_FrozenMapping is immutable")
 
     def __reduce_ex__(self, protocol: Any) -> tuple[Any, ...]:
-        return (_FrozenMapping, (tuple(self._data.items()),))
+        return (_FrozenMapping, (dict(self._data),))
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (_FrozenMapping, (tuple(self._data.items()),))
+        return (_FrozenMapping, (dict(self._data),))
 
     def __deepcopy__(self, memo: dict[int, Any]) -> _FrozenMapping:
         return _FrozenMapping(
-            (copy.deepcopy(k, memo), copy.deepcopy(v, memo)) for k, v in self._data.items()
+            {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in self._data.items()}
         )
 
 
@@ -1669,6 +1675,275 @@ def _unconstrained_load_share(
     return [lam0 + lam1 * x + lam2 * y for x, y in zip(xs, ys)]
 
 
+def _solve_load_share_qp_dual_newton(
+    xs: Sequence[float],
+    ys: Sequence[float],
+    weight_n: float,
+    max_r: float,
+    moment_tol: float,
+) -> list[float] | None:
+    """Exact minimum-norm QP solver for min 1/2 ||F||^2 s.t. sum(F)=W, sum(xF)=sum(yF)=0, F>=0.
+
+    Minimizes the smooth convex 3-variable dual Phi(lambda) = 1/2 sum max(0, a_i^T lambda)^2 - lambda_0
+    via damped semismooth Newton with Armijo backtracking and exact active-set polish.
+    By weak duality, Phi(lambda) >= -1/2 ||F*||^2 >= -0.5 for every feasible instance; dropping below
+    -0.5 - 1e-6 certifies infeasibility (CoM strictly outside the convex support polygon).
+    """
+    n = len(xs)
+    tx = [x / max_r for x in xs]
+    ty = [y / max_r for y in ys]
+
+    def _phi_and_grad(l0: float, l1: float, l2: float) -> tuple[float, tuple[float, float, float]]:
+        val = -l0
+        g0 = -1.0
+        g1 = 0.0
+        g2 = 0.0
+        for x, y in zip(tx, ty):
+            f = l0 + l1 * x + l2 * y
+            if f > 0.0:
+                val += 0.5 * f * f
+                g0 += f
+                g1 += f * x
+                g2 += f * y
+        return val, (g0, g1, g2)
+
+    h00 = float(n)
+    h01 = sum(tx)
+    h02 = sum(ty)
+    h11 = sum(x * x for x in tx)
+    h12 = sum(x * y for x, y in zip(tx, ty))
+    h22 = sum(y * y for y in ty)
+    l0, l1, l2 = _solve3(((h00, h01, h02), (h01, h11, h12), (h02, h12, h22)), (1.0, 0.0, 0.0))
+
+    for _ in range(250):
+        val, (g0, g1, g2) = _phi_and_grad(l0, l1, l2)
+        if val < -0.5 - 1e-6:
+            return None
+        gnorm = math.sqrt(g0 * g0 + g1 * g1 + g2 * g2)
+        if gnorm <= 1e-13:
+            break
+        s00 = s01 = s02 = s11 = s12 = s22 = 0.0
+        for x, y in zip(tx, ty):
+            if l0 + l1 * x + l2 * y > 0.0:
+                s00 += 1.0
+                s01 += x
+                s02 += y
+                s11 += x * x
+                s12 += x * y
+                s22 += y * y
+        step: tuple[float, float, float, float] | None = None
+        for mu in (0.0, 1e-12, 1e-9, 1e-6, 1e-3, 1.0):
+            try:
+                d0, d1, d2 = _solve3(
+                    ((s00 + mu, s01, s02), (s01, s11 + mu, s12), (s02, s12, s22 + mu)),
+                    (-g0, -g1, -g2),
+                )
+            except ValueError:
+                continue
+            dnorm = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+            slope = g0 * d0 + g1 * d1 + g2 * d2
+            if math.isfinite(slope) and dnorm > 0.0 and slope < -1e-18 * gnorm * dnorm:
+                step = (d0, d1, d2, slope)
+                break
+        if step is None:
+            d0, d1, d2 = -g0, -g1, -g2
+            slope = -(gnorm * gnorm)
+        else:
+            d0, d1, d2, slope = step
+        alpha = 1.0
+        accepted = False
+        for _ in range(60):
+            nl0, nl1, nl2 = l0 + alpha * d0, l1 + alpha * d1, l2 + alpha * d2
+            nval, _ = _phi_and_grad(nl0, nl1, nl2)
+            if math.isfinite(nval) and nval <= val + 1e-4 * alpha * slope:
+                l0, l1, l2 = nl0, nl1, nl2
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted or (abs(l0) + abs(l1) + abs(l2) > 1e12):
+            break
+
+    # Polish on the converged active set when it spans 2-D; otherwise evaluate dual primal directly.
+    active = [i for i, (x, y) in enumerate(zip(tx, ty)) if l0 + l1 * x + l2 * y > 0.0]
+    tol = 1e-9 * weight_n
+    if len(active) >= 3:
+        try:
+            sub_f = _unconstrained_load_share([xs[i] for i in active], [ys[i] for i in active], weight_n)
+        except ValueError:
+            sub_f = None
+        if sub_f is not None and min(sub_f) >= -tol:
+            clamped = [max(f, 0.0) for f in sub_f]
+            sf = sum(clamped)
+            mx = sum(xs[i] * f for i, f in zip(active, clamped))
+            my = sum(ys[i] * f for i, f in zip(active, clamped))
+            if abs(sf - weight_n) <= 1e-6 * weight_n and abs(mx) <= moment_tol and abs(my) <= moment_tol:
+                loads = [0.0] * n
+                for i, f in zip(active, clamped):
+                    loads[i] = f
+                return loads
+
+    loads = [max(0.0, l0 + l1 * x + l2 * y) * weight_n for x, y in zip(tx, ty)]
+    sf = sum(loads)
+    mx = sum(x * f for x, f in zip(xs, loads))
+    my = sum(y * f for y, f in zip(ys, loads))
+    if abs(sf - weight_n) <= 1e-6 * weight_n and abs(mx) <= moment_tol and abs(my) <= moment_tol:
+        return loads
+    return None
+
+
+def _solve_1d_edge_min_norm(
+    indices: Sequence[int],
+    coords: Sequence[float],
+    weight_n: float,
+    count: int,
+) -> list[float] | None:
+    """Exact minimum-norm non-negative load split along a collinear boundary edge through CoM (s=0)."""
+    m = len(indices)
+    if m == 0:
+        return None
+    max_s = max(abs(s) for s in coords)
+    if max_s == 0.0:
+        loads = [0.0] * count
+        each = weight_n / m
+        for i in indices:
+            loads[i] = each
+        return loads
+    ts = [s / max_s for s in coords]
+    # 2-variable dual: min 1/2 sum max(0, g0 + g1 * s_i)^2 - g0
+    a00 = float(m)
+    a01 = sum(ts)
+    a11 = sum(s * s for s in ts)
+    det = a00 * a11 - a01 * a01
+    if abs(det) <= 1e-18:
+        return None
+    g0 = a11 / det
+    g1 = -a01 / det
+    for _ in range(100):
+        val = -g0
+        r0 = -1.0
+        r1 = 0.0
+        h00 = h01 = h11 = 0.0
+        for s in ts:
+            f = g0 + g1 * s
+            if f > 0.0:
+                val += 0.5 * f * f
+                r0 += f
+                r1 += f * s
+                h00 += 1.0
+                h01 += s
+                h11 += s * s
+        if val < -0.5 - 1e-6:
+            return None
+        rnorm = math.hypot(r0, r1)
+        if rnorm <= 1e-13:
+            break
+        step_found = False
+        d0 = d1 = slope = 0.0
+        for mu in (0.0, 1e-12, 1e-8, 1e-4, 1.0):
+            det_h = (h00 + mu) * (h11 + mu) - h01 * h01
+            if abs(det_h) <= 1e-18:
+                continue
+            cand0 = (-(h11 + mu) * r0 + h01 * r1) / det_h
+            cand1 = (h01 * r0 - (h00 + mu) * r1) / det_h
+            sl = r0 * cand0 + r1 * cand1
+            if math.isfinite(sl) and sl < -1e-18 * rnorm * math.hypot(cand0, cand1):
+                d0, d1, slope = cand0, cand1, sl
+                step_found = True
+                break
+        if not step_found:
+            d0, d1 = -r0, -r1
+            slope = -(rnorm * rnorm)
+        alpha = 1.0
+        moved = False
+        for _ in range(50):
+            ng0, ng1 = g0 + alpha * d0, g1 + alpha * d1
+            nval = -ng0 + 0.5 * sum(max(0.0, ng0 + ng1 * s) ** 2 for s in ts)
+            if math.isfinite(nval) and nval <= val + 1e-4 * alpha * slope:
+                g0, g1 = ng0, ng1
+                moved = True
+                break
+            alpha *= 0.5
+        if not moved:
+            break
+    f_vals = [max(0.0, g0 + g1 * s) * weight_n for s in ts]
+    if abs(sum(f_vals) - weight_n) <= 1e-6 * weight_n and abs(sum(s * f for s, f in zip(ts, f_vals))) <= 1e-6 * weight_n:
+        loads = [0.0] * count
+        for i, f in zip(indices, f_vals):
+            loads[i] = f
+        return loads
+    return None
+
+
+def _boundary_load_share(
+    xs: Sequence[float],
+    ys: Sequence[float],
+    weight_n: float,
+    max_r: float,
+    moment_tol: float,
+) -> list[float] | None:
+    """Exact minimum-norm boundary-face fallback (CoM on a vertex or 2+/collinear edge)."""
+    count = len(xs)
+    best_norm_sq = math.inf
+    best_loads: list[float] | None = None
+    # Vertex fallback (handles single or coincident feet directly at the CoM).
+    at_com = [i for i in range(count) if math.hypot(xs[i], ys[i]) * weight_n <= moment_tol]
+    if at_com:
+        loads = [0.0] * count
+        each = weight_n / len(at_com)
+        for i in at_com:
+            loads[i] = each
+        best_norm_sq = len(at_com) * each * each
+        best_loads = loads
+    # Edge fallback: check 2-foot segments AND any collinear multi-foot boundary edge passing through CoM.
+    seen_lines: set[tuple[int, ...]] = set()
+    for i, j in itertools.combinations(range(count), 2):
+        dx, dy = xs[j] - xs[i], ys[j] - ys[i]
+        d = math.hypot(dx, dy)
+        if d <= 1e-9 * max_r:
+            continue
+        ux, uy = dx / d, dy / d
+        # Perpendicular signed distance from CoM (0, 0) to line(i, j).
+        perp = abs(xs[i] * uy - ys[i] * ux)
+        if perp * weight_n > moment_tol:
+            continue
+        # Parameter t along segment from i to j where CoM projects.
+        t = -(xs[i] * dx + ys[i] * dy) / (d * d)
+        if not (-1e-9 <= t <= 1.0 + 1e-9):
+            continue
+        # Collect all feet lying on this same line through CoM.
+        on_line = tuple(
+            k for k in range(count) if abs(xs[k] * uy - ys[k] * ux) * weight_n <= moment_tol
+        )
+        if on_line in seen_lines:
+            continue
+        seen_lines.add(on_line)
+        if len(on_line) > 2:
+            coords = [xs[k] * ux + ys[k] * uy for k in on_line]
+            cand = _solve_1d_edge_min_norm(on_line, coords, weight_n, count)
+            if cand is not None:
+                mx = sum(x * f for x, f in zip(xs, cand))
+                my = sum(y * f for y, f in zip(ys, cand))
+                if abs(mx) <= moment_tol and abs(my) <= moment_tol:
+                    norm_sq = sum(f * f for f in cand)
+                    if norm_sq < best_norm_sq:
+                        best_norm_sq = norm_sq
+                        best_loads = cand
+            continue
+        t_c = max(0.0, min(1.0, t))
+        fi, fj = (1.0 - t_c) * weight_n, t_c * weight_n
+        mx = fi * xs[i] + fj * xs[j]
+        my = fi * ys[i] + fj * ys[j]
+        if abs(mx) <= moment_tol and abs(my) <= moment_tol:
+            norm_sq = fi * fi + fj * fj
+            if norm_sq < best_norm_sq:
+                best_norm_sq = norm_sq
+                loads = [0.0] * count
+                loads[i] = fi
+                loads[j] = fj
+                best_loads = loads
+    return best_loads
+
+
 def vertical_load_share(
     feet_xy: Sequence[Sequence[float]], com_xy: Sequence[float], weight_n: float
 ) -> list[float]:
@@ -1676,7 +1951,7 @@ def vertical_load_share(
 
     Solves sum(F) = W, zero moment about the CoM, and unilateral contact F_i >= 0
     (feet can push down on the ground but cannot pull with suction). Exact for three
-    feet; for four to six feet (statically indeterminate) it returns the unique
+    feet; for four or more feet (statically indeterminate) it returns the unique
     minimum-norm non-negative solution, an estimate since the true split depends on
     leg compliance. Raises ValueError if feet are collinear or if no non-negative
     static equilibrium exists (CoM outside the convex support polygon).
@@ -1712,84 +1987,15 @@ def vertical_load_share(
         return [max(f, 0.0) for f in f_all]
 
     # Unconstrained min-norm asked at least one foot to pull downward (F_i < 0).
-    # For unilateral contact (F_i >= 0), the unique min-norm solution lies on a
-    # face where one or more feet unload to 0 N. Enumerate active faces cleanly.
-    count = len(xs)
-    best_norm_sq = math.inf
-    best_loads: list[float] | None = None
+    # For unilateral contact (F_i >= 0), solve the strictly convex minimum-norm QP exactly.
     max_r = max(math.hypot(x, y) for x, y in zip(xs, ys)) or 1.0
     moment_tol = 1e-6 * w * max_r
 
-    if count <= 10:
-        for k in range(count - 1, 2, -1):
-            for active in itertools.combinations(range(count), k):
-                sub_x = [xs[i] for i in active]
-                sub_y = [ys[i] for i in active]
-                try:
-                    sub_f = _unconstrained_load_share(sub_x, sub_y, w)
-                except ValueError:
-                    continue
-                if min(sub_f) < -tol:
-                    continue
-                clamped = [max(f, 0.0) for f in sub_f]
-                mx = sum(x * f for x, f in zip(sub_x, clamped))
-                my = sum(y * f for y, f in zip(sub_y, clamped))
-                if abs(mx) > moment_tol or abs(my) > moment_tol:
-                    continue
-                norm_sq = sum(f * f for f in clamped)
-                if norm_sq < best_norm_sq:
-                    best_norm_sq = norm_sq
-                    loads = [0.0] * count
-                    for i, f in zip(active, clamped):
-                        loads[i] = f
-                    best_loads = loads
-        # Degenerate boundary faces: CoM directly on an edge (2 feet) or vertex (1 foot).
-        for i, j in itertools.combinations(range(count), 2):
-            dx, dy = xs[j] - xs[i], ys[j] - ys[i]
-            d2 = dx * dx + dy * dy
-            if d2 <= 1e-18:
-                continue
-            # Parameter t along segment from foot i to foot j where CoM (0, 0) projects.
-            t = -(xs[i] * dx + ys[i] * dy) / d2
-            if not (-1e-9 <= t <= 1.0 + 1e-9):
-                continue
-            t = max(0.0, min(1.0, t))
-            fi, fj = (1.0 - t) * w, t * w
-            mx = fi * xs[i] + fj * xs[j]
-            my = fi * ys[i] + fj * ys[j]
-            if abs(mx) <= moment_tol and abs(my) <= moment_tol:
-                norm_sq = fi * fi + fj * fj
-                if norm_sq < best_norm_sq:
-                    best_norm_sq = norm_sq
-                    loads = [0.0] * count
-                    loads[i] = fi
-                    loads[j] = fj
-                    best_loads = loads
-        for i in range(count):
-            if math.hypot(xs[i], ys[i]) * w <= moment_tol:
-                norm_sq = w * w
-                if norm_sq < best_norm_sq:
-                    best_norm_sq = norm_sq
-                    loads = [0.0] * count
-                    loads[i] = w
-                    best_loads = loads
-    else:
-        active_list = list(range(count))
-        while len(active_list) >= 3:
-            sub_x = [xs[i] for i in active_list]
-            sub_y = [ys[i] for i in active_list]
-            try:
-                sub_f = _unconstrained_load_share(sub_x, sub_y, w)
-            except ValueError:
-                break
-            if min(sub_f) >= -tol:
-                loads = [0.0] * count
-                for i, f in zip(active_list, sub_f):
-                    loads[i] = max(f, 0.0)
-                best_loads = loads
-                break
-            worst_pos = min(range(len(sub_f)), key=lambda idx: sub_f[idx])
-            active_list.pop(worst_pos)
+    best_loads: list[float] | None = None
+    if len(xs) > 3:
+        best_loads = _solve_load_share_qp_dual_newton(xs, ys, w, max_r, moment_tol)
+    if best_loads is None:
+        best_loads = _boundary_load_share(xs, ys, w, max_r, moment_tol)
 
     if best_loads is None:
         raise ValueError("no non-negative static equilibrium (CoM outside support polygon)")
@@ -1908,10 +2114,71 @@ class PhaseSample:
     left_limit: bool = False
 
     def __post_init__(self) -> None:
-        for attr in ("feet", "angles", "loads_n", "femur_torque_nm", "tibia_torque_nm"):
+        object.__setattr__(self, "phase", _require_finite("phase", self.phase))
+        if isinstance(
+            self.contacts, (str, bytes, bytearray, memoryview, range, Mapping, set, frozenset)
+        ) or not isinstance(self.contacts, Sequence):
+            raise TypeError(f"contacts must be a sequence of leg names, got {_safe_repr(self.contacts)}")
+        clean_contacts: list[str] = []
+        for idx, c in enumerate(self.contacts):
+            if not isinstance(c, str):
+                raise TypeError(f"contacts[{idx}] must be a str, got {_safe_repr(c)}")
+            clean_contacts.append(_plain_str(c))
+        object.__setattr__(self, "contacts", tuple(clean_contacts))
+        if not isinstance(self.feet, Mapping):
+            raise TypeError(f"feet must be a Mapping, got {_safe_repr(self.feet)}")
+        clean_feet: dict[str, Vec3] = {}
+        for k, v in self.feet.items():
+            if not isinstance(k, str):
+                raise TypeError(f"feet key must be a str, got {_safe_repr(k)}")
+            if not isinstance(v, Vec3):
+                raise TypeError(f"feet[{_safe_repr(k)}] must be a Vec3, got {_safe_repr(v)}")
+            clean_feet[_plain_str(k)] = Vec3(
+                _require_finite(f"feet[{k!r}].x", v.x),
+                _require_finite(f"feet[{k!r}].y", v.y),
+                _require_finite(f"feet[{k!r}].z", v.z),
+            )
+        object.__setattr__(self, "feet", _FrozenMapping(clean_feet))
+        if not isinstance(self.angles, Mapping):
+            raise TypeError(f"angles must be a Mapping, got {_safe_repr(self.angles)}")
+        clean_angles: dict[str, JointAngles] = {}
+        for k, v in self.angles.items():
+            if not isinstance(k, str):
+                raise TypeError(f"angles key must be a str, got {_safe_repr(k)}")
+            if not isinstance(v, JointAngles):
+                raise TypeError(f"angles[{_safe_repr(k)}] must be a JointAngles, got {_safe_repr(v)}")
+            clean_angles[_plain_str(k)] = _clean_joint_angles(v)
+        object.__setattr__(self, "angles", _FrozenMapping(clean_angles))
+        if isinstance(
+            self.hull, (str, bytes, bytearray, memoryview, range, Mapping, set, frozenset)
+        ) or not isinstance(self.hull, Sequence):
+            raise TypeError(f"hull must be a sequence of 2-D points, got {_safe_repr(self.hull)}")
+        clean_hull: list[tuple[float, float]] = []
+        for idx, pt in enumerate(self.hull):
+            if not _is_coord_pair(pt, exact_len=True):
+                raise TypeError(f"hull[{idx}] must be a 2-element finite point, got {_safe_repr(pt)}")
+            clean_hull.append(
+                (_require_finite(f"hull[{idx}][0]", pt[0]), _require_finite(f"hull[{idx}][1]", pt[1]))
+            )
+        object.__setattr__(self, "hull", tuple(clean_hull))
+        if isinstance(self.margin_mm, bool):
+            raise TypeError(f"margin_mm must be a float (finite or -inf), got {_safe_repr(self.margin_mm)}")
+        if isinstance(self.margin_mm, float) and math.isinf(self.margin_mm) and self.margin_mm < 0.0:
+            object.__setattr__(self, "margin_mm", float.__float__(self.margin_mm))
+        else:
+            object.__setattr__(self, "margin_mm", _require_finite("margin_mm", self.margin_mm))
+        for attr in ("loads_n", "femur_torque_nm", "tibia_torque_nm"):
             val = getattr(self, attr)
-            if not isinstance(val, _FrozenMapping):
-                object.__setattr__(self, attr, _FrozenMapping(val))
+            if not isinstance(val, Mapping):
+                raise TypeError(f"{attr} must be a Mapping, got {_safe_repr(val)}")
+            clean_map: dict[str, float] = {}
+            for k, fv in val.items():
+                if not isinstance(k, str):
+                    raise TypeError(f"{attr} key must be a str, got {_safe_repr(k)}")
+                clean_map[_plain_str(k)] = _require_finite(f"{attr}[{k!r}]", fv)
+            object.__setattr__(self, attr, _FrozenMapping(clean_map))
+        if not isinstance(self.left_limit, bool):
+            raise TypeError(f"left_limit must be a bool, got {_safe_repr(self.left_limit)}")
 
     def to_dict(self) -> dict[str, Any]:
         """Return a plain, JSON-serializable dictionary representation of this phase sample."""

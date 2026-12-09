@@ -46,7 +46,21 @@ WAVE_TITLES: dict[int, str] = {
 }
 
 SERVO_RE = re.compile(
-    r"\b(STS3215|ST3215|SCS0009|DM[\s-]?H6215|MG996R?)(?:[\s-]*(C\d{3}))?", re.IGNORECASE
+    r"\b(STS3215|ST3215|SCS0009|DM[\s-]?H6215|MG996R?)(?:[\s_-]*(C\d{3})(?![A-Za-z0-9]))?",
+    re.IGNORECASE,
+)
+_SERVO_VARIANT_RE = re.compile(r"(?<![A-Za-z0-9])(C\d{3})(?![A-Za-z0-9])", re.IGNORECASE)
+_SEEED_SKU_TO_VARIANT: dict[str, str] = {
+    "101090141": "C044",
+    "101090142": "C046",
+}
+_SEEED_SKU_RE = re.compile(r"(?<!\d)(101090141|101090142)(?!\d)")
+_NEGATED_CLAUSE_RE = re.compile(
+    r"\b(?:not|no|never|do\s+not(?:\s+buy)?|don'?t(?:\s+buy)?|avoid|without|w/o)\b[^,;()\[\]]*",
+    re.IGNORECASE,
+)
+_GEAR_RATIO_RE = re.compile(
+    r"(?<![\d./])(?:1\s*[:/]\s*(\d{2,4})|(\d{2,4})\s*[:/]\s*1)(?![\d./])"
 )
 FAMILY_NAMES = {
     "STS3215": "STS3215",
@@ -56,7 +70,10 @@ FAMILY_NAMES = {
     "MG996": "MG996R",
     "MG996R": "MG996R",
 }
-VOLT_RE = re.compile(r"(?<![\d.-])(\d{1,2}(?:\.\d)?)\s?V\b", re.IGNORECASE)
+VOLT_RE = re.compile(
+    r"(?<![\d.])(?:(?<=[A-Za-z0-9]-)|(?<!-))(\d{1,2}(?:\.\d)?)\s?V\b",
+    re.IGNORECASE,
+)
 VOLTAGE_SPLIT_FAMILIES = frozenset({"STS3215", "SCS0009"})
 ACTUATOR_RE = re.compile(r"actuat|servo|motor", re.IGNORECASE)
 GRAMS_RE = re.compile(r"~?\s*(\d+(?:\.\d+)?)(?:\s*[-–]\s*(\d+(?:\.\d+)?))?\s*g\b", re.IGNORECASE)
@@ -94,6 +111,18 @@ def wave_for(lead: int) -> int:
     return 3 if lead == 0 else 2
 
 
+def _extract_servo_variant(text: str, *, family: str) -> str | None:
+    clean = _NEGATED_CLAUSE_RE.sub(" ", text)
+    codes = {m.group(1).upper() for m in _SERVO_VARIANT_RE.finditer(clean)}
+    if family == "STS3215":
+        codes.update(_SEEED_SKU_TO_VARIANT[m.group(1)] for m in _SEEED_SKU_RE.finditer(clean))
+    if not codes:
+        return None
+    if len(codes) == 1:
+        return next(iter(codes))
+    return "+".join(sorted(codes))
+
+
 def cart_key(row: bs.BomRow) -> str:
     """Identity used to merge the same part across builds.
 
@@ -109,12 +138,26 @@ def cart_key(row: bs.BomRow) -> str:
         match = SERVO_RE.search(norm_item)
     if match is not None:
         family = FAMILY_NAMES[bs.compact(match.group(1))]
-        if match.group(2):
-            return f"{family}-{match.group(2).upper()}"
+        variant = match.group(2).upper() if match.group(2) else None
+        if variant is None:
+            variant = _extract_servo_variant(norm_pn, family=family)
+        if variant is None:
+            variant = _extract_servo_variant(norm_item, family=family)
+        if variant:
+            return f"{family}-{variant}"
         if family in VOLTAGE_SPLIT_FAMILIES:
-            volt = VOLT_RE.search(f"{norm_pn} {norm_item}")
+            clean_meta = _NEGATED_CLAUSE_RE.sub(" ", f"{norm_pn} {norm_item}")
+            volt = VOLT_RE.search(clean_meta)
+            ratio = _GEAR_RATIO_RE.search(clean_meta)
+            suffix = ""
             if volt:
-                return f"{family}@{volt.group(1)}V"
+                v_txt = volt.group(1).removesuffix(".0")
+                suffix += f"@{v_txt}V"
+            if ratio:
+                denom = ratio.group(1) or ratio.group(2)
+                suffix += f"@1/{int(denom)}"
+            if suffix:
+                return f"{family}{suffix}"
         return family
     part = _part_key(norm_pn)
     return part if part else "ITEM:" + bs.compact(norm_item)
@@ -134,7 +177,8 @@ def format_qty(qty: Decimal) -> str:
 
 
 def _part_key(part: str) -> str:
-    return bs.compact(re.sub(r"\([^)]*\)", " ", part))
+    norm = bs.normalize_unicode_text(part)
+    return bs.compact(re.sub(r"\([^)]*\)", " ", norm))
 
 
 def _url_key(url: str) -> str:
