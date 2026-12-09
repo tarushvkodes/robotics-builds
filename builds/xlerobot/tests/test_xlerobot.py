@@ -1134,6 +1134,27 @@ def test_r13_plain_builtin_storage_neutralizes_lying_subclasses() -> None:
     assert type(bat.nominal_voltage_v) is float and type(bat.servo_buck_count) is int
 
 
+def test_r14_from_degrees_and_fk_reject_unordered_collections() -> None:
+    # OPUS-R13-11: from_degrees (and forward_kinematics) require ordered Sequences (no set/frozenset/dict/str)
+    for bad_az in (
+        {0.0, 120.0, 240.0},
+        frozenset({0.0, 120.0, 240.0}),
+        {0: 0.0, 1: 120.0, 2: 240.0},
+        "012",
+        b"012",
+    ):
+        with pytest.raises(TypeError, match="sequence"):
+            OmniBaseGeometry.from_degrees(wheel_azimuths_deg=bad_az)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="sequence"):
+            forward_kinematics(bad_az)  # type: ignore[arg-type]
+
+    # Ordered list/tuple continues to work cleanly and preserves exact wheel order
+    geom_list = OmniBaseGeometry.from_degrees(wheel_azimuths_deg=[0.0, 120.0, 240.0])
+    geom_tup = OmniBaseGeometry.from_degrees(wheel_azimuths_deg=(0.0, 120.0, 240.0))
+    assert geom_list == geom_tup
+
+
+
 
 
 

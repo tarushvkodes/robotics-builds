@@ -237,15 +237,18 @@ def _format_voltage_precise(v: float) -> str:
     if v == 0.0:
         return "0.00"
     formatted_2 = f"{v:.2f}"
-    if abs(float(formatted_2) - v) <= 1e-12:
-        return "0.00" if formatted_2 == "-0.00" else formatted_2
-    if (
-        formatted_2 != "-0.00"
-        and abs(round(v, 2) - v) <= 1e-6
-        and not (SCS0009_MIN_VOLTAGE_V <= float(formatted_2) <= SCS0009_MAX_VOLTAGE_V)
-        and abs(v) >= 0.01
-    ):
-        return formatted_2
+    rounded = float(formatted_2)
+    out_of_range = v < SCS0009_MIN_VOLTAGE_V or v > SCS0009_MAX_VOLTAGE_V
+    formatted_in_range = SCS0009_MIN_VOLTAGE_V <= rounded <= SCS0009_MAX_VOLTAGE_V
+    if out_of_range and formatted_in_range:
+        return repr(v)
+    if v < 10.0 and rounded >= 10.0:
+        return repr(v)
+    if formatted_2 != "-0.00" and rounded != 0.0:
+        if abs(rounded - v) <= 1e-12:
+            return formatted_2
+        if abs(rounded - v) <= 1e-6 and not formatted_in_range and abs(v) >= 0.01:
+            return formatted_2
     return repr(v)
 
 
@@ -493,6 +496,11 @@ class ServoPairAngles:
     servo_b_deg: float
     clamped: bool = False
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "servo_a_deg", _require_finite_float("servo_a_deg", self.servo_a_deg))
+        object.__setattr__(self, "servo_b_deg", _require_finite_float("servo_b_deg", self.servo_b_deg))
+        object.__setattr__(self, "clamped", bool(self.clamped))
+
 
 @dataclass(frozen=True)
 class HandConfig:
@@ -506,8 +514,17 @@ class HandConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "side", _require_hand_side(self.side))
+        if isinstance(self.bus_name, str):
+            object.__setattr__(self, "bus_name", _safe_label(self.bus_name))
         if self.start_id is not None:
             object.__setattr__(self, "start_id", _require_int("start_id", self.start_id))
+        object.__setattr__(
+            self,
+            "supply_voltage_v",
+            _require_finite_float("supply_voltage_v", self.supply_voltage_v, error_cls=RailVoltageError),
+        )
+        if isinstance(self.servo_variant, str):
+            object.__setattr__(self, "servo_variant", _safe_label(self.servo_variant))
 
     def resolved_start_id(self) -> int:
         if self.start_id is not None:
@@ -997,7 +1014,9 @@ class SimulatedSCSBus:
     packet_log: list[tuple[int, bytes]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        validate_supply_voltage(self.supply_voltage_v)
+        self.supply_voltage_v = validate_supply_voltage(self.supply_voltage_v)
+        if isinstance(self.port, str):
+            self.port = _safe_label(self.port)
 
     def write_goal_positions(
         self,
@@ -1006,7 +1025,7 @@ class SimulatedSCSBus:
         time_ms: int = 0,
         speed: int = 0,
     ) -> dict[int, bytes]:
-        validate_supply_voltage(self.supply_voltage_v)
+        self.supply_voltage_v = validate_supply_voltage(self.supply_voltage_v)
         frames: dict[int, bytes] = {}
         for servo_id, ticks in sorted(targets.items()):
             frame = encode_scs_write_goal_position(
@@ -1047,10 +1066,11 @@ class SO101HandBridge:
             allow_mixed_protocol=allow_mixed_protocol,
         )
         for hand in hands:
-            if not math.isclose(hand.supply_voltage_v, bus_v, abs_tol=1e-6):
+            hand_v = validate_supply_voltage(hand.supply_voltage_v)
+            if not math.isclose(hand_v, bus_v, abs_tol=1e-6):
                 raise RailVoltageError(
                     f"Supply voltage mismatch for '{hand.side}' hand: HandConfig specifies "
-                    f"{_format_voltage_precise(hand.supply_voltage_v)} V, but attached bus "
+                    f"{_format_voltage_precise(hand_v)} V, but attached bus "
                     f"supplies {_format_voltage_precise(bus_v)} V."
                 )
         self.hands: dict[HandSide, HandConfig] = {h.side: h for h in hands}
@@ -1085,17 +1105,21 @@ class SO101HandBridge:
         any_clamped = False
 
         for finger in FINGER_NAMES:
-            pose, pose_clamped = clamp_finger_pose(targets[finger], self.kinematics)
+            target = targets[finger]
+            if not isinstance(target, FingerPose):
+                raise TypeError(
+                    f"Target for '{finger}' must be a FingerPose, got {_safe_repr(target)}."
+                )
             pair = finger_to_servos(
-                pose.flex_deg,
-                pose.abd_deg,
+                target.flex_deg,
+                target.abd_deg,
                 hand_side=hand_side,
                 params=self.kinematics,
                 clamp=True,
             )
             tick_a, sat_a = deg_to_scs_ticks_with_clamp(pair.servo_a_deg)
             tick_b, sat_b = deg_to_scs_ticks_with_clamp(pair.servo_b_deg)
-            any_clamped = any_clamped or pose_clamped or pair.clamped or sat_a or sat_b
+            any_clamped = any_clamped or pair.clamped or sat_a or sat_b
 
             sent_a = scs_ticks_to_deg(tick_a) if sat_a else pair.servo_a_deg
             sent_b = scs_ticks_to_deg(tick_b) if sat_b else pair.servo_b_deg

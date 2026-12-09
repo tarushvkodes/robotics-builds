@@ -43,13 +43,17 @@ CLI examples::
 from __future__ import annotations
 
 import argparse
+import copy
 import itertools
 import json
 import math
+import numbers
+import stat
 import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
+from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -385,6 +389,7 @@ class JointLimits:
             hi = _require_finite(f"{field_name}[1]", pair[1])
             if lo >= hi:
                 raise ValueError(f"{field_name} lower bound {lo} must be < upper bound {hi}")
+            object.__setattr__(self, field_name, (lo, hi))
 
     def bounds(self) -> dict[str, tuple[float, float]]:
         """Limits per joint in radians."""
@@ -409,12 +414,19 @@ class Leg:
     limits: JointLimits = field(default_factory=JointLimits)
 
     def __post_init__(self) -> None:
-        _require_finite("mount_x", self.mount_x)
-        _require_finite("mount_y", self.mount_y)
-        _require_finite("mount_yaw_deg", self.mount_yaw_deg)
-        _require_non_negative("coxa", self.coxa)
-        _require_positive("femur", self.femur)
-        _require_positive("tibia", self.tibia)
+        if not isinstance(self.name, str) or not _plain_str(self.name).strip():
+            raise ValueError(f"leg.name must be a non-empty string, got {_safe_repr(self.name)}")
+        object.__setattr__(self, "name", _plain_str(self.name))
+        object.__setattr__(self, "mount_x", _require_finite("mount_x", self.mount_x))
+        object.__setattr__(self, "mount_y", _require_finite("mount_y", self.mount_y))
+        object.__setattr__(
+            self, "mount_yaw_deg", _require_finite("mount_yaw_deg", self.mount_yaw_deg)
+        )
+        object.__setattr__(self, "coxa", _require_non_negative("coxa", self.coxa))
+        object.__setattr__(self, "femur", _require_positive("femur", self.femur))
+        object.__setattr__(self, "tibia", _require_positive("tibia", self.tibia))
+        if not isinstance(self.limits, JointLimits):
+            raise TypeError(f"leg.limits must be a JointLimits, got {_safe_repr(self.limits)}")
 
     @property
     def yaw(self) -> float:
@@ -444,15 +456,26 @@ class Hexapod:
     com_offset: tuple[float, float] = (0.0, 0.0)
 
     def __post_init__(self) -> None:
-        _require_positive("body_length", self.body_length)
-        _require_positive("body_width", self.body_width)
-        _require_positive("stance_height", self.stance_height)
-        _require_positive("neutral_radius", self.neutral_radius)
-        _require_positive("mass_kg", self.mass_kg)
+        if isinstance(self.legs, (str, bytes)) or not isinstance(self.legs, Sequence):
+            raise TypeError(f"legs must be a sequence of Leg instances, got {_safe_repr(self.legs)}")
+        legs_tuple = tuple(self.legs)
+        if not all(isinstance(lg, Leg) for lg in legs_tuple):
+            raise TypeError("all entries in legs must be Leg instances")
+        object.__setattr__(self, "legs", legs_tuple)
+        object.__setattr__(self, "body_length", _require_positive("body_length", self.body_length))
+        object.__setattr__(self, "body_width", _require_positive("body_width", self.body_width))
+        object.__setattr__(
+            self, "stance_height", _require_positive("stance_height", self.stance_height)
+        )
+        object.__setattr__(
+            self, "neutral_radius", _require_positive("neutral_radius", self.neutral_radius)
+        )
+        object.__setattr__(self, "mass_kg", _require_positive("mass_kg", self.mass_kg))
         if not isinstance(self.com_offset, (tuple, list)) or len(self.com_offset) != 2:
             raise ValueError("com_offset must be a 2-tuple of finite numbers")
-        _require_finite("com_offset[0]", self.com_offset[0])
-        _require_finite("com_offset[1]", self.com_offset[1])
+        cx = _require_finite("com_offset[0]", self.com_offset[0])
+        cy = _require_finite("com_offset[1]", self.com_offset[1])
+        object.__setattr__(self, "com_offset", (cx, cy))
 
     def leg(self, name: str) -> Leg:
         for leg in self.legs:
@@ -717,6 +740,18 @@ def _to_float_or_inf(value: Any, *, name: str = "value") -> float:
             return float(ival)
         except OverflowError:
             return math.inf if ival > 0 else -math.inf
+    if isinstance(value, numbers.Rational):
+        try:
+            num = int.__index__(value.numerator)
+            den = int.__index__(value.denominator)
+        except (AttributeError, TypeError) as exc:
+            raise TypeError(f"{name} must be a number, got {_safe_repr(value)}") from exc
+        if den == 0:
+            raise TypeError(f"{name} must be a number, got {_safe_repr(value)}")
+        try:
+            return float(Fraction(num, den))
+        except OverflowError:
+            return math.inf if (num > 0) == (den > 0) else -math.inf
     raise TypeError(f"{name} must be a number, got {_safe_repr(value)}")
 
 
@@ -948,6 +983,41 @@ def _require_gait_fraction(name: str, value: Any) -> Fraction:
     raise TypeError(f"{name} must be a finite number or Fraction, got {_safe_repr(value)}")
 
 
+class _FrozenMapping(Mapping[str, Fraction]):
+    """Immutable, picklable, deepcopy- and asdict-compatible mapping for Gait.swing_start."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, items: Mapping[str, Fraction] | Iterable[tuple[str, Fraction]]) -> None:
+        object.__setattr__(self, "_data", dict(items))
+
+    def __getitem__(self, key: str) -> Fraction:
+        return self._data[key]
+
+    def __iter__(self) -> Any:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __repr__(self) -> str:
+        return f"_FrozenMapping({self._data!r})"
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("_FrozenMapping is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("_FrozenMapping is immutable")
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_FrozenMapping, (tuple(self._data.items()),))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _FrozenMapping:
+        return _FrozenMapping(
+            (copy.deepcopy(k, memo), copy.deepcopy(v, memo)) for k, v in self._data.items()
+        )
+
+
 @dataclass(frozen=True)
 class Gait:
     """Periodic gait: duty factor beta and the phase at which each leg lifts off.
@@ -1010,7 +1080,7 @@ class Gait:
         object.__setattr__(self, "name", clean_name)
         object.__setattr__(self, "summary", clean_summary)
         object.__setattr__(self, "duty_factor", beta)
-        object.__setattr__(self, "swing_start", MappingProxyType(clean_starts))
+        object.__setattr__(self, "swing_start", _FrozenMapping(clean_starts))
 
     @property
     def swing_fraction(self) -> Fraction:
@@ -1076,6 +1146,31 @@ def leg_phase(gait: Gait, leg: str, phase: float | Fraction) -> tuple[bool, Frac
     return True, (since_lift - swing) / gait.duty_factor
 
 
+def _leg_target_for_progress(
+    hexapod: Hexapod,
+    leg: Leg,
+    *,
+    in_contact: bool,
+    p: float,
+    stride_mm: float,
+    lift_mm: float,
+    ux: float,
+    uy: float,
+    neutral: Vec3 | None = None,
+) -> Vec3:
+    """Single source of truth for stance linear-slide and swing cycloid + raised-cosine trajectory."""
+    if in_contact:
+        along = stride_mm / 2.0 - stride_mm * p
+        rise = 0.0
+    else:
+        along = -stride_mm / 2.0 + stride_mm * (
+            p - math.sin(2.0 * math.pi * p) / (2.0 * math.pi)
+        )
+        rise = lift_mm * (1.0 - math.cos(2.0 * math.pi * p)) / 2.0
+    n = hexapod.neutral_foot(leg) if neutral is None else neutral
+    return Vec3(n.x + along * ux, n.y + along * uy, n.z + rise)
+
+
 def foot_targets(
     hexapod: Hexapod,
     gait: Gait,
@@ -1099,14 +1194,17 @@ def foot_targets(
     for leg in hexapod.legs:
         contact, progress = leg_phase(gait, leg.name, phase)
         p = float(progress)
-        if contact:
-            along = stride / 2.0 - stride * p
-            rise = 0.0
-        else:
-            along = -stride / 2.0 + stride * (p - math.sin(2.0 * math.pi * p) / (2.0 * math.pi))
-            rise = lift * (1.0 - math.cos(2.0 * math.pi * p)) / 2.0
-        n = hexapod.neutral_foot(leg)
-        out[leg.name] = FootTarget(Vec3(n.x + along * ux, n.y + along * uy, n.z + rise), contact, p)
+        pos = _leg_target_for_progress(
+            hexapod,
+            leg,
+            in_contact=contact,
+            p=p,
+            stride_mm=stride,
+            lift_mm=lift,
+            ux=ux,
+            uy=uy,
+        )
+        out[leg.name] = FootTarget(pos, contact, p)
     return out
 
 
@@ -1118,12 +1216,27 @@ def foot_targets(
 def convex_hull(points: Iterable[Sequence[float]]) -> list[tuple[float, float]]:
     """Andrew's monotone chain: counter-clockwise hull, collinear points removed."""
     validated: list[tuple[float, float]] = []
+    exact_pts: list[tuple[Fraction | None, Fraction | None]] = []
+    needs_exact = False
     for idx, p in enumerate(points):
         if isinstance(p, (str, bytes)) or not isinstance(p, Sequence) or len(p) < 2:
             raise TypeError(f"points[{idx}] must be a 2-coordinate sequence, got {_safe_repr(p)}")
-        x = _require_finite(f"points[{idx}][0]", p[0])
-        y = _require_finite(f"points[{idx}][1]", p[1])
+        x, fx = _to_coord_with_exact(p[0], name=f"points[{idx}][0]")
+        y, fy = _to_coord_with_exact(p[1], name=f"points[{idx}][1]")
+        if not math.isfinite(x):
+            raise ValueError(f"points[{idx}][0] must be finite, got {_safe_repr(p[0])}")
+        if not math.isfinite(y):
+            raise ValueError(f"points[{idx}][1] must be finite, got {_safe_repr(p[1])}")
         validated.append((x, y))
+        exact_pts.append((fx, fy))
+        if fx is not None or fy is not None:
+            needs_exact = True
+    if needs_exact:
+        fpts = [
+            (fx if fx is not None else Fraction(px), fy if fy is not None else Fraction(py))
+            for (px, py), (fx, fy) in zip(validated, exact_pts)
+        ]
+        return [(float(fx), float(fy)) for fx, fy in _convex_hull_exact(fpts)]
     pts = sorted(set(validated))
     if len(pts) <= 2:
         return pts
@@ -1222,12 +1335,18 @@ def _convex_hull_exact(points: Sequence[tuple[Fraction, Fraction]]) -> list[tupl
 
 
 def _to_coord_with_exact(value: Any, *, name: str) -> tuple[float, Fraction | None]:
-    """Convert coordinate to float (or +/-inf) plus exact Fraction when an int exceeds 2^53."""
+    """Convert coordinate (int, float, or Rational) to float (or +/-inf) plus exact Fraction when needed."""
     fval = _to_float_or_inf(value, name=name)
     if isinstance(value, int) and not isinstance(value, bool):
         ival = int.__index__(value)
         if math.isfinite(fval) and abs(ival) > (1 << 53):
             return fval, Fraction(ival)
+    elif (
+        isinstance(value, numbers.Rational)
+        and not isinstance(value, bool)
+        and math.isfinite(fval)
+    ):
+        return fval, Fraction(int.__index__(value.numerator), int.__index__(value.denominator))
     return fval, None
 
 
@@ -1236,18 +1355,23 @@ def stability_margin(
 ) -> float:
     """Static stability margin (mm) of a CoM projection over a set of grounded feet.
 
-    Positive: the CoM is strictly inside the convex support polygon and the value is the
-    exact distance to its nearest edge. Zero or negative: on or outside an edge. Fewer
-    than three non-collinear feet give ``-inf`` (no support area). Any non-finite foot
-    or CoM coordinate returns ``nan`` (fail-closed; never treated as positive).
+    Accepts ``int``, ``float``, and :class:`numbers.Rational` (such as :class:`fractions.Fraction`)
+    coordinates. Positive: the CoM is strictly inside the convex support polygon and the value is
+    the exact distance to its nearest edge. Zero or negative: on or outside an edge. Fewer than
+    three non-collinear feet give ``-inf`` (no support area). Any coordinate that is non-finite or
+    overflows IEEE-754 ``float`` returns ``nan`` (fail-closed; never treated as positive).
     """
     if isinstance(com, (str, bytes)) or not isinstance(com, Sequence) or len(com) != 2:
-        raise TypeError(f"com must be a 2-tuple of numbers, got {_safe_repr(com)}")
+        raise TypeError(
+            f"com must be a 2-tuple of real numbers (int, float, or Rational), got {_safe_repr(com)}"
+        )
     try:
         cx, fcx_in = _to_coord_with_exact(com[0], name="com[0]")
         cy, fcy_in = _to_coord_with_exact(com[1], name="com[1]")
     except TypeError as exc:
-        raise TypeError(f"com must be a 2-tuple of numbers, got {_safe_repr(com)}") from exc
+        raise TypeError(
+            f"com must be a 2-tuple of real numbers (int, float, or Rational), got {_safe_repr(com)}"
+        ) from exc
     pts: list[tuple[float, float]] = []
     exact_pts: list[tuple[Fraction | None, Fraction | None]] = []
     needs_exact = fcx_in is not None or fcy_in is not None
@@ -1539,26 +1663,35 @@ class ServoModel:
         if not isinstance(self.name, str) or not _plain_str(self.name).strip():
             raise ValueError("servo.name must be a non-empty string")
         object.__setattr__(self, "name", _plain_str(self.name))
-        _require_positive("servo.nominal_v", self.nominal_v)
-        _require_positive("servo.min_v", self.min_v)
-        _require_positive("servo.max_v", self.max_v)
-        if not (self.min_v <= self.nominal_v <= self.max_v) or self.min_v >= self.max_v:
+        nominal_v = _require_positive("servo.nominal_v", self.nominal_v)
+        min_v = _require_positive("servo.min_v", self.min_v)
+        max_v = _require_positive("servo.max_v", self.max_v)
+        if not (min_v <= nominal_v <= max_v) or min_v >= max_v:
             raise ValueError(
                 f"servo voltage bounds must satisfy min_v ({_safe_repr(self.min_v)}) <= nominal_v "
                 f"({_safe_repr(self.nominal_v)}) <= max_v ({_safe_repr(self.max_v)}) with min_v < max_v"
             )
-        _require_non_negative("servo.idle_a", self.idle_a)
-        _require_non_negative("servo.hold_a", self.hold_a)
-        _require_non_negative("servo.run_avg_a", self.run_avg_a)
-        _require_non_negative("servo.run_peak_a", self.run_peak_a)
-        _require_positive("servo.stall_a", self.stall_a)
-        if not (self.idle_a <= self.hold_a <= self.run_avg_a <= self.run_peak_a <= self.stall_a):
+        idle_a = _require_non_negative("servo.idle_a", self.idle_a)
+        hold_a = _require_non_negative("servo.hold_a", self.hold_a)
+        run_avg_a = _require_non_negative("servo.run_avg_a", self.run_avg_a)
+        run_peak_a = _require_non_negative("servo.run_peak_a", self.run_peak_a)
+        stall_a = _require_positive("servo.stall_a", self.stall_a)
+        if not (idle_a <= hold_a <= run_avg_a <= run_peak_a <= stall_a):
             raise ValueError(
                 "servo currents must be non-decreasing: idle_a <= hold_a <= run_avg_a <= "
                 f"run_peak_a <= stall_a (got {_safe_repr(self.idle_a)}, {_safe_repr(self.hold_a)}, "
                 f"{_safe_repr(self.run_avg_a)}, {_safe_repr(self.run_peak_a)}, {_safe_repr(self.stall_a)})"
             )
-        _require_positive("servo.stall_torque_kgf_cm", self.stall_torque_kgf_cm)
+        stall_torque = _require_positive("servo.stall_torque_kgf_cm", self.stall_torque_kgf_cm)
+        object.__setattr__(self, "nominal_v", nominal_v)
+        object.__setattr__(self, "min_v", min_v)
+        object.__setattr__(self, "max_v", max_v)
+        object.__setattr__(self, "idle_a", idle_a)
+        object.__setattr__(self, "hold_a", hold_a)
+        object.__setattr__(self, "run_avg_a", run_avg_a)
+        object.__setattr__(self, "run_peak_a", run_peak_a)
+        object.__setattr__(self, "stall_a", stall_a)
+        object.__setattr__(self, "stall_torque_kgf_cm", stall_torque)
 
     @property
     def stall_torque_nm(self) -> float:
@@ -1807,18 +1940,17 @@ def _foot_targets_left_limit(
         else:
             contact_before = True
             p_lim = float((since_lift - swing) / gait.duty_factor)
-        if contact_before:
-            along = stride_mm / 2.0 - stride_mm * p_lim
-            rise = 0.0
-        else:
-            along = -stride_mm / 2.0 + stride_mm * (
-                p_lim - math.sin(2.0 * math.pi * p_lim) / (2.0 * math.pi)
-            )
-            rise = lift_mm * (1.0 - math.cos(2.0 * math.pi * p_lim)) / 2.0
-        n = hexapod.neutral_foot(leg)
-        out[leg.name] = FootTarget(
-            Vec3(n.x + along * ux, n.y + along * uy, n.z + rise), contact_before, p_lim
+        pos = _leg_target_for_progress(
+            hexapod,
+            leg,
+            in_contact=contact_before,
+            p=p_lim,
+            stride_mm=stride_mm,
+            lift_mm=lift_mm,
+            ux=ux,
+            uy=uy,
         )
+        out[leg.name] = FootTarget(pos, contact_before, p_lim)
     return out
 
 
@@ -2019,29 +2151,6 @@ def _clip_u_to_convex_hull(
         if dom_hi is None or dom_lo > dom_hi:
             return None
     return dom_lo, dom_hi
-
-
-def _leg_target_for_progress(
-    hexapod: Hexapod,
-    leg: Leg,
-    *,
-    in_contact: bool,
-    p: float,
-    stride_mm: float,
-    lift_mm: float,
-    ux: float,
-    uy: float,
-) -> Vec3:
-    if in_contact:
-        along = stride_mm / 2.0 - stride_mm * p
-        rise = 0.0
-    else:
-        along = -stride_mm / 2.0 + stride_mm * (
-            p - math.sin(2.0 * math.pi * p) / (2.0 * math.pi)
-        )
-        rise = lift_mm * (1.0 - math.cos(2.0 * math.pi * p)) / 2.0
-    n = hexapod.neutral_foot(leg)
-    return Vec3(n.x + along * ux, n.y + along * uy, n.z + rise)
 
 
 def _leg_smooth_metrics(leg: Leg, target: Vec3) -> tuple[float, float, float, float, float]:
@@ -2273,9 +2382,17 @@ def _refine_cycle_peak_torques(
         for name in contacts:
             since_lift = (a_frac - gait.swing_start[name]) % 1
             p0 = float((since_lift - gait.swing_fraction) / gait.duty_factor)
-            along0 = stride_mm / 2.0 - stride_mm * p0
-            n = neutrals[name]
-            base_pts[name] = Vec3(n.x + along0 * ux, n.y + along0 * uy, n.z)
+            base_pts[name] = _leg_target_for_progress(
+                hexapod,
+                leg_by_name[name],
+                in_contact=True,
+                p=p0,
+                stride_mm=stride_mm,
+                lift_mm=0.0,
+                ux=ux,
+                uy=uy,
+                neutral=neutrals[name],
+            )
         base_feet_xy = [(base_pts[nm].x, base_pts[nm].y) for nm in contacts]
         bx = [p[0] for p in base_feet_xy]
         by = [p[1] for p in base_feet_xy]
@@ -2769,9 +2886,13 @@ FUSE_HEADROOM = 1.25
 def _require_awg(awg: int) -> int:
     if isinstance(awg, bool) or not isinstance(awg, int):
         raise TypeError(f"awg must be an integer in [0, 60], got {_safe_repr(awg)}")
-    if not (0 <= awg <= 60):
+    try:
+        ival = int.__index__(awg)
+    except TypeError as exc:
+        raise TypeError(f"awg must be an integer in [0, 60], got {_safe_repr(awg)}") from exc
+    if not (0 <= ival <= 60):
         raise ValueError(f"awg must be in [0, 60], got {_safe_repr(awg)}")
-    return awg
+    return ival
 
 
 def awg_diameter_mm(awg: int) -> float:
@@ -2786,9 +2907,15 @@ def awg_resistance_ohm_per_m(awg: int) -> float:
 
 
 def chassis_ampacity_a(awg: int) -> float:
-    if isinstance(awg, bool) or not isinstance(awg, int) or awg not in CHASSIS_AMPACITY_A:
+    ival: int | None = None
+    if isinstance(awg, int) and not isinstance(awg, bool):
+        try:
+            ival = int.__index__(awg)
+        except TypeError:
+            ival = None
+    if ival is None or ival not in CHASSIS_AMPACITY_A:
         raise ValueError(f"no ampacity entry for AWG {_safe_repr(awg)}; use an even gauge 6-30")
-    return CHASSIS_AMPACITY_A[awg]
+    return CHASSIS_AMPACITY_A[ival]
 
 
 @dataclass(frozen=True)
@@ -2815,28 +2942,39 @@ class Rail:
         rail_label = _plain_str(self.name)
         object.__setattr__(self, "name", rail_label)
         object.__setattr__(self, "source", _plain_str(self.source))
-        _require_positive(f"rail[{rail_label}].voltage_v", self.voltage_v)
-        _require_positive(f"rail[{rail_label}].continuous_a", self.continuous_a)
-        _require_positive(f"rail[{rail_label}].burst_a", self.burst_a)
-        if self.burst_a < self.continuous_a:
+        voltage_v = _require_positive(f"rail[{rail_label}].voltage_v", self.voltage_v)
+        continuous_a = _require_positive(f"rail[{rail_label}].continuous_a", self.continuous_a)
+        burst_a = _require_positive(f"rail[{rail_label}].burst_a", self.burst_a)
+        if burst_a < continuous_a:
             raise ValueError(
                 f"rail[{rail_label}].burst_a ({_safe_repr(self.burst_a)}) must be >= "
                 f"continuous_a ({_safe_repr(self.continuous_a)})"
             )
-        _require_int_min(f"rail[{rail_label}].wire_awg", self.wire_awg, 1)
-        chassis_ampacity_a(self.wire_awg)
-        _require_non_negative(f"rail[{rail_label}].wire_one_way_m", self.wire_one_way_m)
+        wire_awg = _require_int_min(f"rail[{rail_label}].wire_awg", self.wire_awg, 1)
+        chassis_ampacity_a(wire_awg)
+        wire_one_way_m = _require_non_negative(
+            f"rail[{rail_label}].wire_one_way_m", self.wire_one_way_m
+        )
         if not isinstance(self.feeds_logic, bool):
             raise TypeError(f"rail[{rail_label}].feeds_logic must be a bool")
-        _require_non_negative(f"rail[{rail_label}].logic_load_a", self.logic_load_a)
+        logic_load_a = _require_non_negative(f"rail[{rail_label}].logic_load_a", self.logic_load_a)
+        max_in: float | None = None
         if self.max_input_v is not None:
             max_in = _require_positive(f"rail[{rail_label}].max_input_v", self.max_input_v)
-            if max_in <= self.voltage_v:
+            if max_in <= voltage_v:
                 raise ValueError(
-                    f"rail[{rail_label}].max_input_v ({max_in}) must be > voltage_v ({_safe_repr(self.voltage_v)})"
+                    f"rail[{rail_label}].max_input_v ({_safe_repr(self.max_input_v)}) must be > voltage_v ({_safe_repr(self.voltage_v)})"
                 )
         if not isinstance(self.legs, tuple) or not all(isinstance(lg, str) for lg in self.legs):
             raise ValueError(f"rail[{rail_label}].legs must be a tuple of leg names")
+        object.__setattr__(self, "voltage_v", voltage_v)
+        object.__setattr__(self, "continuous_a", continuous_a)
+        object.__setattr__(self, "burst_a", burst_a)
+        object.__setattr__(self, "legs", tuple(_plain_str(lg) for lg in self.legs))
+        object.__setattr__(self, "wire_awg", wire_awg)
+        object.__setattr__(self, "wire_one_way_m", wire_one_way_m)
+        object.__setattr__(self, "logic_load_a", logic_load_a)
+        object.__setattr__(self, "max_input_v", max_in)
 
     @property
     def servo_count(self) -> int:
@@ -2855,32 +2993,42 @@ class Battery:
     usable_fraction: float = 0.8
 
     def __post_init__(self) -> None:
-        _require_int_range("battery.cells", self.cells, 1, MAX_BATTERY_CELLS)
-        _require_positive("battery.capacity_mah", self.capacity_mah)
-        _require_positive("battery.c_rating", self.c_rating)
-        _require_fraction("battery.c_derate", self.c_derate)
-        _require_positive("battery.nominal_cell_v", self.nominal_cell_v)
-        _require_positive("battery.full_cell_v", self.full_cell_v)
-        _require_positive("battery.loaded_cutoff_cell_v", self.loaded_cutoff_cell_v)
-        if not (self.loaded_cutoff_cell_v < self.nominal_cell_v < self.full_cell_v):
+        cells = _require_int_range("battery.cells", self.cells, 1, MAX_BATTERY_CELLS)
+        capacity_mah = _require_positive("battery.capacity_mah", self.capacity_mah)
+        c_rating = _require_positive("battery.c_rating", self.c_rating)
+        c_derate = _require_fraction("battery.c_derate", self.c_derate)
+        nominal_cell_v = _require_positive("battery.nominal_cell_v", self.nominal_cell_v)
+        full_cell_v = _require_positive("battery.full_cell_v", self.full_cell_v)
+        loaded_cutoff_cell_v = _require_positive(
+            "battery.loaded_cutoff_cell_v", self.loaded_cutoff_cell_v
+        )
+        if not (loaded_cutoff_cell_v < nominal_cell_v < full_cell_v):
             raise ValueError(
                 "battery cell voltages must satisfy loaded_cutoff_cell_v "
                 f"({_safe_repr(self.loaded_cutoff_cell_v)}) < nominal_cell_v "
                 f"({_safe_repr(self.nominal_cell_v)}) < full_cell_v ({_safe_repr(self.full_cell_v)})"
             )
-        _require_fraction("battery.usable_fraction", self.usable_fraction)
+        usable_fraction = _require_fraction("battery.usable_fraction", self.usable_fraction)
+        object.__setattr__(self, "cells", cells)
+        object.__setattr__(self, "capacity_mah", capacity_mah)
+        object.__setattr__(self, "c_rating", c_rating)
+        object.__setattr__(self, "c_derate", c_derate)
+        object.__setattr__(self, "nominal_cell_v", nominal_cell_v)
+        object.__setattr__(self, "full_cell_v", full_cell_v)
+        object.__setattr__(self, "loaded_cutoff_cell_v", loaded_cutoff_cell_v)
+        object.__setattr__(self, "usable_fraction", usable_fraction)
 
     @property
     def nominal_v(self) -> float:
-        return self.cells * self.nominal_cell_v
+        return float(Decimal(self.cells) * Decimal(str(self.nominal_cell_v)))
 
     @property
     def full_v(self) -> float:
-        return self.cells * self.full_cell_v
+        return float(Decimal(self.cells) * Decimal(str(self.full_cell_v)))
 
     @property
     def cutoff_v(self) -> float:
-        return self.cells * self.loaded_cutoff_cell_v
+        return float(Decimal(self.cells) * Decimal(str(self.loaded_cutoff_cell_v)))
 
     @property
     def max_current_a(self) -> float:
@@ -2906,14 +3054,24 @@ class GpioLoad:
         pin_label = _plain_str(self.pin)
         object.__setattr__(self, "pin", pin_label)
         object.__setattr__(self, "description", _plain_str(self.description))
-        _require_non_negative(f"gpio[{pin_label}].supply_v", self.supply_v)
-        _require_non_negative(f"gpio[{pin_label}].forward_v", self.forward_v)
-        if self.current_a is not None:
+        supply_v = _require_non_negative(f"gpio[{pin_label}].supply_v", self.supply_v)
+        forward_v = _require_non_negative(f"gpio[{pin_label}].forward_v", self.forward_v)
+        current_a = (
             _require_non_negative(f"gpio[{pin_label}].current_a", self.current_a)
-        if self.series_ohm is not None:
+            if self.current_a is not None
+            else None
+        )
+        series_ohm = (
             _require_positive(f"gpio[{pin_label}].series_ohm", self.series_ohm)
-        if self.current_a is None and self.series_ohm is None:
+            if self.series_ohm is not None
+            else None
+        )
+        if current_a is None and series_ohm is None:
             raise ValueError(f"{pin_label}: give current_a or a positive series_ohm")
+        object.__setattr__(self, "supply_v", supply_v)
+        object.__setattr__(self, "forward_v", forward_v)
+        object.__setattr__(self, "current_a", current_a)
+        object.__setattr__(self, "series_ohm", series_ohm)
 
     def current(self) -> float:
         if self.current_a is not None:
@@ -2940,15 +3098,18 @@ class Mcu:
         if not isinstance(self.name, str) or not _plain_str(self.name).strip():
             raise ValueError("mcu.name must be a non-empty string")
         object.__setattr__(self, "name", _plain_str(self.name))
-        _require_positive("mcu.pin_recommended_a", self.pin_recommended_a)
-        _require_positive("mcu.pin_abs_max_a", self.pin_abs_max_a)
-        _require_positive("mcu.package_max_a", self.package_max_a)
-        if not (self.pin_recommended_a <= self.pin_abs_max_a <= self.package_max_a):
+        pin_rec = _require_positive("mcu.pin_recommended_a", self.pin_recommended_a)
+        pin_abs = _require_positive("mcu.pin_abs_max_a", self.pin_abs_max_a)
+        pkg_max = _require_positive("mcu.package_max_a", self.package_max_a)
+        if not (pin_rec <= pin_abs <= pkg_max):
             raise ValueError(
                 "mcu limits must satisfy pin_recommended_a <= pin_abs_max_a <= package_max_a "
                 f"(got {_safe_repr(self.pin_recommended_a)}, {_safe_repr(self.pin_abs_max_a)}, "
                 f"{_safe_repr(self.package_max_a)})"
             )
+        object.__setattr__(self, "pin_recommended_a", pin_rec)
+        object.__setattr__(self, "pin_abs_max_a", pin_abs)
+        object.__setattr__(self, "package_max_a", pkg_max)
 
 
 @dataclass(frozen=True)
@@ -2970,8 +3131,26 @@ class PowerDesign:
         if not isinstance(self.name, str) or not _plain_str(self.name).strip():
             raise ValueError("design.name must be a non-empty string")
         object.__setattr__(self, "name", _plain_str(self.name))
+        if isinstance(self.rails, (str, bytes)) or not isinstance(self.rails, Sequence):
+            raise TypeError(f"design.rails must be a sequence of Rail, got {_safe_repr(self.rails)}")
+        rails_tuple = tuple(self.rails)
+        if not all(isinstance(r, Rail) for r in rails_tuple):
+            raise TypeError("all entries in design.rails must be Rail instances")
+        if isinstance(self.gpio, (str, bytes)) or not isinstance(self.gpio, Sequence):
+            raise TypeError(
+                f"design.gpio must be a sequence of GpioLoad, got {_safe_repr(self.gpio)}"
+            )
+        gpio_tuple = tuple(self.gpio)
+        if not all(isinstance(g, GpioLoad) for g in gpio_tuple):
+            raise TypeError("all entries in design.gpio must be GpioLoad instances")
+        if not isinstance(self.battery, Battery):
+            raise TypeError(f"design.battery must be a Battery, got {_safe_repr(self.battery)}")
+        if not isinstance(self.mcu, Mcu):
+            raise TypeError(f"design.mcu must be an Mcu, got {_safe_repr(self.mcu)}")
+        if not isinstance(self.servo, ServoModel):
+            raise TypeError(f"design.servo must be a ServoModel, got {_safe_repr(self.servo)}")
         seen_rails: dict[str, str] = {}
-        for rail in self.rails:
+        for rail in rails_tuple:
             norm = rail.name.strip().casefold()
             if norm == "battery":
                 raise ValueError("rail.name cannot be 'battery' (reserved for pack budget keys)")
@@ -2980,14 +3159,25 @@ class PowerDesign:
                     f"duplicate rail name {_safe_repr(rail.name)} (conflicts with {_safe_repr(seen_rails[norm])})"
                 )
             seen_rails[norm] = rail.name
-        _require_fraction("regulator_efficiency", self.regulator_efficiency)
-        _require_non_negative("regulator_dropout_v", self.regulator_dropout_v)
-        _require_int_min("main_feed_awg", self.main_feed_awg, 1)
-        chassis_ampacity_a(self.main_feed_awg)
-        _require_non_negative("main_feed_one_way_m", self.main_feed_one_way_m)
-        if self.main_fuse_a is not None:
+        reg_eff = _require_fraction("regulator_efficiency", self.regulator_efficiency)
+        reg_drop = _require_non_negative("regulator_dropout_v", self.regulator_dropout_v)
+        main_awg = _require_int_min("main_feed_awg", self.main_feed_awg, 1)
+        chassis_ampacity_a(main_awg)
+        main_len = _require_non_negative("main_feed_one_way_m", self.main_feed_one_way_m)
+        main_fuse = (
             _require_positive("main_fuse_a", self.main_fuse_a)
-        _require_int_min("startup_group_servos", self.startup_group_servos, 1)
+            if self.main_fuse_a is not None
+            else None
+        )
+        startup_grp = _require_int_min("startup_group_servos", self.startup_group_servos, 1)
+        object.__setattr__(self, "rails", rails_tuple)
+        object.__setattr__(self, "gpio", gpio_tuple)
+        object.__setattr__(self, "regulator_efficiency", reg_eff)
+        object.__setattr__(self, "regulator_dropout_v", reg_drop)
+        object.__setattr__(self, "main_feed_awg", main_awg)
+        object.__setattr__(self, "main_feed_one_way_m", main_len)
+        object.__setattr__(self, "main_fuse_a", main_fuse)
+        object.__setattr__(self, "startup_group_servos", startup_grp)
 
 
 @dataclass(frozen=True)
@@ -3285,7 +3475,9 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
                 rail.voltage_v, LOGIC_MAX_V if rail.voltage_v >= LOGIC_MIN_V else LOGIC_MIN_V, "V")
 
         if rail.max_input_v is not None:
-            ok_in = bat.full_v <= rail.max_input_v
+            exact_full_v = Decimal(bat.cells) * Decimal(str(bat.full_cell_v))
+            exact_max_in = Decimal(str(rail.max_input_v))
+            ok_in = exact_full_v <= exact_max_in
             rail_source = _plain_str(rail.source)
             add("rail.input_voltage", _plain_str(rail.name), "PASS" if ok_in else "FAIL",
                 f"full pack {bat.full_v:.2f} V {'within' if ok_in else 'EXCEEDS'} "
@@ -3386,21 +3578,26 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
         f"({bat.c_rating:g}C derated x{bat.c_derate:g})", peak, bat.max_current_a, "A")
 
     if design.rails:
-        need = max(r.voltage_v for r in design.rails) + design.regulator_dropout_v
-        if bat.full_v < need:
+        max_rail_v = max(r.voltage_v for r in design.rails)
+        need_dec = Decimal(str(max_rail_v)) + Decimal(str(design.regulator_dropout_v))
+        need = float(need_dec)
+        full_dec = Decimal(bat.cells) * Decimal(str(bat.full_cell_v))
+        nom_dec = Decimal(bat.cells) * Decimal(str(bat.nominal_cell_v))
+        cutoff_dec = Decimal(bat.cells) * Decimal(str(bat.loaded_cutoff_cell_v))
+        if full_dec < need_dec:
             add("battery.headroom", f"{bat.cells}S pack", "FAIL",
                 f"full pack {bat.full_v:.2f} V < {need:.2f} V needed "
                 f"(rail + {design.regulator_dropout_v:g} V regulator dropout): "
                 "pack cannot regulate rail even fully charged",
                 bat.full_v, need, "V")
-        elif bat.nominal_v < need:
+        elif nom_dec < need_dec:
             add("battery.headroom", f"{bat.cells}S pack", "FAIL",
                 f"nominal pack {bat.nominal_v:.2f} V < {need:.2f} V needed "
                 f"(rail + {design.regulator_dropout_v:g} V regulator dropout): "
                 "regulator is already in dropout at nominal state of charge",
                 bat.nominal_v, need, "V")
         else:
-            ok = bat.cutoff_v >= need
+            ok = cutoff_dec >= need_dec
             add("battery.headroom", f"{bat.cells}S pack", "PASS" if ok else "WARN",
                 f"loaded cutoff {bat.cutoff_v:.2f} V vs {need:.2f} V needed "
                 f"(rail + {design.regulator_dropout_v:g} V regulator dropout)"
@@ -3925,14 +4122,31 @@ def _check_json_depth(raw_text: str, max_depth: int = 64) -> None:
             depth -= 1
 
 
+def _read_bounded_bytes(path: Path, max_bytes: int) -> bytes:
+    """Read at most ``max_bytes`` from regular files, pipes, FIFOs, or /dev/stdin."""
+    st = path.stat()
+    if stat.S_ISREG(st.st_mode) and st.st_size > max_bytes:
+        raise ValueError(
+            f"invalid design JSON: file size {st.st_size} exceeds {max_bytes} bytes"
+        )
+    chunks: list[bytes] = []
+    total = 0
+    with path.open("rb") as handle:
+        while total <= max_bytes:
+            chunk = handle.read(min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    if total > max_bytes:
+        raise ValueError(f"invalid design JSON: input exceeds {max_bytes} bytes")
+    return b"".join(chunks)
+
+
 def _load_design(args: argparse.Namespace) -> PowerDesign:
     if args.design_file:
-        st = args.design_file.stat()
-        if st.st_size > MAX_DESIGN_BYTES:
-            raise ValueError(
-                f"invalid design JSON: file size {st.st_size} exceeds {MAX_DESIGN_BYTES} bytes"
-            )
-        text = args.design_file.read_text(encoding="utf-8")
+        raw_bytes = _read_bounded_bytes(args.design_file, MAX_DESIGN_BYTES)
+        text = raw_bytes.decode("utf-8")
         _check_json_depth(text)
         try:
             raw = json.loads(text, parse_constant=_reject_json_constant)

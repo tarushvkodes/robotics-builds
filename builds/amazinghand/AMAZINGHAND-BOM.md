@@ -16,7 +16,7 @@
 | **Arm Interface** | Community SO-ARM wrist interface onto SO-101 follower wrist (replaces stock Reachy 2 wrist) |
 | **1-Hand Self-Sourced (Whole-Spool Checkout)** | **$171.82** exact ([`bom.csv`](bom.csv); **$133.49** mass-prorated parts basis) |
 | **Pair Self-Sourced (Whole-Spool Checkout)** | **$286.76** exact ([`bom_pair.csv`](bom_pair.csv); **$253.09** mass-prorated parts basis) |
-| **Pair with 3rd Driver Board (Sequential PSU)** | **$297.36** (adds optional 3rd `WS-25514` board `$10.60`, sitting inside `$285–$305`; adding a dedicated 5 V/5 A PSU `+$10.00` for simultaneous dual-arm + dual-hand operation brings it to **$307.36**) |
+| **Pair with 3rd Driver Board (Sequential PSU)** | **$297.36** (adds optional 3rd `WS-25514` board `$10.60`, sitting inside `$285–$305`; full simultaneous dual-arm + dual-hand baseline adds two dedicated 5 V/5 A PSUs — 1 per hand — `+$30.60` = **$317.36**, or `+$20.60` = **$307.36** only as a bench-verified single-brick downgrade below `~4.0 A`) |
 | **Alternative Benchmark** | **$99.00** Seeed Studio complete right-hand kit (decision still open) |
 
 ---
@@ -70,14 +70,14 @@ Control electronics and power carry over sequentially from the SO-101 build (`st
 
 ### Optional Simultaneous Dual-Bus Add-On (Not Included in `$171.82` Base)
 
-Because 2-arm SO-101 teleop already occupies both SO-101 driver boards and both SO-101 `5 V / 5 A` power supplies, simultaneous arm + hand operation requires **both** items below (**`+$20.60` total** -> `$192.42` single hand / `$307.36` pair):
+Because 2-arm SO-101 teleop already occupies both SO-101 driver boards and both SO-101 `5 V / 5 A` power supplies, simultaneous arm + hand operation requires **both** a 3rd driver board and dedicated hand power (**`+$20.60` total** -> **`$192.42`** for 1 hand with 1× `PSU-5V-5A-5521`; **`+$30.60` total** -> **`$317.36`** recommended baseline for a 16-servo pair with 2× `PSU-5V-5A-5521` — one per hand — or a single `5 V / 10 A+` rail):
 
 | Optional Item | Est. Cost | Purpose |
 | --- | ---: | --- |
 | 3rd Waveshare Serial Bus Servo Driver Board (`WS-25514`) | $10.60 | Run SO-101 STS bus and AmazingHand SCS bus concurrently over two USB ports without swapping cables |
-| Dedicated 5 V / 5 A DC Power Adapter (`PSU-5V-5A-5521`) | $10.00 | Independent 5 V rail for the hand bus during simultaneous 2-arm + hand operation (sufficient for 1 hand / 8× SCS0009; see 16-servo pair current note below) |
+| Dedicated 5 V / 5 A DC Power Adapter (`PSU-5V-5A-5521`) | $10.00 ea | Independent 5 V rail for simultaneous 2-arm + hand operation: **1× (`$10.00`)** for 1 hand (`8× SCS0009`); **2× (`$20.00`, one per hand)** or a regulated `5 V / 10 A+` rail for a dual-hand pair (`16× SCS0009`) |
 
-> **16× SCS0009 Pair Current Budget:** Each `SCS0009` draws roughly `~0.4 A` rated / `~1.0 A` stall at `6 V` (`~0.33 A` rated / `~0.83 A` stall at `5 V`), so `16` servos total `~5.3 A` rated / `~13.3 A` all-stall at `5 V`. Bench-measure total bus current while closing both hands simultaneously (`BUILD_GUIDE.md` Section 5); if sustained draw exceeds `~4.0 A` or causes servo resets, use **one `5 V / 5 A` PSU per hand** or a regulated **`5 V / 10 A+`** rail.
+> **16× SCS0009 Pair Current Budget:** At fixed load torque, DC motor current scales with torque (`I ≈ τ/Kt`), so each `SCS0009` draws roughly **`~0.4 A` rated** at both `5 V` and `6 V` while stall current scales resistively (`I ≈ V/R`) from `~1.0 A` @ `6 V` to `~0.83 A` @ `5 V`. One hand (`8× SCS0009`) totals **`~3.2 A` rated** / `~6.7 A` all-stall @ `5 V` (inside one `5 V / 5 A` brick's `4.0 A` 80% continuous budget), whereas a dual-hand pair (`16× SCS0009`) totals **`~6.4 A` rated** / `~13.3 A` all-stall @ `5 V` — exceeding a single `5 A` brick. Budget **two `5 V / 5 A` PSUs (1 per hand, `+$30.60` -> `$317.36`)** or a regulated **`5 V / 10 A+`** rail as the pair simultaneous baseline; only downgrade to a single `5 V / 5 A` brick (`+$20.60` -> `$307.36`) if inline bench ammeter testing (`BUILD_GUIDE.md` Section 5) confirms sustained dual-hand draw stays under `~4.0 A`.
 
 ---
 
@@ -91,7 +91,7 @@ Building both left and right hands amortizes both the multi-pack hardware items 
 | *For reference: mass-prorated parts basis (~360 g PLA+ + ~140 g TPE)* | *$253.09* | *Replaces `$42.99` full spools with `$9.32` consumed plastic mass (`$286.76 − $42.99 + $9.32`, not a vendor checkout total)* |
 | Add optional 3rd Waveshare driver board (`WS-25514`) | `+$10.60` | Eliminates USB cable swapping between LeRobot (STS) and AmazingHand (SCS) |
 | **Pair Cash-Out (with 3rd driver board, sequential 5 V PSU)** | **$297.36** | Sits squarely in the **$285–$305** budget band |
-| **Pair Full Simultaneous Add-On (3rd `WS-25514` `+$10.60` + dedicated `5 V / 5 A` `PSU-5V-5A-5521` `+$10.00` = `+$20.60`)** | **$307.36** | Independent USB bus + 5 V rail for simultaneous 2-arm + hand operation (outside `$285–$305` by `$2.36`; upgrade to `5 V / 10 A+` or 1 PSU per hand if 16-servo bench draw exceeds `~4.0 A`) |
+| **Pair Full Simultaneous Baseline (3rd `WS-25514` `+$10.60` + 2× `5 V / 5 A` `PSU-5V-5A-5521` `+$20.00` = `+$30.60`)** | **$317.36** | Independent USB bus + one dedicated `5 V / 5 A` rail per hand (covers `~6.4 A` rated pair draw; or swap both bricks for a single `5 V / 10 A+` rail). *Bench-verified single-PSU downgrade (`+$20.60`): **`$307.36`** only if measured dual-hand draw stays `< 4.0 A`.* |
 
 ---
 
@@ -101,9 +101,9 @@ Building both left and right hands amortizes both the multi-pack hardware items 
 
 | Dimension | Self-Sourced (1 Hand, Whole-Spool) | Self-Sourced (Pair, Whole-Spool) | Seeed Studio Complete Right-Hand Kit |
 | --- | --- | --- | --- |
-| **Cost (USD)** | **$171.82** checkout (`$133.49` parts) | **$286.76** checkout (`$297.36` w/ 3rd board; `$307.36` full simultaneous) | **$99.00** (+ shipping/tax) |
+| **Cost (USD)** | **$171.82** checkout (`$133.49` parts) | **$286.76** checkout (`$297.36` w/ 3rd board; `$317.36` pair simultaneous w/ 2 PSUs, or `$307.36` 1-PSU bench-verified) | **$99.00** (+ shipping/tax) |
 | **8× SCS0009-C001 Servos** | Included (`$72.00`, Seeed) | 16× Included (`$144.00`, Seeed) | Included |
-| **Driver Board & PSU** | `$0` SO-101 carry-over (`+$10.60` opt. 3rd board; `+$10.00` ded. 5 V PSU) | `$0` SO-101 carry-over (`+$10.60` opt. 3rd board; `+$10.00` ded. 5 V PSU) | **Included** (XIAO-compatible driver PCBA + **12 V / 3 A** 5.5×2.5 mm adapter — onboard-regulated for Seeed PCBA ONLY; **NEVER** plug into Waveshare `WS-25514` or SO-101/AmazingHand 5 V servo bus!) |
+| **Driver Board & PSU** | `$0` SO-101 carry-over (`+$10.60` opt. 3rd board; `+$10.00` ded. 5 V PSU) | `$0` SO-101 carry-over (`+$10.60` opt. 3rd board; `+$20.00` for 2× ded. 5 V/5 A PSUs, or `+$10.00` 1-PSU bench-verified) | **Included** (XIAO-compatible driver PCBA + **12 V / 3 A** 5.5×2.5 mm adapter — onboard-regulated for Seeed PCBA ONLY; **NEVER** plug into Waveshare `WS-25514` or SO-101/AmazingHand 5 V servo bus!) |
 | **Structure Material** | Self-printed PLA+ (custom colors) | Self-printed PLA+ (custom colors) | Pre-printed ABS structure included |
 | **Flexible Soft Finger Shells** | **Self-printed Filaflex 82A / eSUN TPE 83A** | **Self-printed Filaflex 82A / eSUN TPE 83A** | Standard kit shells (verify hardness/material per batch) |
 | **SO-ARM Wrist Interface** | Print community SO-ARM STL directly | Print L+R community SO-ARM STLs | Must still print SO-ARM wrist mount separately |

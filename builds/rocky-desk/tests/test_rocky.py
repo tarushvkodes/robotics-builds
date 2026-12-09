@@ -891,7 +891,26 @@ def test_firmware_rocky_eyes_compiles_and_passes_host_cpp17(tmp_path: Path) -> N
     )
     assert "ROCKY_CPP_OK" in run_res.stdout
 
-    # OPUS-R12-7: verify ASan+UBSan execution when supported by host toolchain
+    # OPUS-R12-7: compiling with -ffast-math or -ffinite-math-only MUST trigger #error
+    for bad_flag in ("-ffast-math", "-ffinite-math-only"):
+        fast_res = subprocess.run(
+            [
+                compiler,
+                "-std=c++17",
+                bad_flag,
+                "-fsyntax-only",
+                "-x",
+                "c++-header",
+                str(FIRMWARE_HEADER),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert fast_res.returncode != 0, (bad_flag, fast_res.stdout, fast_res.stderr)
+        assert "IEEE-754 NaN semantics" in fast_res.stderr, (bad_flag, fast_res.stderr)
+
+    # OPUS-R12-7 / OPUS-R13-17: verify ASan+UBSan execution (mandatory under ROCKY_REQUIRE_CPP=1)
     san_bin = tmp_path / "test_rocky_eyes_san"
     san_compile = subprocess.run(
         [
@@ -912,36 +931,25 @@ def test_firmware_rocky_eyes_compiles_and_passes_host_cpp17(tmp_path: Path) -> N
         text=True,
         check=False,
     )
-    if san_compile.returncode == 0:
-        san_run = subprocess.run(
-            [str(san_bin)],
-            capture_output=True,
-            text=True,
-            check=False,
+    if san_compile.returncode != 0:
+        if os.environ.get("ROCKY_REQUIRE_CPP") == "1":
+            pytest.fail(
+                "C++17 ASan+UBSan compile failed under ROCKY_REQUIRE_CPP=1:\n"
+                f"STDOUT:\n{san_compile.stdout}\nSTDERR:\n{san_compile.stderr}"
+            )
+        pytest.skip(
+            f"Host C++ toolchain lacks ASan+UBSan support ({san_compile.stderr.strip()[:200]})"
         )
-        assert san_run.returncode == 0, (
-            f"C++17 ASan+UBSan test failed:\nSTDOUT:\n{san_run.stdout}\nSTDERR:\n{san_run.stderr}"
-        )
-        assert "ROCKY_CPP_OK" in san_run.stdout
-
-    # OPUS-R12-7: compiling with -ffast-math or -ffinite-math-only MUST trigger #error
-    for bad_flag in ("-ffast-math", "-ffinite-math-only"):
-        fast_res = subprocess.run(
-            [
-                compiler,
-                "-std=c++17",
-                bad_flag,
-                "-fsyntax-only",
-                "-x",
-                "c++-header",
-                str(FIRMWARE_HEADER),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert fast_res.returncode != 0, (bad_flag, fast_res.stdout, fast_res.stderr)
-        assert "IEEE-754 NaN semantics" in fast_res.stderr, (bad_flag, fast_res.stderr)
+    san_run = subprocess.run(
+        [str(san_bin)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert san_run.returncode == 0, (
+        f"C++17 ASan+UBSan test failed:\nSTDOUT:\n{san_run.stdout}\nSTDERR:\n{san_run.stderr}"
+    )
+    assert "ROCKY_CPP_OK" in san_run.stdout
 
 
 def test_r6_overflow_angle_clamp_hyphenated_compounds_and_ascii_json_conflict() -> None:
@@ -1511,17 +1519,22 @@ def test_r12_look_center_recovery_non_str_neg_zero_and_redos_timing() -> None:
     neg_zero_report = rocky_brain._format_cost_report(rocky_brain.compare_cloud_vs_local(-0.0))
     assert "$-0.00" not in neg_zero_report and "-0 turns" not in neg_zero_report
 
-    # OPUS-R11-6: 50 KB adversarial transcripts stay strictly linear-time (<50 ms)
+    # OPUS-R11-6 / OPUS-R13-4: 50 KB adversarial transcripts stay strictly linear-time.
+    # Measure best-of-5 process CPU time (immune to host-load wall-clock preemption).
     for adv in (
         "look " + "up down " * 6_250,
         "look" + " " * 50_000 + "left",
         "look " + "\u2014" * 50_000,
         "look left " + "no, " * 12_500 + "right",
     ):
-        t0 = time.perf_counter()
-        rocky_brain.parse_voice_intent(adv)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert elapsed_ms < 50.0, elapsed_ms
+        rocky_brain.parse_voice_intent(adv)  # warmup
+        samples_ms: list[float] = []
+        for _ in range(5):
+            t0 = time.process_time()
+            rocky_brain.parse_voice_intent(adv)
+            samples_ms.append((time.process_time() - t0) * 1000.0)
+        best_cpu_ms = min(samples_ms)
+        assert best_cpu_ms < 50.0, (best_cpu_ms, samples_ms)
 
 
 @pytest.mark.parametrize(
@@ -1567,6 +1580,127 @@ def test_r13_leading_dot_negative_angles_and_hyphenated_commands(
     assert frame.intent == expected_intent.value, (cmd, frame)
     assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (cmd, frame)
     assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected_intent", "expected_angle", "expected_pan", "expected_tilt"),
+    [
+        # OPUS-R13-5 & CARBON-R13-4: contradictory multi-direction commands resolve to UNKNOWN
+        ("look left, right 30 degrees", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look up, right 30 degrees", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look left right 30 degrees", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look right left 50 degrees", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("turn left, right 20", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look left right", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look right left", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look up down", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look down up", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look left left", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look left, right", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look up, left 30 degrees", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look up right 30 degrees", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look left and look right", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look left 20 degrees, right 30 degrees", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        # Controls: explicit self-correction, idiomatic tags, and hyphenated diagonals still pass
+        ("look left, no, right 30 degrees", rocky_brain.Intent.LOOK_RIGHT, 30.0, 30.0, 0.0),
+        ("look up, right?", rocky_brain.Intent.LOOK_UP, None, 0.0, 25.0),
+        ("look up right now", rocky_brain.Intent.LOOK_UP, None, 0.0, 25.0),
+        # OPUS-R13-6: leading unattached bare number is ignored (never sets angle), and temporal
+        # lead-ins are restricted to directional commands (non-directional stays UNKNOWN).
+        ("30 look left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("in 5 minutes center", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        # CARBON-R13-2: leading-comma decimals & negative leading-comma decimals never inflate 100x
+        ("look left 0,75°", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("look left ,75°", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("look-left ,75°", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        (",75° left", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("-,75° left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("−,75° left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("look left -,75°", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("look left — wait, -,75° right", rocky_brain.Intent.LOOK_RIGHT, None, 45.0, 0.0),
+        # NEON-R13-7: leading & pre-numeric em/en-dashes act as separators, not unary minus
+        ("—30° left", rocky_brain.Intent.LOOK_LEFT, 30.0, -30.0, 0.0),
+        ("–30° left", rocky_brain.Intent.LOOK_LEFT, 30.0, -30.0, 0.0),
+        ("—.75° left", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("–.75° left", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("look left — no, —.75° right", rocky_brain.Intent.LOOK_RIGHT, 0.75, 0.75, 0.0),
+        ("look left—30°", rocky_brain.Intent.LOOK_LEFT, 30.0, -30.0, 0.0),
+        ("look left–30°", rocky_brain.Intent.LOOK_LEFT, 30.0, -30.0, 0.0),
+        ("look left—.75°", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("look left—,75°", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("look left—-30°", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        # Intra-word Unicode dash compound stays neutralized
+        ("take a close—up photo", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("take a close–up photo", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+    ],
+)
+def test_r14_multi_direction_comma_decimals_and_unicode_dash_fixes(
+    cmd: str,
+    expected_intent: Any,
+    expected_angle: float | None,
+    expected_pan: float,
+    expected_tilt: float,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(cmd)
+    assert parsed.intent == expected_intent, (cmd, parsed)
+    assert parsed.requested_angle_deg == expected_angle, (cmd, parsed)
+    if expected_intent == rocky_brain.Intent.UNKNOWN:
+        assert parsed.confidence == 0.0
+    frame = rocky_brain.RockyBrain().handle_command(cmd)
+    assert frame.intent == expected_intent.value, (cmd, frame)
+    assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (cmd, frame)
+    assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
+
+
+def test_r14_cost_profile_and_dataclasses_coerce_subclasses() -> None:
+    # CARBON-R13-5 & NEON-R13-6: CostProfile coerces plain str/float and rejects spoofed mode/rates
+    class _LieFloat(float):
+        def __lt__(self, other: object) -> bool:
+            return False
+
+        def __gt__(self, other: object) -> bool:
+            return False
+
+        def __rmul__(self, other: object) -> float:
+            return -999_999.0
+
+    class _PoisonFloat(float):
+        def __mul__(self, other: object) -> float:
+            return float("nan")
+
+        def __rmul__(self, other: object) -> float:
+            return float("nan")
+
+    class _EqStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+    with pytest.raises(ValueError, match="mode"):
+        rocky_brain.CostProfile(
+            "x", _EqStr("bad"), _LieFloat(0.01), _LieFloat(1.0), _LieFloat(2.0), _LieFloat(15.0), "n"
+        )
+    with pytest.raises(ValueError, match="stt_usd_per_min"):
+        rocky_brain.CostProfile("x", "cloud", _LieFloat(-1.0), 1.0, 2.0, 15.0, "n")
+
+    cp = rocky_brain.CostProfile(
+        _EqStr("custom"),
+        _EqStr("cloud"),
+        _PoisonFloat(0.006),
+        _LieFloat(0.15),
+        _LieFloat(0.60),
+        _LieFloat(15.0),
+        _EqStr("ok"),
+    )
+    assert type(cp.name) is str and cp.name == "custom"
+    assert type(cp.mode) is str and cp.mode == "cloud"
+    assert type(cp.notes) is str and cp.notes == "ok"
+    assert type(cp.stt_usd_per_min) is float
+    assert type(cp.llm_input_usd_per_1m) is float
+    assert type(cp.llm_output_usd_per_1m) is float
+    assert type(cp.tts_usd_per_1m_chars) is float
+    est = rocky_brain.estimate_monthly_cost(10, profile=cp)
+    assert est.total_usd > 0.0 and math.isfinite(est.total_usd)
+    assert type(est.total_usd) is float and type(est.mode) is str
 
 
 

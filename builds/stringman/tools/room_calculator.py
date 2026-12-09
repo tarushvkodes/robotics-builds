@@ -976,21 +976,13 @@ def _sample(spec: RoomSpec, x: float, y: float, z: float) -> Sample:
 
 
 def _require_grid_count(name: str, count: object) -> int:
-    if (
-        isinstance(count, bool)
-        or not isinstance(count, int)
-        or not (2 <= count <= MAX_GRID_COUNT)
-    ):
-        raise ValueError(
-            f"{name} must be an integer in [2, {MAX_GRID_COUNT}], got {_safe_repr(count)}"
-        )
-    return count
+    return _require_int_in_range(name, count, 2, MAX_GRID_COUNT)
 
 
 def evaluate_workspace(spec: RoomSpec, nx: int = 24, ny: int = 24, nz: int = 12) -> Workspace:
-    _require_grid_count("nx", nx)
-    _require_grid_count("ny", ny)
-    _require_grid_count("nz", nz)
+    nx = _require_grid_count("nx", nx)
+    ny = _require_grid_count("ny", ny)
+    nz = _require_grid_count("nz", nz)
     xs, ys, zs = (
         cell_centers(spec.length_m, nx),
         cell_centers(spec.width_m, ny),
@@ -1001,8 +993,8 @@ def evaluate_workspace(spec: RoomSpec, nx: int = 24, ny: int = 24, nz: int = 12)
 
 
 def evaluate_section(spec: RoomSpec, nx: int = 24, nz: int = 24) -> Section:
-    _require_grid_count("nx", nx)
-    _require_grid_count("nz", nz)
+    nx = _require_grid_count("nx", nx)
+    nz = _require_grid_count("nz", nz)
     lo, hi = spec.floor_reach_z_m, spec.anchor_z_m
     zs = tuple(lo + (k + 0.5) * (hi - lo) / nz for k in range(nz))
     y = spec.width_m / 2.0
@@ -1038,8 +1030,8 @@ def center_column(spec: RoomSpec) -> CenterColumn:
 
 
 def floor_capacity(spec: RoomSpec, nx: int = 24, ny: int = 24) -> FloorCapacity:
-    _require_grid_count("nx", nx)
-    _require_grid_count("ny", ny)
+    nx = _require_grid_count("nx", nx)
+    ny = _require_grid_count("ny", ny)
     z = spec.floor_reach_z_m
     exits = line_exits(spec)
     gripper_weight = spec.gripper_mass_kg * G
@@ -1161,8 +1153,10 @@ def power_line_budget(
 def analyze(
     spec: RoomSpec, nx: int = 24, ny: int = 24, nz: int = 12, section_nz: int = 24
 ) -> RoomAnalysis:
-    for name, count in (("nx", nx), ("ny", ny), ("nz", nz), ("section_nz", section_nz)):
-        _require_grid_count(name, count)
+    nx = _require_grid_count("nx", nx)
+    ny = _require_grid_count("ny", ny)
+    nz = _require_grid_count("nz", nz)
+    section_nz = _require_grid_count("section_nz", section_nz)
     lines = line_plans(spec)
     return RoomAnalysis(
         spec=spec,

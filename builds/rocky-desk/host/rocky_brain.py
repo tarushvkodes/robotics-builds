@@ -74,6 +74,27 @@ class ParsedIntent:
     requested_angle_deg: float | None = None
     confidence: float = 1.0
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.intent, Intent):
+            raise TypeError(f"ParsedIntent.intent must be an Intent (got {_safe_repr(self.intent)})")
+        object.__setattr__(self, "raw_text", _require_plain_str("ParsedIntent.raw_text", self.raw_text))
+        object.__setattr__(
+            self,
+            "normalized_text",
+            _require_plain_str("ParsedIntent.normalized_text", self.normalized_text),
+        )
+        if self.requested_angle_deg is not None:
+            object.__setattr__(
+                self,
+                "requested_angle_deg",
+                _require_finite_number("ParsedIntent.requested_angle_deg", self.requested_angle_deg),
+            )
+        object.__setattr__(
+            self,
+            "confidence",
+            _require_finite_number("ParsedIntent.confidence", self.confidence),
+        )
+
 
 @dataclass(frozen=True)
 class HeadFrame:
@@ -90,6 +111,29 @@ class HeadFrame:
     blink: bool
     spoken_reply: str
     sleeping_gated: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "schema", _require_plain_str("HeadFrame.schema", self.schema))
+        object.__setattr__(self, "intent", _require_plain_str("HeadFrame.intent", self.intent))
+        object.__setattr__(self, "state", _require_plain_str("HeadFrame.state", self.state))
+        object.__setattr__(self, "pan_deg", _require_finite_number("HeadFrame.pan_deg", self.pan_deg))
+        object.__setattr__(
+            self, "tilt_deg", _require_finite_number("HeadFrame.tilt_deg", self.tilt_deg)
+        )
+        object.__setattr__(self, "pupil_x", _require_finite_number("HeadFrame.pupil_x", self.pupil_x))
+        object.__setattr__(self, "pupil_y", _require_finite_number("HeadFrame.pupil_y", self.pupil_y))
+        object.__setattr__(
+            self,
+            "eyelid_openness",
+            _require_finite_number("HeadFrame.eyelid_openness", self.eyelid_openness),
+        )
+        object.__setattr__(self, "blink", bool(self.blink))
+        object.__setattr__(
+            self,
+            "spoken_reply",
+            _require_plain_str("HeadFrame.spoken_reply", self.spoken_reply),
+        )
+        object.__setattr__(self, "sleeping_gated", bool(self.sleeping_gated))
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-ready dictionary matching the `rocky.head.v1` schema."""
@@ -232,6 +276,15 @@ def _require_int_value(name: str, value: object) -> int:
         raise TypeError(f"{name} must be an integer (got {_safe_repr(value)})") from exc
 
 
+def _require_plain_str(name: str, value: object) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a str (got {_safe_repr(value)})")
+    try:
+        return str.__str__(value)
+    except Exception as exc:
+        raise TypeError(f"{name} must be a str (got {_safe_repr(value)})") from exc
+
+
 @dataclass(frozen=True)
 class CostProfile:
     """Parametric pricing model for a voice-enabled desk companion."""
@@ -245,10 +298,21 @@ class CostProfile:
     notes: str
 
     def __post_init__(self) -> None:
-        if self.mode not in ("cloud", "local"):
+        name_str = _require_plain_str("CostProfile.name", self.name)
+        notes_str = _require_plain_str("CostProfile.notes", self.notes)
+        mode_str: str | None = None
+        if isinstance(self.mode, str):
+            try:
+                mode_str = str.__str__(self.mode)
+            except Exception:  # noqa: BLE001
+                mode_str = None
+        if mode_str not in ("cloud", "local"):
             raise ValueError(
                 f"CostProfile.mode must be 'cloud' or 'local' (got {_safe_repr(self.mode)})"
             )
+        object.__setattr__(self, "name", name_str)
+        object.__setattr__(self, "mode", mode_str)
+        object.__setattr__(self, "notes", notes_str)
         for field_name, val in (
             ("stt_usd_per_min", self.stt_usd_per_min),
             ("llm_input_usd_per_1m", self.llm_input_usd_per_1m),
@@ -261,6 +325,7 @@ class CostProfile:
                     f"CostProfile.{field_name} must be in [0, {_MAX_COST_RATE_USD:.0f}] "
                     f"(got {_safe_repr(val)})"
                 )
+            object.__setattr__(self, field_name, rate)
 
 
 CLOUD_DEFAULT_PROFILE = CostProfile(
@@ -299,6 +364,36 @@ class MonthlyCostEstimate:
     tts_usd: float
     total_usd: float
     notes: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "profile_name", _require_plain_str("MonthlyCostEstimate.profile_name", self.profile_name)
+        )
+        object.__setattr__(self, "mode", _require_plain_str("MonthlyCostEstimate.mode", self.mode))
+        object.__setattr__(
+            self,
+            "interactions_per_day",
+            _require_finite_number("MonthlyCostEstimate.interactions_per_day", self.interactions_per_day),
+        )
+        object.__setattr__(
+            self,
+            "days_per_month",
+            _require_int_value("MonthlyCostEstimate.days_per_month", self.days_per_month),
+        )
+        for fname in (
+            "monthly_interactions",
+            "stt_usd",
+            "llm_usd",
+            "vision_usd",
+            "tts_usd",
+            "total_usd",
+        ):
+            object.__setattr__(
+                self,
+                fname,
+                _require_finite_number(f"MonthlyCostEstimate.{fname}", getattr(self, fname)),
+            )
+        object.__setattr__(self, "notes", _require_plain_str("MonthlyCostEstimate.notes", self.notes))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -361,7 +456,7 @@ def clamp_tilt(tilt_deg: float) -> float:
 
 
 _IDIOMATIC_RIGHT_RE = re.compile(
-    r"(?:(?<!\brocky)(?<!\bbuddy)(?<!\bpal),\s*(?:all\s+)?right\s*\??(?=\s|$|[.!?])|\ball\s+right\b|"
+    r"(?:(?<!\brocky)(?<!\bbuddy)(?<!\bpal),\s*(?:all\s+)?right\s*\?\s*$|\ball\s+right\b|"
     r"(?<![-\u2010-\u2015\u2212])\bright\s+(?:now|away|here|there)\b)",
     re.IGNORECASE,
 )
@@ -451,8 +546,12 @@ _MAX_TRANSCRIPT_CHARS = 65_536
 _MAX_TRANSCRIPT_WORDS = 64
 _MAX_NON_DIGIT_TOKEN_CHARS = 256
 
-# Single shared prefix/suffix grammar used for BOTH non-directional (wake/sleep/center)
-# and directional (look/turn/tilt) command families so their accepted lead-ins never diverge.
+# Shared greeting/vocative/polite prefix and suffix grammar used by non-directional
+# (wake/sleep/center) and directional (look/turn/tilt) command families. Directional verb
+# commands intentionally accept two extra ignored lead-ins that non-directional commands do
+# not: a temporal phrase ("in 5 minutes look left") and a bare unattached leading number
+# (e.g. "all right 15, look left" / "30 look left" after stripping "all right"); in both
+# cases the leading number is ignored and never parsed as an angle.
 _COMMAND_GREETING = r"(?:hey|hi|ok|okay|yo|hello|alright|all\s+right)"
 _COMMAND_VOCATIVE = r"(?:rocky|buddy|pal)"
 _COMMAND_POLITE_LEAD = (
@@ -470,12 +569,12 @@ _COMMAND_PREFIX_NORM = (
     rf"(?:{_COMMAND_POLITE_LEAD}\s+)*"
 )
 _TEMPORAL_LEAD = (
-    r"(?:(?:in|after)\s+(?:a|an|\d+(?:\.\d+)?|\.\d+)\s+"
+    r"(?:(?:in|after)\s+(?:a|an|\d+(?:\.\d+)?)\s+"
     r"(?:seconds?|secs?|minutes?|mins?|moments?|bit)\s*,?\s+)?"
 )
 _DIR_VERB_PREFIX_RE = re.compile(
     rf"^(?:{_COMMAND_PREFIX_BODY}{_TEMPORAL_LEAD}{_COMMAND_PREFIX_BODY}|"
-    rf"(?:\d+(?:\.\d+)?|\.\d+)\s+{_COMMAND_PREFIX_BODY})$",
+    rf"\d+(?:\.\d+)?\s+{_COMMAND_PREFIX_BODY})$",
     re.IGNORECASE,
 )
 _SPATIAL_PREFIX_RE = re.compile(
@@ -499,10 +598,10 @@ _COMMAND_SUFFIX_NORM = (
 _NUM_DEG_TOKEN = (
     r"-?(?:\d+(?:,\d{3})*(?:[.,]\d+)?|[.,]\d+)(?:\s*(?:(?:deg|degs|degree|degrees)\b|°))?"
 )
-# Strip leading clause punctuation while NEVER stripping '.' before a digit ('.75°')
-# or '-' before a digit/leading-dot digit ('-30°', '-.75°').
+# Strip leading clause punctuation while NEVER stripping '.' or ',' before a digit
+# ('.75°', ',75°') or '-'/'−' before a digit or leading-separator decimal ('-30°', '-.75°', '-,75°').
 _LEAD_PUNCT_RE = re.compile(
-    r"^(?:[\s,;:\u2013\u2014\u2015\u00ad\u2043\u30fc]|\.(?!\d)|[-\u2212](?!\.?\d))+"
+    r"^(?:[\s;:\u2013\u2014\u2015\u00ad\u2043\u30fc]|[.,](?!\d)|[-\u2212](?![.,]?\d))+"
 )
 _NON_DIR_COMMAND_SUFFIX_RE = re.compile(
     rf"^{_POLITE_TAIL}[\s!?.]*$",
@@ -535,11 +634,20 @@ def _normalize_unicode_dashes(text: str) -> str:
         if ch in _CLAUSE_BREAK_DASHES:
             prev_ch = text[idx - 1] if idx > 0 else ""
             next_ch = text[idx + 1] if idx + 1 < n else ""
+            next_is_num = next_ch.isdigit() or (
+                next_ch in ".," and idx + 2 < n and text[idx + 2].isdigit()
+            )
             prefix_tail = "".join(out[-32:])
             rest_head = text[idx + 1 : idx + 33]
             if (
-                prev_ch.isspace()
+                not prev_ch
+                or not next_ch
+                or prev_ch.isspace()
                 or next_ch.isspace()
+                or prev_ch in ",;:([{"
+                or next_ch in "-\u2212"
+                or (ch in ("\u2014", "\u2015") and next_is_num)
+                or (ch == "\u2013" and next_is_num and not prev_ch.isdigit())
                 or _CLAUSE_DASH_LEAD_RE.search(prefix_tail) is not None
                 or _CLAUSE_DASH_TRAIL_RE.search(rest_head) is not None
             ):
@@ -579,7 +687,9 @@ def _neutralize_hyphen_up_down(text: str) -> str:
             and _SPATIAL_PREFIX_RE.search(prefix)
             and _SPATIAL_SUFFIX_RE.search(suffix)
         ):
-            return token
+            # Resolve hyphenated diagonals ("up-left", "left-up") to their primary direction
+            # so unhyphenated multi-direction contradictions can be rejected unconditionally.
+            return token.split("-", 1)[0]
         if (
             token in _NON_DIR_COMMAND_HYPHEN_ALLOWLIST
             and _COMMAND_PREFIX_RE.search(prefix)
@@ -616,9 +726,11 @@ def _normalize_text(text: str) -> str:
     # ("morning wake-up call", "system power-down menu", "DNS look-up", "left-over pizza", "1-up")
     # are collapsed and cannot spuriously trigger WAKE/SLEEP/LOOK_* intents.
     lowered = _neutralize_hyphen_up_down(lowered)
-    # Strip thousands separators (e.g. 1,000 or 1,000,000) before normalizing decimal commas (e.g. 30,5).
+    # Strip thousands separators (e.g. 1,000 or 1,000,000) before normalizing decimal commas
+    # (e.g. 30,5 -> 30.5 and leading-comma decimals ",75°" / "-,75°" -> "0.75°" / "-0.75°").
     lowered = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", lowered)
     lowered = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))", ".", lowered)
+    lowered = re.sub(r"(?<![\w.,]),(\d+)", r"0.\1", lowered)
     # Preserve Unicode degree symbol (°) as explicit "deg" token before stripping punctuation,
     # and normalize leading-dot decimals (".75 degrees" -> "0.75 degrees") before stripping stray dots.
     lowered = re.sub(r"(?<=\d)\s*°", " deg ", lowered)
@@ -771,7 +883,6 @@ _POST_DIR_HOLD = (
 )
 _POST_DIR_WINDOW_RE = re.compile(
     r"^(?:"
-    r"(?:\s+(?:left(?:wards?)?|right(?:wards?)?|up(?:wards?)?|down(?:wards?)?))?"
     rf"(?:\s+{_POST_DIR_TARGET})?"
     rf"(?:\s+{_POST_DIR_DEGREE_MOD})?"
     rf"(?:\s+{_POST_DIR_ANGLE})?"
@@ -785,7 +896,8 @@ _POST_DIR_WINDOW_RE = re.compile(
 )
 _SELF_CORRECTION_SEP_RE = re.compile(
     r"(?:\s*[\u2013\u2014\u2015]\s*|[,;:]\s*|\s+-\s+|\s+(?=no\b|i\s+mean\b))"
-    r"\b(?:no\s*,?\s*wait|no|wait|i\s+mean|actually)\b\s*[,;:\u2013\u2014\u2015-]*\s*",
+    r"\b(?:no\s*,?\s*wait|no|wait|i\s+mean|actually)\b"
+    r"\s*(?:[;:\u2013\u2014\u2015]|,(?!\d)|-(?![.,]?\d))*\s*",
     re.IGNORECASE,
 )
 _PRE_ANGLE_DEG_REQ = r"-?\d+(?:\.\d+)?\s*(?:deg|degs|degree|degrees)\s+"

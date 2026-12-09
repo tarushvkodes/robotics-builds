@@ -3475,6 +3475,198 @@ def test_r13_psu_current_ranges_components_and_ws25514_forbidden_bundles(tmp_pat
         assert not rep.ok, (bad_drv, rep.issues)
 
 
+def test_r14_tight_vx_multiport_usb_compat_bundles_glued_c013_and_psu_edges(
+    tmp_path: Path,
+) -> None:
+    base_rows = _load_repo_bom_rows()
+
+    # NEON-R13-1: compact Vx ratings (12Vx5A, 12Vx1, 5Vx5A) parsed cleanly without matching L5VX1
+    assert vs._extract_volts("L5VX1") == []
+    assert vs._extract_volts("ADC5V") == []
+    assert vs._extract_volts("DC5V") == [5.0]
+    assert vs._extract_volts("5Vx5A") == [5.0]
+    assert vs._extract_volts("5VX5A") == [5.0]
+    assert vs._extract_volts("12Vx5A") == [12.0]
+    assert vs._extract_volts("12Vx1") == [12.0]
+
+    rows_12vx = [list(r) for r in base_rows]
+    rows_12vx[4][2] = "5V 5A / 12Vx5A Dual-Rail Power Supply"
+    rows_12vx[4][3] = "PSU-DUAL"
+    rep_12vx = vs.validate_bom_csv(_write_bom_csv(tmp_path / "r14_12vx_psu.csv", rows_12vx))
+    assert not rep_12vx.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep_12vx.issues}
+
+    rows_12vx_only = [list(r) for r in base_rows]
+    rows_12vx_only[4][2] = "12Vx5A DC Power Supply"
+    rows_12vx_only[4][3] = "PSU-01"
+    rep_12vx_only = vs.validate_bom_csv(
+        _write_bom_csv(tmp_path / "r14_12vx_only.csv", rows_12vx_only)
+    )
+    assert not rep_12vx_only.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep_12vx_only.issues}
+
+    rows_srv_12vx = [list(r) for r in base_rows]
+    rows_srv_12vx[0][2] = "Feetech STS3215-C001 Smart Bus Servo (7.4V, 12Vx1, 1/345)"
+    rows_srv_12vx[0][3] = "STS3215-C001"
+    rep_srv_12vx = vs.validate_bom_csv(_write_bom_csv(tmp_path / "r14_12vx_srv.csv", rows_srv_12vx))
+    assert not rep_srv_12vx.ok and (
+        {"FORBIDDEN_12V_C047", "WRONG_SERVO_VOLTAGE"} & {i.code for i in rep_srv_12vx.issues}
+    )
+
+    rows_5vx = [list(r) for r in base_rows]
+    rows_5vx[4][2] = "5Vx5A DC Power Supply"
+    rows_5vx[4][3] = "PSU-01"
+    rep_5vx = vs.validate_bom_csv(_write_bom_csv(tmp_path / "r14_5vx_ok.csv", rows_5vx))
+    assert rep_5vx.ok, rep_5vx.issues
+
+    # NEON-R13-2 / CARBON-R13-3 / OPUS-R13-12: multi-port USB supplies fail closed regardless of noun/plural/10+/Type-C/USBC
+    multi_usb_bad = (
+        ("5V 6A USB Charger (2 Ports)", "USB-2P"),
+        ("5V 8A 4-Ports USB Wall Charger", "USB-4P"),
+        ("5V 10A 10-Port USB Charging Station", "USB-10P"),
+        ("Dual Type-C 5V 6A Charger", "USBC-2P"),
+        ("2-Port USBC 5V 6A Wall Charger", "USBC-2P"),
+        ("5V 6A USB Power Adapter (2 Outputs)", "USB-2O"),
+        ("5V 6A USB-C Charger (2 Ports)", "USBC-2P"),
+        ("Dual USB 5V 6A Power Supply", "MEANWELL-01"),
+        ("2-Port USB 5V 6A Power Supply", "MEANWELL-01"),
+        ("Multi-Port USB 5V 6A Adapter", "MEANWELL-01"),
+        ("Dual USB Power Supply 5V 6A", "GENERIC-PSU"),
+        ("Quad USB PSU 5V 8A", "GENERIC-PSU"),
+        ("Dual USB Wall Wart 5V 6A", "GENERIC-PSU"),
+        ("2-Port USB Power Supply 5V 6A", "GENERIC-PSU"),
+    )
+    for idx, (bad_item, pn) in enumerate(multi_usb_bad):
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = bad_item
+        rows[4][3] = pn
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r14_usb_bad_{idx}.csv", rows))
+        assert not rep.ok, (bad_item, rep.issues)
+        assert "MISSING_PSU_CURRENT" in {i.code for i in rep.issues}, (bad_item, rep.issues)
+
+    # OPUS-R13-14: explicit per-port escape passes, and two-pass suffix-first/prefix-first amp extraction
+    for idx, (ok_item, pn) in enumerate(
+        (
+            ("Dual USB Charger 5V 6A, 6A per port", "USB-PERPORT"),
+            ("5V 5A Single-Port USB-C Power Supply", "USBC-1P"),
+            ("5V Power Supply 6A peak 5A continuous", "PSU-PASS2"),
+            ("5V Power Supply 5A Peak 6A", "PSU-PASS1"),
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = ok_item
+        rows[4][3] = pn
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r14_usb_ok_{idx}.csv", rows))
+        assert rep.ok, (ok_item, rep.issues)
+
+    # Distinguishes prefix-first ("4A Peak 6A" -> min 4A) vs suffix-first ("6A peak 4A continuous" -> min 4A):
+    # both MUST fail validate_bom_csv with INSUFFICIENT_PSU_CURRENT.
+    for idx, low_cont_item in enumerate(
+        (
+            "5V Power Supply 6A peak 4A continuous",
+            "5V Power Supply 4A Peak 6A",
+        )
+    ):
+        assert min(vs._extract_output_amps(low_cont_item)) == 4.0, low_cont_item
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = low_cont_item
+        rows[4][3] = "PSU-LOWCONT"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r14_pass_diff_{idx}.csv", rows))
+        assert not rep.ok and "INSUFFICIENT_PSU_CURRENT" in {i.code for i in rep.issues}, (
+            low_cont_item,
+            rep.issues,
+        )
+
+    # NEON-R13-3 / CARBON-R13-3: _SERVO_COMPAT_CLAUSE_RE never strips compat clauses before bundle cues
+    bundled_driver_rows = (
+        ("Waveshare Bus Servo Adapter (A) for STS3215 x 6", "WS-25514"),
+        ("Waveshare Bus Servo Adapter (A) for STS3215 (6 pcs)", "WS-25514"),
+        ("Waveshare Bus Servo Adapter (A) for STS3215 + 6 servos", "WS-25514"),
+        ("Waveshare Bus Servo Adapter (A) for STS3215 w/ 6 servos", "WS-25514"),
+        ("Waveshare Bus Servo Adapter (A) for STS3215-C001 x 6", "WS-25514"),
+        ("Waveshare Bus Servo Adapter (A) for STS3215 x 2 servos", "WS-25514"),
+        ("WS-25514 for STS3215 (includes 2 servos)", "WS-25514"),
+        ("WS-25514 compatible with STS3215 (with 6 servos)", "WS-25514"),
+        ("WS-25514 for SCS0009 (pack of 4)", "WS-25514"),
+        ("WS-25514 for STS3215, includes 2 servos", "WS-25514"),
+        ("Waveshare Bus Servo Adapter (A) (includes 2 servos)", "WS-25514"),
+    )
+    for idx, (bad_drv, pn) in enumerate(bundled_driver_rows):
+        assert not vs._is_driver_board_row(bad_drv, pn), bad_drv
+        assert vs._is_servo_row(bad_drv, pn), bad_drv
+        rows = [list(r) for r in base_rows]
+        rows[3][2] = bad_drv
+        rows[3][3] = pn
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r14_drv_bundle_{idx}.csv", rows))
+        assert not rep.ok, (bad_drv, rep.issues)
+
+    # Pure compatibility clauses and board-only packs still pass cleanly
+    for idx, ok_drv in enumerate(
+        (
+            "Waveshare Bus Servo Adapter (A) for STS3215 Servos",
+            "Waveshare Bus Servo Adapter (A) (compatible with STS3215)",
+            "Waveshare Bus Servo Adapter (A) (2-pack)",
+        )
+    ):
+        assert vs._is_driver_board_row(ok_drv, "WS-25514"), ok_drv
+        assert not vs._is_servo_row(ok_drv, "WS-25514"), ok_drv
+
+    # OPUS-R13-13: glued C013 caught identically to C047 in both part_number and item
+    for idx, (drv_item, drv_pn) in enumerate(
+        (
+            ("Waveshare Serial Bus Servo Driver Board", "WS-25514C013"),
+            ("Waveshare Serial Bus Servo Driver Board + SCS0009C013", "WS-25514"),
+            ("Waveshare Serial Bus Servo Driver Board", "WS-25514C047"),
+        )
+    ):
+        assert not vs._is_driver_board_row(drv_item, drv_pn), (drv_item, drv_pn)
+        rows = [list(r) for r in base_rows]
+        rows[3][2] = drv_item
+        rows[3][3] = drv_pn
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r14_glued_forb_{idx}.csv", rows))
+        assert not rep.ok, (drv_item, drv_pn, rep.issues)
+        codes = {i.code for i in rep.issues}
+        assert "MISSING_DRIVER_BOARD" in codes, (drv_item, drv_pn, codes)
+        assert ("FORBIDDEN_12V_C047" in codes) or ("FORBIDDEN_VARIANT" in codes), (
+            drv_item,
+            drv_pn,
+            codes,
+        )
+
+    # NEON-R13-5: accessory barrel-cable bypass closed; IEC fuse 250V & (AC 50/60Hz) (1.5A) pass
+    for idx, bad_cable_psu in enumerate(
+        (
+            "5V Power Supply with 5V 5A barrel cable",
+            "5V Power Supply with 5V 10A barrel cable",
+            "5V Power Supply w/ 5V 10A barrel cable",
+            "5V Power Supply + 5V 10A 5.5x2.1mm barrel cable",
+            "5V Power Supply (F5A/250V)",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = bad_cable_psu
+        rows[4][3] = "PSU-NOAMP"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r14_cable_bad_{idx}.csv", rows))
+        assert not rep.ok, (bad_cable_psu, rep.issues)
+        assert "MISSING_PSU_CURRENT" in {i.code for i in rep.issues}, (bad_cable_psu, rep.issues)
+
+    for idx, ok_edge_psu in enumerate(
+        (
+            "5V 5A DC Power Supply (T3.15A/250V fuse)",
+            "5V 5A DC Power Supply (T3.15A 250V)",
+            "5V 5A DC Power Supply (F5A/250V)",
+            "5V 5A DC Power Supply (T3.15A/125V fuse)",
+            "5V 5A DC Power Supply (AC 50/60Hz) (1.5A)",
+            "5V 5A DC Barrel Jack",
+            "5V 5A Power Supply with 5V 10A barrel cable",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = ok_edge_psu
+        rows[4][3] = "PSU-5V5A"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r14_edge_ok_{idx}.csv", rows))
+        assert rep.ok, (ok_edge_psu, rep.issues)
+
+
+
 
 
 

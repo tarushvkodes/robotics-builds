@@ -2146,6 +2146,7 @@ def test_r12_exact_on_edge_stability_margin_far_hulls_gait_validation_and_badstr
 
 
 def test_r13_float_gait_coercion_immutability_left_limit_preflight_and_big_int_margin() -> None:
+    from collections.abc import Mapping
     from types import MappingProxyType
 
     bot = hs.default_hexapod()
@@ -2159,7 +2160,7 @@ def test_r13_float_gait_coercion_immutability_left_limit_preflight_and_big_int_m
             f"float copy of {name}",
         )
         assert isinstance(float_g.duty_factor, Fraction)
-        assert isinstance(float_g.swing_start, MappingProxyType)
+        assert isinstance(float_g.swing_start, Mapping) and not isinstance(float_g.swing_start, dict)
         assert float_g.duty_factor == exact_g.duty_factor
         assert dict(float_g.swing_start) == dict(exact_g.swing_start)
         r_ex = hs.simulate_gait(bot, exact_g, steps=120)
@@ -2236,6 +2237,139 @@ def test_r13_float_gait_coercion_immutability_left_limit_preflight_and_big_int_m
     assert m_out == pytest.approx(-math.sqrt(0.5), rel=1e-12) and m_out < 0.0
     assert m_on == 0.0
     assert m_in == pytest.approx(math.sqrt(0.5), rel=1e-12) and m_in > 0.0
+
+
+def test_r14_gait_pickle_asdict_dataclass_immutability_exact_hull_3s_lipo_rational_and_pipe_cap() -> None:
+    import copy
+    import pickle
+
+    # OPUS-R13-7: Gait stays immutable AND supports deepcopy, pickle round-trip, and dataclasses.asdict
+    for g in hs.GAITS.values():
+        assert copy.deepcopy(g) == g
+        assert pickle.loads(pickle.dumps(g)) == g
+        as_d = dataclasses.asdict(g)
+        assert as_d["name"] == g.name
+        assert dict(as_d["swing_start"]) == dict(g.swing_start)
+        with pytest.raises(TypeError):
+            g.swing_start["LF"] = Fraction(1, 3)  # type: ignore[index]
+
+    # NEON-R13-6: mutable caller lists are frozen to tuples; numeric subclasses cannot bypass invariants
+    coxa_l = [-45.0, 45.0]
+    femur_l = [-60.0, 90.0]
+    tibia_l = [-150.0, -20.0]
+    jl = hs.JointLimits(coxa_deg=coxa_l, femur_deg=femur_l, tibia_deg=tibia_l)  # type: ignore[arg-type]
+    coxa_l[0] = math.nan
+    assert type(jl.coxa_deg) is tuple and jl.coxa_deg == (-45.0, 45.0)
+
+    base_hp = hs.default_hexapod()
+    com_l = [0.0, 0.0]
+    legs_l = list(base_hp.legs)
+    hp = dataclasses.replace(base_hp, legs=legs_l, com_offset=com_l)  # type: ignore[arg-type]
+    com_l[0] = math.nan
+    legs_l.clear()
+    assert type(hp.com_offset) is tuple and hp.com_offset == (0.0, 0.0)
+    assert type(hp.legs) is tuple and len(hp.legs) == 6
+    assert hs.simulate_gait(hp, "tripod", steps=6).passed() is True
+
+    base_des = hs.recommended_design()
+    rails_l = list(base_des.rails)
+    gpio_l = list(base_des.gpio)
+    des = dataclasses.replace(base_des, rails=rails_l, gpio=gpio_l)  # type: ignore[arg-type]
+    rails_l.clear()
+    gpio_l.clear()
+    assert type(des.rails) is tuple and len(des.rails) == 3
+    assert type(des.gpio) is tuple and len(des.gpio) == 2
+
+    class _LieFloat(float):
+        def __lt__(self, other: object) -> bool:
+            return False
+
+        def __le__(self, other: object) -> bool:
+            return True
+
+        def __gt__(self, other: object) -> bool:
+            return False
+
+        def __ge__(self, other: object) -> bool:
+            return True
+
+    class _AlwaysLtFloat(float):
+        def __lt__(self, other: object) -> bool:
+            return True
+
+    class _PoisonFloat(float):
+        def __mul__(self, other: object) -> float:
+            return float("nan")
+
+        def __rmul__(self, other: object) -> float:
+            return float("nan")
+
+    with pytest.raises(ValueError, match="burst_a"):
+        hs.Rail("r", "src", 6.0, continuous_a=_LieFloat(20.0), burst_a=_LieFloat(5.0))
+    with pytest.raises(ValueError, match="cell voltages"):
+        hs.Battery(
+            loaded_cutoff_cell_v=_AlwaysLtFloat(5.0),
+            nominal_cell_v=_AlwaysLtFloat(3.7),
+            full_cell_v=_AlwaysLtFloat(2.0),
+        )
+    with pytest.raises(ValueError, match="mcu limits"):
+        hs.Mcu(
+            pin_recommended_a=_LieFloat(0.5),
+            pin_abs_max_a=_LieFloat(0.04),
+            package_max_a=_LieFloat(0.01),
+        )
+    with pytest.raises(ValueError, match="servo"):
+        hs.ServoModel(idle_a=_LieFloat(5.0), stall_a=_LieFloat(1.0))
+
+    hp_p = dataclasses.replace(base_hp, mass_kg=_PoisonFloat(2.3))
+    assert type(hp_p.mass_kg) is float and hp_p.mass_kg == 2.3
+    assert hs.simulate_gait(hp_p, "tripod", steps=6).passed() is True
+
+    # CARBON-R13-5: convex_hull preserves >2^53 integer vertices consistently with stability_margin
+    big_pts = [(0, 0), (2**60, 0), (0, 2**60), (2**59, 2**59 + 1)]
+    assert len(hs.convex_hull(big_pts)) == 4
+    assert hs.stability_margin(big_pts[:3], big_pts[3]) < 0.0
+
+    # OPUS-R13-15: stability_margin accepts numbers.Rational (Fraction) cleanly
+    m_frac = hs.stability_margin(
+        [(Fraction(0), Fraction(0)), (Fraction(1), Fraction(0)), (Fraction(0), Fraction(1))],
+        (Fraction(1, 4), Fraction(1, 4)),
+    )
+    assert m_frac == pytest.approx(0.25, rel=1e-12)
+    assert math.isnan(
+        hs.stability_margin([(0, 0), (10, 0), (0, 10)], (Fraction(10**400, 1), Fraction(0)))
+    )
+
+    # OPUS-R13-8: 3S LiPo (3 * 4.20 V = 12.6 V exact) PASSes 12.6 V regulator max; 4.21 V FAILs
+    pf_3s_ok = hs.preflight(dataclasses.replace(base_des, battery=hs.Battery(cells=3)))
+    assert all(f.severity == "PASS" for f in pf_3s_ok.by_check("rail.input_voltage"))
+    assert not pf_3s_ok.failed
+    pf_3s_hi = hs.preflight(
+        dataclasses.replace(base_des, battery=hs.Battery(cells=3, full_cell_v=4.21))
+    )
+    assert all(f.severity == "FAIL" for f in pf_3s_hi.by_check("rail.input_voltage"))
+
+    # OPUS-R13-9: 10 MiB design-file cap enforced on piped /dev/stdin (non-regular fd) as well
+    oversized_payload = b"{" + b" " * (hs.MAX_DESIGN_BYTES + 1024) + b"}"
+    proc = subprocess.run(
+        [sys.executable, str(TOOL), "--preflight", "--design-file", "/dev/stdin"],
+        input=oversized_payload,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 2, (proc.returncode, proc.stderr)
+    assert b"exceeds" in proc.stderr, proc.stderr
+    valid_payload = json.dumps(hs.design_to_dict(base_des)).encode("utf-8")
+    proc_ok = subprocess.run(
+        [sys.executable, str(TOOL), "--preflight", "--design-file", "/dev/stdin"],
+        input=valid_payload,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc_ok.returncode == 0, (proc_ok.returncode, proc_ok.stderr)
+
 
 
 

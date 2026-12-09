@@ -1186,6 +1186,37 @@ def test_r13_plain_builtin_storage_and_spoofed_int_guards() -> None:
         rc.power_line_budget(5.0, conductors=_SpoofInt())  # type: ignore[arg-type]
 
 
+def test_r14_grid_count_coerces_plain_int_and_rejects_lying_int_subclass() -> None:
+    # OPUS-R13-10: _require_grid_count coerces via int.__index__ and callers rebind plain ints
+    class _LieInt(int):
+        def __le__(self, other: object) -> bool:
+            return True
+
+        def __ge__(self, other: object) -> bool:
+            return True
+
+    spec = rc.RoomSpec(**EXAMPLE_ROOM)
+    for bad in (_LieInt(0), _LieInt(-3), _LieInt(1), _LieInt(10**9)):
+        with pytest.raises(ValueError):
+            rc._require_grid_count("nx", bad)
+        with pytest.raises(ValueError):
+            rc.evaluate_workspace(spec, 2, 2, bad)
+        with pytest.raises(ValueError):
+            rc.evaluate_section(spec, 2, bad)
+        with pytest.raises(ValueError):
+            rc.floor_capacity(spec, bad, 2)
+        with pytest.raises(ValueError):
+            rc.analyze(spec, nx=2, ny=2, nz=2, section_nz=bad)
+
+    clean = rc._require_grid_count("nx", _LieInt(4))
+    assert type(clean) is int and clean == 4
+    ws = rc.evaluate_workspace(spec, _LieInt(2), _LieInt(2), _LieInt(2))
+    assert type(ws.nx) is int and type(ws.ny) is int
+    sec = rc.evaluate_section(spec, _LieInt(2), _LieInt(2))
+    assert type(sec.nx) is int and type(sec.nz) is int
+
+
+
 
 
 

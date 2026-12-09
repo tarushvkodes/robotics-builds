@@ -70,9 +70,11 @@ _DEC_NUM = (
     r"(?:(?<!\d[.,·])(?<![\d.])(?:[1-9]\d{0,2}(?:,\d{3})+|\d+(?:[.,·]\d+)?)"
     r"|(?<![\d.,·])\.\d+|(?<![A-Za-z0-9.,·\)\]])[,·]\d+)(?![.,·]\d)"
 )
+_V_LEAD_GUARD = r"(?:(?<![A-Z])|(?<![A-Z0-9]DC)(?<=DC))"
+_V_END_GUARD = r"(?:(?![A-Z])|(?=x\s*\d))"
 _V_SPEC = (
     rf"(?:DC\s*)?(?:(?<![A-Za-z0-9.,·-]){_DEC_NUM}\s*[-–~]\s*)?"
-    rf"{_DEC_NUM}\s*-?\s*V(?:DC|OUT|OLTS?|\s+DC)?(?![A-Z])"
+    rf"{_V_LEAD_GUARD}{_DEC_NUM}\s*-?\s*V(?:DC|OUT|OLTS?|\s+DC)?{_V_END_GUARD}"
 )
 _AMP_SPEC = rf"{_DEC_NUM}\s*-?\s*(?:mA|A)(?:MP(?:S|ERES?)?)?(?![A-Z])"
 _AMP_RANGE_SPEC = (
@@ -197,14 +199,23 @@ _AC_MAINS_AMP_TAIL = (
     rf"(?:\(\s*)?(?:(?:max\.?|up\s+to)\s+)?{_AMP_RANGE_SPEC}(?:\s+(?:max\.?|ac|input))*(?:\s*\))?"
     rf"|(?:\s*[,/;]\s*|\s+)(?:\(\s*)?(?:47|50)\s*[-–~/]\s*(?:60|63)\s*Hz(?:\s*\))?)?"
 )
+_IEC_FUSE_SPEC = (
+    r"(?:(?<![A-Za-z0-9])[TF]\d+(?:[.,·]\d+)?\s*A(?![A-Z])"
+    r"\s*[/,\s]\s*(?:125|250)\s*-?\s*V(?:AC)?(?![A-Z])(?:\s+fuse\b)?"
+    r"|(?<!\d[.,·])(?<![\d.])(?:125|250)\s*-?\s*V(?:AC)?(?![A-Z])"
+    r"\s*[/,\s]\s*[TF]\d+(?:[.,·]\d+)?\s*A(?![A-Z])(?:\s+fuse\b)?"
+    r"|(?<!\d[.,·])(?<![\d.])(?:125|250)\s*-?\s*V(?:AC)?(?![A-Z])\s+fuse\b"
+    r"|\bfuse\s*[:=#-]?\s*(?:125|250)\s*-?\s*V(?:AC)?(?![A-Z]))"
+)
 _AC_MAINS_VOLT_RE = re.compile(
     rf"(?:(?:\bAC\s*)?(?<!\d[.,·])(?<![\d.])(?:85|90|100|110|115|120|200|210|220|230)\s*(?:V(?:AC|OLTS?)?)?\s*[-–~/]\s*"
     rf"(?:220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?:\s*(?:AC|~))?(?![A-Z])"
-    rf"(?!\s*DC\b(?!\s*{_DEC_NUM}\s*-?\s*V(?:DC|OUT|OLTS?)?(?![A-Z])))"
+    rf"(?!\s*DC\b(?!\s*{_DEC_NUM}\s*-?\s*V(?:DC|OUT|OLTS?)?{_V_END_GUARD}))"
     rf"|\bAC\s*(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?:\s*~)?(?![A-Z])"
     rf"|(?<!\d[.,·])(?<![\d.])(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|\s*AC|\s*~)(?![A-Z])"
-    rf"|\b(?:AC\s+)?(?:47|50)\s*[-–~/]\s*(?:60|63)\s*Hz)"
-    rf"{_AC_MAINS_AMP_TAIL}",
+    rf"|\b(?:AC\s+)?(?:47|50)\s*[-–~/]\s*(?:60|63)\s*Hz(?:\s*\))?)"
+    rf"{_AC_MAINS_AMP_TAIL}"
+    rf"|{_IEC_FUSE_SPEC}",
     re.IGNORECASE,
 )
 _PSU_NOUN_AHEAD = (
@@ -217,6 +228,10 @@ _TRAILING_AMP_AHEAD = (
 )
 _VOLT_END_RE = re.compile(
     rf"{_V_SPEC}\s*[\)\]]?(?:\s*[/,;@:=x×*\-–—−~]\s*|\s+)$",
+    re.IGNORECASE,
+)
+_ACCESSORY_PREP_END_RE = re.compile(
+    r"(?:\b(?:with|incl(?:uding|udes?)?|plus|and)\s+|\bw[/.]\s+|[+&]\s*)$",
     re.IGNORECASE,
 )
 _SHORT_TERM_QUAL = (
@@ -252,7 +267,7 @@ _NON_OUTPUT_AMP_SUFFIX_RE = re.compile(
     rf"|(?:(?:\d+\s*-?\s*)?awg\s+)(?:wire|cable|cord|lead)s?"
     rf"|{_CONNECTOR_NOUN}\s+rating\b(?!{_TRAILING_AMP_AHEAD})"
     rf"|{_PART_COMPONENT_NOUN}(?!{_TRAILING_AMP_AHEAD}|\s+{_PSU_NOUN_AHEAD})"
-    rf"|(?P<conn>(?:rated\s+)?{_CONNECTOR_NOUN})"
+    rf"|(?P<conn>(?:rated\s+)?(?:{_BARREL_DIM_PREFIX})?{_CONNECTOR_NOUN})"
     rf"(?!\s+(?:rated(?:\s+(?:at|for))?|rating)\b|{_TRAILING_AMP_AHEAD}|\s+{_PSU_NOUN_AHEAD})"
     rf")\b"
     rf"|\s+for\s+{_DEC_NUM}\s*(?:ms|msec|s|sec(?:ond)?s?|min(?:ute)?s?)\b"
@@ -289,23 +304,21 @@ _NON_OUTPUT_AMP_PREFIX_RE = re.compile(
     rf")",
     re.IGNORECASE,
 )
-_USB_TOKEN_RE = re.compile(r"\busb\b", re.IGNORECASE)
-_USB_CHARGER_NOUN_RE = re.compile(
-    r"\b(?:chargers?|charging\s+(?:station|hub|block|brick|adapter)|"
-    r"wall\s+(?:charger|adapter|plug)|power\s+(?:adapter|brick|strip))\b",
+_USB_TOKEN_RE = re.compile(
+    r"\b(?:usb(?:[-\s]?(?:type[-\s]?)?[ac]|c)?|type[-\s]?c)\b",
     re.IGNORECASE,
 )
 _MULTI_PORT_QUAL_RE = re.compile(
-    r"\b(?:dual|double|triple|quad|multi|[2-9]\s*-?\s*(?:port|usb|way|channel|output|x))\b",
+    r"\b(?:dual|double|triple|quad|multi|(?:[2-9]|[1-9]\d+)\s*-?\s*(?:ports?|usbs?|ways?|channels?|outputs?|x))\b",
     re.IGNORECASE,
 )
 _PER_PORT_QUAL_RE = re.compile(r"\b(?:per|each|single)\s+port\b", re.IGNORECASE)
 _TWELVE_V_RE = re.compile(
-    r"(?<!\d[.,·])(?<![\d.])12(?:[.,·]0+)?\s*-?\s*V(?:DC|OUT|OLTS?)?(?![A-Z])",
+    rf"{_V_LEAD_GUARD}(?<!\d[.,·])(?<![\d.])12(?:[.,·]0+)?\s*-?\s*V(?:DC|OUT|OLTS?)?{_V_END_GUARD}",
     re.IGNORECASE,
 )
 _VOLT_RE = re.compile(
-    rf"(?:(?<![A-Za-z0-9.,·-])({_DEC_NUM})\s*[-–~/]\s*)?({_DEC_NUM})\s*-?\s*V(?:DC|OUT|OLTS?)?(?![A-Z])",
+    rf"(?:(?<![A-Za-z0-9.,·-])({_DEC_NUM})\s*[-–~/]\s*)?{_V_LEAD_GUARD}({_DEC_NUM})\s*-?\s*V(?:DC|OUT|OLTS?)?{_V_END_GUARD}",
     re.IGNORECASE,
 )
 _AMP_RE = re.compile(
@@ -711,6 +724,23 @@ _SERVO_COMPAT_CLAUSE_RE = re.compile(
     r"\s+\d+\s*(?:x|pcs?|pieces?|servos?|units?|sts?3215|scs0009)\b)|"
     r"\bw/|\bw\.).){0,120}"
     r"(?:\s*[\)\]])?",
+    re.IGNORECASE,
+)
+_COMPAT_FOLLOWED_BY_BUNDLE_RE = re.compile(
+    r"^\s*(?:"
+    r"x\s*\d+\b"
+    r"|[\(\[]\s*(?:\d+\s*(?:x\s*)?(?:pcs?|pieces?|servos?|units?)|(?:with|incl(?:uding|udes?)?)\s+(?:\d+\s*(?:x\s*)?)?servos?|pack\s+of\s+\d+|\d+\s*-?\s*pack)\b"
+    r"|[,;]?\s*(?:[+&/]|w[/.]|\b(?:with|incl(?:uding|udes?)?|plus)\b)\s*(?:\d+\s*(?:x\s*)?)?servos?\b"
+    r"|\b(?:kit|bundle|combo|pack\s+of\s+\d+)\b"
+    r")",
+    re.IGNORECASE,
+)
+_BUNDLED_GENERIC_SERVO_RE = re.compile(
+    r"(?:"
+    r"(?:[+&]|w[/.]|\b(?:with|incl(?:uding|udes?)?|plus|bundle(?:d)?(?:\s+with)?))\s*(?:\d+\s*(?:x\s*)?)?servos?\b"
+    r"|(?<!for\s)\b(?:\d+\s*x\s*|x\s*\d+\s+|\d+\s+)servos?\b"
+    r")(?!\s+(?:gimbal|pan|tilt|horn|mount|bracket|cable|wire|harness|driver|adapter|board|"
+    r"controller|case|shell|housing|gear|screw|tester|extension|hub|splitter|power|supply)s?\b)",
     re.IGNORECASE,
 )
 _ACTUATOR_VARIANT_SKU_RE = re.compile(r"\b(?:101090141|101090142)\b", re.IGNORECASE)
@@ -1226,7 +1256,7 @@ def _collapse_ws(text: str) -> str:
 
 
 _AC_MAINS_TRIGGER_RE = re.compile(
-    r"(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265|hz)",
+    r"(?:85|90|100|110|115|120|125|200|210|220|230|240|250|264|265|hz)",
     re.IGNORECASE,
 )
 
@@ -1293,6 +1323,16 @@ def _parse_has_camera(raw: Any) -> bool:
     return (raw is True) or (isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1)
 
 
+_FORBIDDEN_C_CODE_RE = re.compile(
+    r"(?:" + "|".join(re.escape(code) for code in sorted(FORBIDDEN_VARIANTS)) + r")(?!\d)"
+)
+
+
+def _find_forbidden_variants(upper: str) -> set[str]:
+    """Detect all forbidden variant codes (C013, C047) consistently, even when glued to another token."""
+    return set(_FORBIDDEN_C_CODE_RE.findall(upper))
+
+
 def normalize_variant(raw: str | None) -> str:
     """Normalize a servo variant/part string into a canonical C-code or trap sentinel.
 
@@ -1307,10 +1347,11 @@ def normalize_variant(raw: str | None) -> str:
         return "UNSPECIFIED"
 
     text_no_neg = _strip_negated_voltages(text)
-    if "C047" in text or _TWELVE_V_RE.search(text_no_neg):
+    forbidden_found = _find_forbidden_variants(text)
+    if "C047" in forbidden_found or _TWELVE_V_RE.search(text_no_neg):
         return "C047"
 
-    codes = set(_C_CODE_RE.findall(text))
+    codes = set(_C_CODE_RE.findall(text)) | forbidden_found
     sku_variants = {variant for sku, variant in _SEEED_SKU_TO_VARIANT.items() if sku in text}
 
     if "C047" in codes:
@@ -1943,8 +1984,13 @@ def _strip_non_output_amp_suffix(text: str) -> str:
     """Strip non-output suffix amps while preserving voltage-paired supply descriptors."""
 
     def _repl(match: re.Match[str]) -> str:
-        if match.group("conn") is not None and _VOLT_END_RE.search(text[: match.start()]):
-            return match.group(0)
+        if match.group("conn") is not None:
+            before = text[: match.start()]
+            v_match = _VOLT_END_RE.search(before)
+            if v_match is not None and not _ACCESSORY_PREP_END_RE.search(
+                before[: v_match.start()]
+            ):
+                return match.group(0)
         return " | "
 
     return _NON_OUTPUT_AMP_SUFFIX_RE.sub(_repl, text)
@@ -1955,12 +2001,12 @@ def _extract_output_amps(text: str) -> list[float]:
     clean = _collapse_ws(text)
     if not _AMP_RE.search(clean):
         return []
-    # Multi-port USB chargers (e.g. "Dual USB 5V 6A Charger") quote aggregate shared current across
-    # ports rather than a guaranteed single 5 V / >=5 A continuous servo rail; fail closed unless an
-    # explicit per-port rating is present.
+    # Multi-port USB supplies/chargers/adapters (e.g. "Dual USB 5V 6A Power Supply",
+    # "5V 6A USB-C Charger (2 Ports)", "10-Port USB Charging Station") quote aggregate shared
+    # current across ports rather than a guaranteed single 5 V / >=5 A continuous servo rail;
+    # fail closed unless an explicit per-port rating is present.
     if (
         _USB_TOKEN_RE.search(clean)
-        and _USB_CHARGER_NOUN_RE.search(clean)
         and _MULTI_PORT_QUAL_RE.search(clean)
         and not _PER_PORT_QUAL_RE.search(clean)
     ):
@@ -1981,12 +2027,23 @@ def _extract_output_amps(text: str) -> list[float]:
     return prefix_first + [a for a in suffix_first if a not in prefix_first]
 
 
+def _strip_pure_compat_clauses(text: str) -> str:
+    """Strip pure servo-compatibility clauses unless immediately followed by a bundle/quantity cue."""
+
+    def _repl(match: re.Match[str]) -> str:
+        if _COMPAT_FOLLOWED_BY_BUNDLE_RE.match(text[match.end() :]):
+            return match.group(0)
+        return " "
+
+    return _SERVO_COMPAT_CLAUSE_RE.sub(_repl, text)
+
+
 def _has_servo_token(text: str, *, allow_any_c_code: bool = False) -> bool:
     """Return True iff text contains an explicit Feetech/SO-101 servo model, SKU, or variant token."""
     if not text:
         return False
     upper = text.upper()
-    c_codes = set(_C_CODE_RE.findall(upper))
+    c_codes = set(_C_CODE_RE.findall(upper)) | _find_forbidden_variants(upper)
     if (
         (c_codes & _KNOWN_FEETECH_C_CODES)
         or _ACTUATOR_VARIANT_SKU_RE.search(text)
@@ -2016,12 +2073,14 @@ def _has_bundled_servo_content(item: str, part_number: str) -> bool:
     """Return True iff item or part_number names a servo outside pure compatibility clauses."""
     clean_item = _collapse_ws(item)
     clean_pn = _collapse_ws(part_number)
-    item_no_compat = _SERVO_COMPAT_CLAUSE_RE.sub(" ", clean_item)
+    item_no_compat = _strip_pure_compat_clauses(clean_item)
     is_bus_servo_board = bool(
         _DRIVER_BOARD_PART_RE.search(f"{clean_pn} {clean_item}")
         or _DRIVER_BOARD_NAME_PHRASE_RE.search(clean_item)
     )
-    if _has_servo_token(item_no_compat, allow_any_c_code=is_bus_servo_board):
+    if _has_servo_token(item_no_compat, allow_any_c_code=is_bus_servo_board) or (
+        _BUNDLED_GENERIC_SERVO_RE.search(item_no_compat) is not None
+    ):
         return True
     return _pn_has_servo_token(clean_pn, allow_any_c_code=is_bus_servo_board)
 
@@ -2055,10 +2114,7 @@ def _is_driver_board_row(item: str, part_number: str) -> bool:
     has_psu_amps = any(a >= 3.0 for a in amps)
     # Never treat a servo, servo+controller kit, forbidden C047/C013 row, or PSU as a driver board,
     # while allowing pure compatibility text ("for STS3215 Servos", "(compatible with STS3215)").
-    c_codes_upper = set(_C_CODE_RE.findall(upper))
-    has_forbidden_variant = bool(
-        "C047" in upper or (c_codes_upper & set(FORBIDDEN_VARIANTS))
-    )
+    has_forbidden_variant = bool(_find_forbidden_variants(upper))
     if (
         has_forbidden_variant
         or _has_bundled_servo_content(clean_item, clean_pn)
@@ -2095,18 +2151,20 @@ def _is_servo_row(item: str, part_number: str) -> bool:
         _DRIVER_BOARD_PART_RE.search(f"{clean_pn} {clean_item}")
         or _DRIVER_BOARD_NAME_PHRASE_RE.search(clean_item)
     )
-    item_no_compat = _SERVO_COMPAT_CLAUSE_RE.sub(" ", clean_item)
+    item_no_compat = _strip_pure_compat_clauses(clean_item)
     head_item = _SERVO_HEAD_SPLIT_RE.split(item_no_compat, maxsplit=1)[0].strip()
     head_acc_matches = list(_SERVO_NON_ACTUATOR_EXCLUDE_RE.finditer(head_item))
     if head_acc_matches:
         # An accessory-headed listing (e.g. "STS3215 25T Metal Servo Horn", "Waveshare Bus Servo
         # Adapter (A) for STS3215 Servos") is NOT a servo row UNLESS a non-compatibility servo
-        # token appears AFTER the accessory head noun (regardless of delimiter: x 6, Kit:, |, +,
-        # ;, -, /, w., (), [], and) OR inside a bundled part_number (e.g. WS-25514+SCS0009-C013).
+        # token or bundled-servo clause appears AFTER the accessory head noun (regardless of
+        # delimiter: x 6, Kit:, |, +, ;, -, /, w., (), [], and) OR inside a bundled part_number.
         head_start = item_no_compat.find(head_item)
         tail_offset = max(head_start, 0) + head_acc_matches[-1].end()
         tail_after_acc = item_no_compat[tail_offset:]
-        if _has_servo_token(tail_after_acc, allow_any_c_code=is_bus_servo_board):
+        if _has_servo_token(tail_after_acc, allow_any_c_code=is_bus_servo_board) or (
+            _BUNDLED_GENERIC_SERVO_RE.search(tail_after_acc) is not None
+        ):
             return True
         return _pn_has_servo_token(clean_pn, allow_any_c_code=is_bus_servo_board)
 
@@ -2115,7 +2173,9 @@ def _is_servo_row(item: str, part_number: str) -> bool:
         r"\bservos?\b", head_item, re.IGNORECASE
     ):
         return True
-    if _has_servo_token(item_no_compat, allow_any_c_code=is_bus_servo_board):
+    if _has_servo_token(item_no_compat, allow_any_c_code=is_bus_servo_board) or (
+        _BUNDLED_GENERIC_SERVO_RE.search(item_no_compat) is not None
+    ):
         return True
 
     # Fall back to `part_number` (skipping non-actuator accessory prefixes like HORN-/BRK-/CAB-).
@@ -2537,8 +2597,8 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                 # even on wiring/accessory rows that do not trigger servo or PSU classification.
                 combined_other = f"{part_number} {item}".strip()
                 upper_other = combined_other.upper()
-                other_codes = set(_C_CODE_RE.findall(upper_other))
-                if "C047" in upper_other or "C047" in other_codes:
+                forbidden_other = _find_forbidden_variants(upper_other)
+                if "C047" in forbidden_other:
                     _add_issue(
                         bom_issues,
                         "ERROR",
@@ -2546,8 +2606,8 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                         row_loc,
                         f"Forbidden 12 V C047 token found on row {row_id!r} ({category!r}).",
                     )
-                for forbidden_code in sorted(FORBIDDEN_VARIANTS):
-                    if forbidden_code != "C047" and forbidden_code in other_codes:
+                for forbidden_code in sorted(forbidden_other):
+                    if forbidden_code != "C047":
                         _add_issue(
                             bom_issues,
                             "ERROR",

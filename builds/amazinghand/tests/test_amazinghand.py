@@ -431,8 +431,8 @@ def test_bridge_presets_and_lerobot_gripper_mapping() -> None:
     )
     assert set(custom_res.servo_ticks.keys()) == set(range(9, 17))
     assert custom_res.any_clamped is True
-    # RB-OPUS-R3-11: finger_poses reports executed FK of actually sent servos (105.0, -70.0) on left palm
-    assert custom_res.finger_poses["thumb"] == FingerPose(flex_deg=87.5, abd_deg=-17.5)
+    # RB-OPUS-R3-11 / NEON-R13-4: finger_poses reports executed FK of exact nearest feasible servos (105.0, -85.0) on left palm
+    assert custom_res.finger_poses["thumb"] == FingerPose(flex_deg=95.0, abd_deg=-10.0)
 
 
 def test_cli_demo_and_validate_bus_guardrails() -> None:
@@ -1347,6 +1347,103 @@ def test_r13_simultaneous_psu_alignment_validators_projection_and_voltage_msg() 
     with pytest.raises(ServoVariantError) as exc_huge:
         validate_servo_variant("X" * 100_000)
     assert len(str(exc_huge.value)) < 400
+
+
+def test_r14_bridge_exact_projection_boundary_voltage_coercion_and_pair_psu() -> None:
+    import math
+
+    from ..tools import so101_hand_bridge as hb
+
+    # NEON-R13-4 / CARBON-R13-1 / OPUS-R13-1: command_finger_targets projects unclamped targets
+    # directly onto the exact feasible polygon without box pre-clamping distortion.
+    z = FingerPose(0.0, 0.0)
+    p_box = DifferentialKinematicsParams(
+        k_flex=1.0,
+        k_abd=1.0,
+        flex_min_deg=0.0,
+        flex_max_deg=100.0,
+        abd_min_deg=-50.0,
+        abd_max_deg=50.0,
+        servo_min_deg=-105.0,
+        servo_max_deg=105.0,
+    )
+    cases = [
+        (DifferentialKinematicsParams(), (105.0, 45.0)),
+        (DifferentialKinematicsParams(), (105.0, 20.0)),
+        (DifferentialKinematicsParams(), (120.0, 40.0)),
+        (DifferentialKinematicsParams(), (200.0, -90.0)),
+        (p_box, (120.0, 40.0)),
+    ]
+    for params, (q_flex, q_abd) in cases:
+        for side in ("right", "left"):
+            direct = finger_to_servos(q_flex, q_abd, hand_side=side, params=params, clamp=True)
+            direct_pose = servos_to_finger(
+                direct.servo_a_deg, direct.servo_b_deg, hand_side=side, params=params
+            )
+            bus = SimulatedSCSBus()
+            start_id = 1 if side == "right" else 9
+            bridge = SO101HandBridge(
+                [HandConfig(side=side, start_id=start_id)], bus, kinematics=params
+            )
+            res = bridge.command_finger_targets(
+                {"index": FingerPose(q_flex, q_abd), "middle": z, "ring": z, "thumb": z},
+                hand_side=side,
+            )
+            assert res.any_clamped is True
+            assert res.servo_angles_deg[start_id] == pytest.approx(direct.servo_a_deg, abs=1e-12)
+            assert res.servo_angles_deg[start_id + 1] == pytest.approx(direct.servo_b_deg, abs=1e-12)
+            assert res.finger_poses["index"].flex_deg == pytest.approx(direct_pose.flex_deg, abs=1e-12)
+            assert res.finger_poses["index"].abd_deg == pytest.approx(direct_pose.abd_deg, abs=1e-12)
+
+    bridge = SO101HandBridge([HandConfig(side="right", start_id=1)], SimulatedSCSBus())
+    with pytest.raises(TypeError, match="FingerPose"):
+        bridge.command_finger_targets(
+            {"index": (10.0, 0.0), "middle": z, "ring": z, "thumb": z},  # type: ignore[dict-item]
+            hand_side="right",
+        )
+
+    # OPUS-R13-2: rejected near-boundary voltages never format as in-range "4.00 V" or "7.40 V"
+    for bad_v, forbidden_str in (
+        (7.4 + 1e-13, "7.40 V"),
+        (math.nextafter(7.4, math.inf), "7.40 V"),
+        (4.0 - 1e-13, "4.00 V"),
+        (math.nextafter(4.0, -math.inf), "4.00 V"),
+    ):
+        with pytest.raises(RailVoltageError) as exc_info:
+            validate_supply_voltage(bad_v)
+        msg = str(exc_info.value)
+        assert forbidden_str not in msg, (bad_v, msg)
+        assert repr(bad_v) in msg, (bad_v, msg)
+    assert hb._format_voltage_precise(-1e-14) == repr(-1e-14)
+    assert hb._format_voltage_precise(9.9999999) == repr(9.9999999)
+    assert hb._format_voltage_precise(5.0) == "5.00"
+    assert hb._format_voltage_precise(7.4) == "7.40"
+    assert hb._format_voltage_precise(4.0) == "4.00"
+
+    # NEON-R13-6: SimulatedSCSBus, HandConfig, and ServoPairAngles store coerced plain builtins
+    class _PoisonFloat(float):
+        def __add__(self, other: object) -> float:
+            return float("nan")
+
+        def __sub__(self, other: object) -> float:
+            return float("nan")
+
+    bus_p = SimulatedSCSBus(supply_voltage_v=_PoisonFloat(5.0))
+    assert type(bus_p.supply_voltage_v) is float and bus_p.supply_voltage_v == 5.0
+    hc_p = HandConfig(side="right", supply_voltage_v=_PoisonFloat(5.0))
+    assert type(hc_p.supply_voltage_v) is float and hc_p.supply_voltage_v == 5.0
+    spa_p = hb.ServoPairAngles(_PoisonFloat(10.0), _PoisonFloat(-10.0), clamped=False)
+    assert type(spa_p.servo_a_deg) is float and type(spa_p.servo_b_deg) is float
+
+    # OPUS-R13-3: pair full simultaneous baseline budgets 2x 5V/5A PSUs (+$30.60 -> $317.36)
+    # matching ~6.4 A rated torque current for 16x SCS0009, with $307.36 as bench-verified downgrade.
+    guide_md = (BUILD_DIR / "BUILD_GUIDE.md").read_text(encoding="utf-8")
+    bom_md = (BUILD_DIR / "AMAZINGHAND-BOM.md").read_text(encoding="utf-8")
+    pair_csv = BOM_PAIR_PATH.read_text(encoding="utf-8")
+    for text in (guide_md, bom_md, pair_csv):
+        assert "$317.36" in text and "$30.60" in text and "$307.36" in text
+        assert "6.4 A" in text or "6.4A" in text
+
 
 
 

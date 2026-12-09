@@ -389,6 +389,10 @@ class OmniBaseGeometry:
         max_wheel_rpm: float = DEFAULT_MAX_WHEEL_RPM,
     ) -> OmniBaseGeometry:
         """Construct an OmniBaseGeometry using degree azimuths and RPM limits."""
+        if isinstance(wheel_azimuths_deg, (str, bytes)) or not isinstance(
+            wheel_azimuths_deg, Sequence
+        ):
+            raise TypeError("wheel_azimuths_deg must be a 3-element sequence of finite angles.")
         if len(wheel_azimuths_deg) != 3:
             raise ValueError("wheel_azimuths_deg must contain exactly 3 angles.")
         deg_vals = tuple(
@@ -544,6 +548,8 @@ def forward_kinematics(
     geometry: OmniBaseGeometry | None = None,
 ) -> ChassisTwist:
     """Compute chassis twist (vx, vy, omega) from 3 wheel angular velocities (rad/s)."""
+    if isinstance(wheel_rad_s, (str, bytes)) or not isinstance(wheel_rad_s, Sequence):
+        raise TypeError("wheel_rad_s must be a 3-element sequence of finite wheel speeds.")
     if len(wheel_rad_s) != 3:
         raise ValueError("wheel_rad_s must contain exactly 3 wheel speeds.")
     w0 = _require_finite("wheel_rad_s[0]", wheel_rad_s[0])
