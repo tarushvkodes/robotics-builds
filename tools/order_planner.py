@@ -347,10 +347,22 @@ class Plan:
     already_ordered: Decimal = bs.ZERO
 
     def order_by(self, lead: int) -> date:
-        return self.deadline - timedelta(days=lead)
+        try:
+            return self.deadline - timedelta(days=lead)
+        except OverflowError as exc:
+            raise ValueError(
+                f"order-by date out of range for --deadline {self.deadline.isoformat()} "
+                f"with {lead}-day lead time"
+            ) from exc
 
     def eta(self, lead: int) -> date:
-        return self.today + timedelta(days=lead)
+        try:
+            return self.today + timedelta(days=lead)
+        except OverflowError as exc:
+            raise ValueError(
+                f"ETA date out of range for --today {self.today.isoformat()} "
+                f"with {lead}-day lead time"
+            ) from exc
 
     def arrival(self, lead: int) -> str:
         eta = self.eta(lead)
@@ -1032,27 +1044,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"error: unknown build {token!r} (known: {known})", file=sys.stderr)
                 return 2
             selected.append(slug)
-    plan = build_plan(
-        builds,
-        selected=selected,
-        today=args.today or date.today(),
-        deadline=args.deadline,
-        window_end=args.window_end,
-        remaining_only=args.remaining,
-    )
-    errors = [issue for issue in issues if issue.level == "error"]
-    if args.json:
-        data = plan_json(plan)
-        data["bom_errors"] = [str(issue) for issue in errors]
-        print(json.dumps(data, indent=2, allow_nan=False))
-    else:
-        print(render_plan(plan))
-        if errors:
-            print(
-                f"\n{len(errors)} BOM problem(s) found (python3 tools/validate_repo.py lists "
-                "them); rows that failed to parse are left out.",
-                file=sys.stderr,
-            )
+    try:
+        plan = build_plan(
+            builds,
+            selected=selected,
+            today=args.today or date.today(),
+            deadline=args.deadline,
+            window_end=args.window_end,
+            remaining_only=args.remaining,
+        )
+        errors = [issue for issue in issues if issue.level == "error"]
+        if args.json:
+            data = plan_json(plan)
+            data["bom_errors"] = [str(issue) for issue in errors]
+            print(json.dumps(data, indent=2, allow_nan=False))
+        else:
+            print(render_plan(plan))
+            if errors:
+                print(
+                    f"\n{len(errors)} BOM problem(s) found (python3 tools/validate_repo.py lists "
+                    "them); rows that failed to parse are left out.",
+                    file=sys.stderr,
+                )
+    except (OverflowError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     return 1 if (errors and not args.allow_partial) else 0
 
 

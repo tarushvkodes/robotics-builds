@@ -536,7 +536,9 @@ class Validator:
             elif suffix in HTML_SUFFIXES:
                 self.check_html(path)
         self.check_leaks(files)
-        self.check_sync(builds, blocked=any(i.level == "error" for i in load_issues))
+        bom_blocked = any(i.level == "error" for i in load_issues)
+        self.check_sync(builds, blocked=bom_blocked)
+        self.check_doc_totals(builds, blocked=bom_blocked)
 
         order = {name: index for index, name in enumerate(CHECKS)}
         self.issues.sort(
@@ -1120,6 +1122,197 @@ class Validator:
         ):
             if problem:
                 self.error("sync", rel, None, problem)
+
+    def check_doc_totals(self, builds: Sequence[bs.Build], *, blocked: bool) -> None:
+        """Verify hand-written BOM cost totals in build guides and portfolio docs match CSV totals."""
+        if blocked or not builds:
+            return
+        by_slug = {b.slug: b for b in builds}
+        pair_total: Decimal | None = None
+        if "amazinghand" in by_slug:
+            for extra_path, extra_rows in by_slug["amazinghand"].extra_boms:
+                if extra_path.name == "bom_pair.csv":
+                    pair_total = sum((r.line_usd for r in extra_rows), bs.ZERO)
+                    break
+
+        def _check_amount(
+            rel: str,
+            text: str,
+            pattern: str,
+            expected: Decimal,
+            label: str,
+            *,
+            require_if_contains: str | None = None,
+        ) -> None:
+            m = re.search(pattern, text, flags=re.MULTILINE)
+            if m is None:
+                if require_if_contains and require_if_contains in text:
+                    self.error(
+                        "sync",
+                        rel,
+                        None,
+                        f"missing expected {label} cost figure ({bs.usd(expected)})",
+                    )
+                return
+            found = bs._decimal(m.group(1).replace(",", ""))
+            line_no = text.count("\n", 0, m.start()) + 1
+            if found is None or bs.to_money(found) != bs.to_money(expected):
+                self.error(
+                    "sync",
+                    rel,
+                    line_no,
+                    f"{label} states ${m.group(1)}, but BOM totals {bs.usd(expected)}",
+                )
+
+        guide_checks: list[tuple[str, str, str, Decimal, str, str | None]] = []
+        if "so-101" in by_slug:
+            guide_checks.append(
+                (
+                    "builds/so-101/SO101-BUILD.md",
+                    r"^\|\s*\*\*Honest all-in US-retail self-source total\*\*[^|]*\|[^|]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                    "SO-101 all-in BOM total",
+                    by_slug["so-101"].total,
+                    "Honest all-in US-retail self-source total",
+                    None,
+                )
+            )
+        if "stringman" in by_slug:
+            guide_checks.append(
+                (
+                    "builds/stringman/STRINGMAN-BUILD.md",
+                    r"^\|\s*\*\*Total\*\*\s*\|\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                    "Stringman BOM total",
+                    by_slug["stringman"].total,
+                    "| **Total** |",
+                    None,
+                )
+            )
+        if "amazinghand" in by_slug:
+            guide_checks.append(
+                (
+                    "builds/amazinghand/AMAZINGHAND-BOM.md",
+                    r"^\|\s*\*\*TOTAL \(1-Hand Whole-Spool Checkout\)\*\*[^|]*\|[^|]*\|[^|]*\|[^|]*\|[^|]*\|[^|]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                    "AmazingHand 1-hand BOM total",
+                    by_slug["amazinghand"].total,
+                    "TOTAL (1-Hand Whole-Spool Checkout)",
+                    None,
+                )
+            )
+            if pair_total is not None:
+                guide_checks.append(
+                    (
+                        "builds/amazinghand/AMAZINGHAND-BOM.md",
+                        r"^\|\s*\*\*Pair Whole-Spool Checkout \(`bom_pair\.csv`\)\*\*\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                        "AmazingHand pair BOM total",
+                        pair_total,
+                        "Pair Whole-Spool Checkout (`bom_pair.csv`)",
+                        None,
+                    )
+                )
+        if "xlerobot" in by_slug:
+            guide_checks.append(
+                (
+                    "builds/xlerobot/XLEROBOT-BUILD.md",
+                    r"Phase-2 XLeRobot incremental BOM [^\n]+?:\*\*\s*\*\*`\$([0-9,]+\.\d{2})`\*\*",
+                    "XLeRobot incremental BOM total",
+                    by_slug["xlerobot"].total,
+                    "Phase-2 XLeRobot incremental BOM",
+                    None,
+                )
+            )
+            if "so-101" in by_slug:
+                guide_checks.append(
+                    (
+                        "builds/xlerobot/XLEROBOT-BUILD.md",
+                        r"Reconciled US-retail combined cash-out [^\n]+?:\*\*\s*\*\*`\$([0-9,]+\.\d{2})`\*\*",
+                        "XLeRobot + SO-101 combined total",
+                        by_slug["so-101"].total + by_slug["xlerobot"].total,
+                        "Reconciled US-retail combined cash-out",
+                        None,
+                    )
+                )
+        if "rocky-desk" in by_slug:
+            guide_checks.append(
+                (
+                    "builds/rocky-desk/ROCKY-BUILD.md",
+                    r"^\|\s*\*\*Total\*\*\s*\|[^|]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                    "Rocky BOM total",
+                    by_slug["rocky-desk"].total,
+                    "| **Total** |",
+                    None,
+                )
+            )
+        if "hexapods" in by_slug:
+            guide_checks.append(
+                (
+                    "builds/hexapods/HEXAPOD-GUIDE.md",
+                    r"^\*\*BOM total \(estimate, not ordered\):\s*\$([0-9,]+\.\d{2})\*\*",
+                    "Hexapods BOM total",
+                    by_slug["hexapods"].total,
+                    "**BOM total (estimate, not ordered):",
+                    None,
+                )
+            )
+
+        for rel, pattern, label, expected, marker, _ in guide_checks:
+            doc_path = self.root / rel
+            if not doc_path.is_file():
+                continue
+            text = bs.read_text(doc_path)
+            if text is None:
+                continue
+            _check_amount(rel, text, pattern, expected, label, require_if_contains=marker)
+
+        portfolio_rel = "study/TOTAL_KINEMATICS_PORTFOLIO.md"
+        portfolio_path = self.root / portfolio_rel
+        if portfolio_path.is_file():
+            ptext = bs.read_text(portfolio_path)
+            if ptext is not None:
+                if "so-101" in by_slug:
+                    _check_amount(
+                        portfolio_rel,
+                        ptext,
+                        r"^\|\s*\*\*1\.\s*SO-101\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\*\*All-in `\$([0-9,]+\.\d{2})`\*\*",
+                        by_slug["so-101"].total,
+                        "Portfolio SO-101 all-in total",
+                        require_if_contains="**1. SO-101**",
+                    )
+                if "stringman" in by_slug:
+                    _check_amount(
+                        portfolio_rel,
+                        ptext,
+                        r"^\|\s*\*\*2\.\s*Stringman\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\*\*`\$([0-9,]+\.\d{2})` repo BOM\*\*",
+                        by_slug["stringman"].total,
+                        "Portfolio Stringman repo BOM total",
+                        require_if_contains="**2. Stringman**",
+                    )
+                if "amazinghand" in by_slug:
+                    _check_amount(
+                        portfolio_rel,
+                        ptext,
+                        r"^\|\s*\*\*3\.\s*AmazingHand\*\*[^|\n]*\|[^|\n]*\|[^|\n]*DIY single whole-spool:\s*`\$([0-9,]+\.\d{2})`",
+                        by_slug["amazinghand"].total,
+                        "Portfolio AmazingHand single whole-spool total",
+                        require_if_contains="**3. AmazingHand**",
+                    )
+                    if pair_total is not None:
+                        _check_amount(
+                            portfolio_rel,
+                            ptext,
+                            r"^\|\s*\*\*3\.\s*AmazingHand\*\*[^|\n]*\|[^|\n]*\|[^|\n]*Pair whole-spool:\s*\*\*`\$([0-9,]+\.\d{2})`\*\*",
+                            pair_total,
+                            "Portfolio AmazingHand pair whole-spool total",
+                            require_if_contains="**3. AmazingHand**",
+                        )
+                if "xlerobot" in by_slug:
+                    _check_amount(
+                        portfolio_rel,
+                        ptext,
+                        r"^\|\s*\*\*B1\b[^|\n]*\|[^|\n]*\|[^|\n]*\*\*`XLeRobot`\*\* \(`\$([0-9,]+\.\d{2})` repo BOM",
+                        by_slug["xlerobot"].total,
+                        "Portfolio XLeRobot repo BOM total",
+                        require_if_contains="**`XLeRobot`** (`$",
+                    )
 
 
 def validate(root: Path, *, allow_empty_builds: bool = False, strict: bool = False) -> Report:

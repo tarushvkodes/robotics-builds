@@ -1216,6 +1216,36 @@ def test_r14_grid_count_coerces_plain_int_and_rejects_lying_int_subclass() -> No
     assert type(sec.nx) is int and type(sec.nz) is int
 
 
+def test_r15_cell_centers_and_hub_levels_input_validation() -> None:
+    # CARBON-R14-6: public cell_centers() and hub_levels() validate extent_m, spec, and count
+    class _LieInt(int):
+        def __le__(self, other: object) -> bool:
+            return True
+
+        def __ge__(self, other: object) -> bool:
+            return True
+
+    spec = rc.RoomSpec(**EXAMPLE_ROOM)
+    for bad_count in (0, -1, True, False, 1.5, 10**5000, rc.MAX_GRID_COUNT + 1, _LieInt(0), _LieInt(-2)):
+        with pytest.raises(ValueError):
+            rc.cell_centers(3.0, bad_count)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            rc.hub_levels(spec, bad_count)  # type: ignore[arg-type]
+
+    for bad_extent in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, "3.0", None):
+        with pytest.raises(ValueError):
+            rc.cell_centers(bad_extent, 4)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="RoomSpec"):
+        rc.hub_levels("not-a-spec", 4)  # type: ignore[arg-type]
+
+    assert rc.cell_centers(3.0, 1) == pytest.approx((1.5,))
+    assert rc.cell_centers(4.0, _LieInt(2)) == pytest.approx((1.0, 3.0))
+    assert rc.hub_levels(spec, 1) == pytest.approx((spec.floor_reach_z_m,))
+    assert len(rc.hub_levels(spec, _LieInt(4))) == 4
+
+
+
 
 
 

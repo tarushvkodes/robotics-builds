@@ -207,6 +207,16 @@ def _require_int_min(name: str, value: int, minimum: int) -> int:
     return ival
 
 
+def _plain_str(name: str, value: object) -> str:
+    """Validate that a field is a str and coerce subclasses to a plain built-in Python str."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a str (got {_safe_repr(value)}).")
+    try:
+        return str.__str__(value)
+    except Exception as exc:
+        raise TypeError(f"{name} must be a str (got {_safe_repr(value)}).") from exc
+
+
 def _finite_float_arg(raw: str) -> float:
     """Argparse type parser that rejects NaN, Inf, and non-numeric strings (exit 2)."""
     try:
@@ -686,6 +696,11 @@ class PowerProfile:
     include_onboard_sbc: bool = True
 
     def __post_init__(self) -> None:
+        clean_name = _plain_str("name", self.name).strip()
+        if not clean_name:
+            raise ValueError("name must be a non-empty string.")
+        object.__setattr__(self, "name", clean_name)
+        object.__setattr__(self, "description", _plain_str("description", self.description))
         for label, duty in (
             ("arm_duty", self.arm_duty),
             ("base_duty", self.base_duty),

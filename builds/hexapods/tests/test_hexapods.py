@@ -2325,9 +2325,12 @@ def test_r14_gait_pickle_asdict_dataclass_immutability_exact_hull_3s_lipo_ration
     assert type(hp_p.mass_kg) is float and hp_p.mass_kg == 2.3
     assert hs.simulate_gait(hp_p, "tripod", steps=6).passed() is True
 
-    # CARBON-R13-5: convex_hull preserves >2^53 integer vertices consistently with stability_margin
+    # CARBON-R13-5 / OPUS-R14-10: convex_hull_exact preserves >2^53 integer vertices consistently
+    # with stability_margin, while float convex_hull returns distinct non-collinear float vertices.
     big_pts = [(0, 0), (2**60, 0), (0, 2**60), (2**59, 2**59 + 1)]
-    assert len(hs.convex_hull(big_pts)) == 4
+    assert len(hs.convex_hull_exact(big_pts)) == 4
+    h_big = hs.convex_hull(big_pts)
+    assert len(set(h_big)) == len(h_big) == 3
     assert hs.stability_margin(big_pts[:3], big_pts[3]) < 0.0
 
     # OPUS-R13-15: stability_margin accepts numbers.Rational (Fraction) cleanly
@@ -2369,6 +2372,177 @@ def test_r14_gait_pickle_asdict_dataclass_immutability_exact_hull_3s_lipo_ration
         timeout=30,
     )
     assert proc_ok.returncode == 0, (proc_ok.returncode, proc_ok.stderr)
+
+
+def test_r15_preflight_decimal_ties_frozen_reports_hull_collinearity_and_real_scalars() -> None:
+    import numbers
+    import pickle
+    from types import MappingProxyType
+
+    # CARBON-R14-1 / NEON-R14-5 / OPUS-R14-8: unified exact Decimal arithmetic in preflight()
+    # battery.headroom AND main.drop eliminates missed cutoff-sag WARNs and 0 m false FAILs.
+    def _two_rails(v: float) -> tuple[hs.Rail, hs.Rail]:
+        return (
+            hs.Rail("left_r", "UBEC", v, 15.0, 25.0, ("LF", "LM", "LR"), max_input_v=15.0),
+            hs.Rail("right_r", "UBEC", v, 15.0, 25.0, ("RF", "RM", "RR"), max_input_v=15.0),
+        )
+
+    # 1) 5.4 + 1.2 == 6.60 V cutoff tie (2S 3.30 V cutoff) with 0.25 m wire -> 6.53 V < 6.60 V
+    bat_lfp = hs.Battery(cells=2, nominal_cell_v=3.4, full_cell_v=3.65, loaded_cutoff_cell_v=3.3)
+    rep_lfp = hs.preflight(
+        hs.PowerDesign("lfp", rails=_two_rails(5.4), battery=bat_lfp, regulator_dropout_v=1.2, main_feed_one_way_m=0.25)
+    )
+    assert rep_lfp.by_check("battery.headroom")[0].severity == "PASS"
+    md_lfp = rep_lfp.by_check("main.drop")[0]
+    assert md_lfp.severity == "WARN" and "sags below 6.60 V" in md_lfp.message
+
+    # 2) 5.4 + 1.2 == 6.60 V nominal tie (3S 2.20 V nominal) with 0 m wire -> NO false FAIL
+    bat_nom = hs.Battery(cells=3, nominal_cell_v=2.2, full_cell_v=2.5, loaded_cutoff_cell_v=2.0)
+    rep_nom = hs.preflight(
+        hs.PowerDesign("nom", rails=_two_rails(5.4), battery=bat_nom, regulator_dropout_v=1.2, main_feed_one_way_m=0.0)
+    )
+    assert rep_nom.by_check("battery.headroom")[0].severity == "WARN"
+    assert rep_nom.by_check("main.drop")[0].severity == "PASS"
+
+    # 3) 6.2 + 0.4 == 6.60 V cutoff & nominal ties (NEON-R14-5)
+    bat_n_cut = hs.Battery(cells=2, nominal_cell_v=3.7, full_cell_v=4.2, loaded_cutoff_cell_v=3.3)
+    rep_n_cut = hs.preflight(
+        hs.PowerDesign("ncut", rails=_two_rails(6.2), battery=bat_n_cut, regulator_dropout_v=0.4, main_feed_awg=14, main_feed_one_way_m=0.2)
+    )
+    assert rep_n_cut.by_check("battery.headroom")[0].severity == "PASS"
+    assert rep_n_cut.by_check("main.drop")[0].severity == "WARN"
+
+    bat_n_nom = hs.Battery(cells=2, nominal_cell_v=3.3, full_cell_v=3.8, loaded_cutoff_cell_v=3.0)
+    rep_n_nom = hs.preflight(
+        hs.PowerDesign("nnom", rails=_two_rails(6.2), battery=bat_n_nom, regulator_dropout_v=0.4, main_feed_one_way_m=0.0)
+    )
+    assert rep_n_nom.by_check("battery.headroom")[0].severity == "WARN"
+    assert rep_n_nom.by_check("main.drop")[0].severity == "PASS"
+
+    # 4) 6.4 + 0.4 == 6.80 V cutoff tie & 6.4 + 0.9 == 7.30 V nominal tie (OPUS-R14-8; kills m12)
+    bat_o_cut = hs.Battery(cells=2, nominal_cell_v=3.7, full_cell_v=4.2, loaded_cutoff_cell_v=3.4)
+    rep_o_cut = hs.preflight(
+        hs.PowerDesign("ocut", rails=_two_rails(6.4), battery=bat_o_cut, regulator_dropout_v=0.4, main_feed_one_way_m=0.25)
+    )
+    assert rep_o_cut.by_check("battery.headroom")[0].severity == "PASS"
+    md_o = rep_o_cut.by_check("main.drop")[0]
+    assert md_o.severity == "WARN" and "sags below 6.80 V" in md_o.message
+
+    bat_o_nom = hs.Battery(cells=2, nominal_cell_v=3.65, full_cell_v=4.2, loaded_cutoff_cell_v=3.5)
+    rep_o_nom = hs.preflight(
+        hs.PowerDesign("onom", rails=_two_rails(6.4), battery=bat_o_nom, regulator_dropout_v=0.9, main_feed_one_way_m=0.0)
+    )
+    assert rep_o_nom.by_check("battery.headroom")[0].severity == "WARN"
+    assert rep_o_nom.by_check("main.drop")[0].severity == "PASS"
+
+    # OPUS-R14-9 & CARBON-R14-7: hardened _FrozenMapping (MappingProxyType backing, single-shot
+    # __init__, pickle 0..HIGHEST, JSON-serializable to_dict() and asdict() mapping helper)
+    # plus frozen report dicts on PhaseSample and PreflightReport.
+    from collections.abc import Mapping
+
+    tripod = hs.GAITS["tripod"]
+    assert isinstance(tripod.swing_start, Mapping) and not isinstance(tripod.swing_start, dict)
+    assert isinstance(tripod.swing_start._data, MappingProxyType)
+    with pytest.raises(TypeError):
+        tripod.swing_start._data["LF"] = Fraction(5)  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        tripod.swing_start.__init__({})  # type: ignore[misc]
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        rt = pickle.loads(pickle.dumps(tripod, protocol=proto))
+        assert rt == tripod and isinstance(rt.swing_start._data, MappingProxyType)
+    to_dict_payload = json.loads(json.dumps(tripod.to_dict()))
+    assert to_dict_payload["name"] == "tripod" and to_dict_payload["swing_start"]["LF"] == 0.0
+    asdict_payload = json.loads(
+        json.dumps(
+            dataclasses.asdict(tripod),
+            default=lambda o: dict(o) if isinstance(o, Mapping) else float(o),
+        )
+    )
+    assert asdict_payload["name"] == "tripod" and asdict_payload["swing_start"]["LF"] == 0.0
+
+    # Frozen PhaseSample and PreflightReport dict fields reject in-place mutation
+    sim_rep = hs.simulate_gait(hs.default_hexapod(), "tripod", steps=6)
+    sample = sim_rep.samples[0]
+    for attr in ("feet", "angles", "loads_n", "femur_torque_nm", "tibia_torque_nm"):
+        val = getattr(sample, attr)
+        assert isinstance(val, Mapping) and not isinstance(val, dict)
+        with pytest.raises(TypeError):
+            val["LF"] = None
+    assert json.loads(json.dumps(sample.to_dict()))["phase"] == sample.phase
+    assert isinstance(rep_lfp.budget, Mapping) and not isinstance(rep_lfp.budget, dict)
+    with pytest.raises(TypeError):
+        rep_lfp.budget["x"] = 1.0  # type: ignore[index]
+    assert json.loads(json.dumps(rep_lfp.to_dict()))["design"] == "lfp"
+
+    # OPUS-R14-10: float convex_hull deduplicates & removes float-collinear interior vertices,
+    # accepts numbers.Real / numbers.Integral scalars (and numpy if installed), and Hexapod
+    # rejects empty legs or duplicate leg names.
+    pts_dup = [(0, 0), (2**60, 2**60), (2**60 + 1, 2**60 + 2), (0, 2**61)]
+    h_dup = hs.convex_hull(pts_dup)
+    assert len(h_dup) == len(set(h_dup)) == 3
+    pts_col = [(0, 0), (2**54, 2**54 + 1), (2**55, 2**55)]
+    h_col = hs.convex_hull(pts_col)
+    assert len(h_col) == len(set(h_col)) == 2
+    for hull in (h_dup, h_col):
+        for i in range(len(hull)):
+            if len(hull) < 3:
+                break
+            a, b, c = hull[i], hull[(i + 1) % len(hull)], hull[(i + 2) % len(hull)]
+            cross = (Fraction(b[0]) - Fraction(a[0])) * (Fraction(c[1]) - Fraction(a[1])) - (
+                Fraction(b[1]) - Fraction(a[1])
+            ) * (Fraction(c[0]) - Fraction(a[0]))
+            assert cross > 0, (hull, i)
+
+    class _CustomReal(numbers.Real):
+        def __init__(self, v: float) -> None:
+            self._v = float(v)
+        def __float__(self) -> float: return self._v
+        def __trunc__(self) -> int: return int(self._v)
+        def __floor__(self) -> int: return math.floor(self._v)
+        def __ceil__(self) -> int: return math.ceil(self._v)
+        def __round__(self, ndigits: int | None = None) -> Any: return round(self._v, ndigits)
+        def __add__(self, o: Any) -> Any: return self._v + float(o)
+        def __radd__(self, o: Any) -> Any: return float(o) + self._v
+        def __neg__(self) -> Any: return -self._v
+        def __pos__(self) -> Any: return +self._v
+        def __mul__(self, o: Any) -> Any: return self._v * float(o)
+        def __rmul__(self, o: Any) -> Any: return float(o) * self._v
+        def __truediv__(self, o: Any) -> Any: return self._v / float(o)
+        def __rtruediv__(self, o: Any) -> Any: return float(o) / self._v
+        def __floordiv__(self, o: Any) -> Any: return self._v // float(o)
+        def __rfloordiv__(self, o: Any) -> Any: return float(o) // self._v
+        def __mod__(self, o: Any) -> Any: return self._v % float(o)
+        def __rmod__(self, o: Any) -> Any: return float(o) % self._v
+        def __pow__(self, o: Any) -> Any: return self._v ** float(o)
+        def __rpow__(self, o: Any) -> Any: return float(o) ** self._v
+        def __abs__(self) -> Any: return abs(self._v)
+        def __eq__(self, o: object) -> bool: return self._v == o
+        def __lt__(self, o: Any) -> bool: return self._v < float(o)
+        def __le__(self, o: Any) -> bool: return self._v <= float(o)
+
+    tri_real = [(_CustomReal(0), _CustomReal(0)), (_CustomReal(4), _CustomReal(0)), (_CustomReal(0), _CustomReal(4))]
+    assert hs.stability_margin(tri_real, (_CustomReal(1), _CustomReal(1))) == pytest.approx(1.0)
+    assert len(hs.convex_hull(tri_real)) == 3
+
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except ImportError:
+        np = None
+    if np is not None:
+        arr_tri = np.array([[0.0, 0.0], [4.0, 0.0], [0.0, 4.0]])
+        assert hs.stability_margin(arr_tri, np.array([1.0, 1.0])) == pytest.approx(1.0)
+        assert hs.stability_margin(
+            [(np.int64(0), np.int64(0)), (np.int64(4), np.int64(0)), (np.int64(0), np.int64(4))],
+            (np.float32(1.0), np.float32(1.0)),
+        ) == pytest.approx(1.0)
+        assert len(hs.convex_hull(arr_tri)) == 3
+
+    hp_default = hs.default_hexapod()
+    with pytest.raises(ValueError, match="non-empty"):
+        hs.Hexapod(legs=())
+    with pytest.raises(ValueError, match="duplicate leg name"):
+        hs.Hexapod(legs=(hp_default.legs[0], hp_default.legs[0]))
+
 
 
 

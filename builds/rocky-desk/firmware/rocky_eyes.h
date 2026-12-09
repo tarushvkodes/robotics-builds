@@ -47,8 +47,21 @@ enum class EyeState : std::uint8_t {
     CURIOUS = 5,
 };
 
-inline const char* eye_state_name(EyeState state) noexcept {
+constexpr EyeState sanitize_eye_state(EyeState state) noexcept {
     switch (state) {
+        case EyeState::IDLE:
+        case EyeState::LISTENING:
+        case EyeState::THINKING:
+        case EyeState::SPEAKING:
+        case EyeState::SLEEPING:
+        case EyeState::CURIOUS:
+            return state;
+    }
+    return EyeState::IDLE;
+}
+
+inline const char* eye_state_name(EyeState state) noexcept {
+    switch (sanitize_eye_state(state)) {
         case EyeState::IDLE:
             return "IDLE";
         case EyeState::LISTENING:
@@ -398,8 +411,9 @@ public:
     }
 
     void set_state(EyeState new_state) noexcept {
-        if (state_ != new_state) {
-            state_ = new_state;
+        const EyeState safe_state = sanitize_eye_state(new_state);
+        if (state_ != safe_state) {
+            state_ = safe_state;
             state_elapsed_sec_ = 0.0;
             if (state_ == EyeState::SLEEPING) {
                 blinking_ = false;
@@ -503,6 +517,13 @@ public:
                 target_lower_lid = 0.06f;
                 target_pupil_scale = 1.18f;
                 target_brow_tilt = 12.0f;
+                break;
+
+            default:
+                target_base_openness = 1.0f;
+                target_lower_lid = 0.04f;
+                target_pupil_scale = 1.0f;
+                target_brow_tilt = 0.0f;
                 break;
         }
 

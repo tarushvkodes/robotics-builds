@@ -726,10 +726,14 @@ def _normalize_text(text: str) -> str:
     # ("morning wake-up call", "system power-down menu", "DNS look-up", "left-over pizza", "1-up")
     # are collapsed and cannot spuriously trigger WAKE/SLEEP/LOOK_* intents.
     lowered = _neutralize_hyphen_up_down(lowered)
-    # Strip thousands separators (e.g. 1,000 or 1,000,000) before normalizing decimal commas
-    # (e.g. 30,5 -> 30.5 and leading-comma decimals ",75°" / "-,75°" -> "0.75°" / "-0.75°").
-    lowered = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", lowered)
-    lowered = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))", ".", lowered)
+    # Strip true thousands separators ([1-9]\d{0,2}(?:,\d{3})+) BEFORE normalizing EU decimal
+    # commas so leading-zero 3-digit decimals like "0,125°" stay 0.125 (never 125.0).
+    lowered = re.sub(
+        r"(?<![\d.,])([1-9]\d{0,2}(?:,\d{3})+)(?![\d,])",
+        lambda m: m.group(1).replace(",", ""),
+        lowered,
+    )
+    lowered = re.sub(r"(?<=\d),(?=\d)", ".", lowered)
     lowered = re.sub(r"(?<![\w.,]),(\d+)", r"0.\1", lowered)
     # Preserve Unicode degree symbol (°) as explicit "deg" token before stripping punctuation,
     # and normalize leading-dot decimals (".75 degrees" -> "0.75 degrees") before stripping stray dots.
@@ -894,6 +898,17 @@ _POST_DIR_WINDOW_RE = re.compile(
     r")$",
     re.IGNORECASE,
 )
+_POST_DIR_HOLD_LEAVE_RE = re.compile(
+    r"\b(?:and|then)\s+leave\s+(?:the\s+|your\s+)?(?:left|right|up|down)\s+alone\b",
+    re.IGNORECASE,
+)
+_SPATIAL_CUE_RE = re.compile(
+    r"\b(?P<left>left(?:wards?)?)\b"
+    r"|\b(?P<right>right(?:wards?)?)\b"
+    r"|\b(?P<up>up(?:wards?)?|upper|top|ceiling|sky)\b"
+    r"|\b(?P<down>down(?:wards?)?|lower|bottom|desk|floor)\b",
+    re.IGNORECASE,
+)
 _SELF_CORRECTION_SEP_RE = re.compile(
     r"(?:\s*[\u2013\u2014\u2015]\s*|[,;:]\s*|\s+-\s+|\s+(?=no\b|i\s+mean\b))"
     r"\b(?:no\s*,?\s*wait|no|wait|i\s+mean|actually)\b"
@@ -978,6 +993,17 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
                 _POST_DIR_WINDOW_RE.match(f" {clean_after}" if clean_after else "") is not None
             )
             if not (raw_ok or clean_ok):
+                continue
+            # Reject any un-negated spatial/prepositional cue that contradicts the leading
+            # direction (e.g. "look left at the right monitor", "look up at the floor",
+            # "look left at the top shelf"), while allowing agreeing landmarks and explicit
+            # negated contrasts ("not left", "leave the left alone").
+            cue_after = _POST_DIR_HOLD_LEAVE_RE.sub(" ", clean_after)
+            if any(
+                cue.lastgroup != tok.lastgroup
+                for span in (clean_prefix, cue_after)
+                for cue in _SPATIAL_CUE_RE.finditer(span)
+            ):
                 continue
             if tok.lastgroup == "left" and verb in _PAN_VERBS:
                 return Intent.LOOK_LEFT, 1.0

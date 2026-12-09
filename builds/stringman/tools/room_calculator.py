@@ -960,14 +960,21 @@ class RoomAnalysis:
 
 
 def cell_centers(extent_m: float, count: int) -> tuple[float, ...]:
-    return tuple((i + 0.5) * extent_m / count for i in range(count))
+    extent = _as_finite_float(extent_m)
+    if extent is None or extent <= 0.0:
+        raise ValueError(f"extent_m must be finite and positive, got {_safe_repr(extent_m)}")
+    n = _require_int_in_range("count", count, 1, MAX_GRID_COUNT)
+    return tuple((i + 0.5) * extent / n for i in range(n))
 
 
 def hub_levels(spec: RoomSpec, count: int) -> tuple[float, ...]:
     """count hub heights from floor reach (inclusive) toward the anchor plane (exclusive)."""
+    if not isinstance(spec, RoomSpec):
+        raise TypeError(f"spec must be a RoomSpec instance, got {_safe_repr(spec)}")
+    n = _require_int_in_range("count", count, 1, MAX_GRID_COUNT)
     lo, hi = spec.floor_reach_z_m, spec.anchor_z_m
-    step = (hi - lo) / count
-    return tuple(lo + k * step for k in range(count))
+    step = (hi - lo) / n
+    return tuple(lo + k * step for k in range(n))
 
 
 def _sample(spec: RoomSpec, x: float, y: float, z: float) -> Sample:

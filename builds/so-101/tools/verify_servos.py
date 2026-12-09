@@ -70,8 +70,11 @@ _DEC_NUM = (
     r"(?:(?<!\d[.,·])(?<![\d.])(?:[1-9]\d{0,2}(?:,\d{3})+|\d+(?:[.,·]\d+)?)"
     r"|(?<![\d.,·])\.\d+|(?<![A-Za-z0-9.,·\)\]])[,·]\d+)(?![.,·]\d)"
 )
-_V_LEAD_GUARD = r"(?:(?<![A-Z])|(?<![A-Z0-9]DC)(?<=DC))"
-_V_END_GUARD = r"(?:(?![A-Z])|(?=x\s*\d))"
+_V_LEAD_GUARD = (
+    r"(?:(?<![A-Z])|(?<=\d[x×])|(?<!ADC)(?<=DC)|(?<=PSU)|(?<=PWR)|"
+    r"(?<=SMPS)|(?<=SERVO)|(?<=OUT)|(?<=OUTPUT)|(?<=VOLT)|(?<=VOLTAGE)|(?<=RAIL))"
+)
+_V_END_GUARD = r"(?:(?![A-Z])|(?=[x×]\s*(?:[.,·]?\d)))"
 _V_SPEC = (
     rf"(?:DC\s*)?(?:(?<![A-Za-z0-9.,·-]){_DEC_NUM}\s*[-–~]\s*)?"
     rf"{_V_LEAD_GUARD}{_DEC_NUM}\s*-?\s*V(?:DC|OUT|OLTS?|\s+DC)?{_V_END_GUARD}"
@@ -213,7 +216,8 @@ _AC_MAINS_VOLT_RE = re.compile(
     rf"(?!\s*DC\b(?!\s*{_DEC_NUM}\s*-?\s*V(?:DC|OUT|OLTS?)?{_V_END_GUARD}))"
     rf"|\bAC\s*(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?:\s*~)?(?![A-Z])"
     rf"|(?<!\d[.,·])(?<![\d.])(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|\s*AC|\s*~)(?![A-Z])"
-    rf"|\b(?:AC\s+)?(?:47|50)\s*[-–~/]\s*(?:60|63)\s*Hz(?:\s*\))?)"
+    rf"|\b(?:AC\s+)?(?:47|50)\s*[-–~/]\s*(?:60|63)\s*Hz)"
+    rf"(?:\s*\))?"
     rf"{_AC_MAINS_AMP_TAIL}"
     rf"|{_IEC_FUSE_SPEC}",
     re.IGNORECASE,
@@ -231,7 +235,18 @@ _VOLT_END_RE = re.compile(
     re.IGNORECASE,
 )
 _ACCESSORY_PREP_END_RE = re.compile(
-    r"(?:\b(?:with|incl(?:uding|udes?)?|plus|and)\s+|\bw[/.]\s+|[+&]\s*)$",
+    r"(?:"
+    r"(?:\b(?:with|incl(?:uding|udes?)?|plus|and)\b|\bw[/.]|[+&])"
+    r"\s*(?:(?:a|an|the)\s+)?"
+    r")$",
+    re.IGNORECASE,
+)
+_ACCESSORY_CLAUSE_PUNCT_END_RE = re.compile(r"[,;/:\-–—]\s*(?:(?:a|an|the)\s+)?$", re.IGNORECASE)
+_ACCESSORY_OPEN_BRACKET_END_RE = re.compile(r"[\(\[]\s*(?:(?:a|an|the)\s+)?$", re.IGNORECASE)
+_EARLIER_PSU_NOUN_RE = re.compile(
+    r"\b(?:power\s+suppl(?:y|ies)|switching\s+(?:power\s+)?suppl(?:y|ies)|"
+    r"power\s+adapter|wall\s+adapter|dc\s+adapter|wall\s+wart|power\s+brick|"
+    r"charger|smps|converter|regulator|(?<!-)psu(?!-))\b",
     re.IGNORECASE,
 )
 _SHORT_TERM_QUAL = (
@@ -304,17 +319,37 @@ _NON_OUTPUT_AMP_PREFIX_RE = re.compile(
     rf")",
     re.IGNORECASE,
 )
-_USB_TOKEN_RE = re.compile(
-    r"\b(?:usb(?:[-\s]?(?:type[-\s]?)?[ac]|c)?|type[-\s]?c)\b",
+_NEGATED_AMP_RE = re.compile(
+    rf"\b(?:(?:do\s+)?not|never|no|non|without|w/o)\s+(?:(?:a|an|the|any)\s+)?{_AMP_RANGE_SPEC}",
     re.IGNORECASE,
 )
-_MULTI_PORT_QUAL_RE = re.compile(
-    r"\b(?:dual|double|triple|quad|multi|(?:[2-9]|[1-9]\d+)\s*-?\s*(?:ports?|usbs?|ways?|channels?|outputs?|x))\b",
+_USB_PORT_TOKEN = (
+    r"\b(?:usb(?:[-\s]?(?:type[-\s]?)?[abc]|c|[234](?:\.\d+)?)?|type[-\s]?[abc])\b"
+)
+_MULTIPORT_COUNT_WORDS = (
+    r"(?:dual|double|triple|quad|two|three|four|five|six|seven|eight|nine|ten|twelve)"
+)
+_SHARED_MULTIPORT_RE = re.compile(
+    rf"(?:"
+    rf"\bmulti[-\s]?ports?\b"
+    rf"|\b(?:{_MULTIPORT_COUNT_WORDS}|[2-9]|[1-9]\d+)\s*-?\s*(?:ports?|outputs?|channels?|ways?)\b"
+    rf"|\b(?:{_MULTIPORT_COUNT_WORDS}|(?:[2-9]|[1-9]\d+)\s*x?)\s*-?\s*"
+    rf"(?:usb(?:[-\s]?(?:type[-\s]?)?[abc]|c|[234](?:\.\d+)?)?|type[-\s]?[abc])\b"
+    rf"|(?:(?:\d+\s*x\s*)?{_USB_PORT_TOKEN})\s*(?:[+&/,]|\band\b)\s*(?:\d+\s*x\s*)?{_USB_PORT_TOKEN}"
+    rf")",
     re.IGNORECASE,
 )
-_PER_PORT_QUAL_RE = re.compile(r"\b(?:per|each|single)\s+port\b", re.IGNORECASE)
+_PER_PORT_BEFORE_RE = re.compile(
+    rf"(?:(?:up\s+to|max\.?)\s+)?(?P<amp>{_AMP_RANGE_SPEC})"
+    rf"(?:\s+(?:max\.?|continuous|output|rated))?\s+(?:per|each|on\s+each|single)\s+port\b",
+    re.IGNORECASE,
+)
+_PER_PORT_AFTER_RE = re.compile(
+    rf"\b(?:per|each|single)\s+port\s*[:=@-]?\s*(?:(?:up\s+to|max\.?)\s+)?(?P<amp>{_AMP_RANGE_SPEC})",
+    re.IGNORECASE,
+)
 _TWELVE_V_RE = re.compile(
-    rf"{_V_LEAD_GUARD}(?<!\d[.,·])(?<![\d.])12(?:[.,·]0+)?\s*-?\s*V(?:DC|OUT|OLTS?)?{_V_END_GUARD}",
+    rf"(?<!\d[.,·])(?<![\d.])12(?:[.,·]0+)?\s*-?\s*V(?:DC|OUT|OLTS?)?{_V_END_GUARD}",
     re.IGNORECASE,
 )
 _VOLT_RE = re.compile(
@@ -714,11 +749,13 @@ _SERVO_HEAD_SPLIT_RE = re.compile(
     r"|\s+w/(?=\s|\w))",
     re.IGNORECASE,
 )
+_QTY_WORD = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
 _SERVO_COMPAT_CLAUSE_RE = re.compile(
     r"(?:\(\s*|\[\s*|\b)"
     r"(?:for|compatible\s+with|fits?)\b"
     r"(?:(?![,/+&;|:\(\)\[\]]|\s+[-–—]\s+|"
-    r"\b(?:with|incl(?:uding|udes?)?|plus|kit|bundle|combo|pack|"
+    r"\b(?:with|incl(?:uding|udes?|uded)?|plus|kit|bundle|combo|starter\s+set|pack|"
+    r"\d+\s*-?\s*pack|"
     r"\d+\s*(?:x|pcs?|pieces?|servos?|units?|sts?3215|scs0009)|x\s*\d+)\b|"
     r"\band\b(?=\s+(?:(?:sts?3215|scs0009)[-_ ]?)?c\d{3}\b|"
     r"\s+\d+\s*(?:x|pcs?|pieces?|servos?|units?|sts?3215|scs0009)\b)|"
@@ -727,20 +764,23 @@ _SERVO_COMPAT_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 _COMPAT_FOLLOWED_BY_BUNDLE_RE = re.compile(
-    r"^\s*(?:"
-    r"x\s*\d+\b"
-    r"|[\(\[]\s*(?:\d+\s*(?:x\s*)?(?:pcs?|pieces?|servos?|units?)|(?:with|incl(?:uding|udes?)?)\s+(?:\d+\s*(?:x\s*)?)?servos?|pack\s+of\s+\d+|\d+\s*-?\s*pack)\b"
-    r"|[,;]?\s*(?:[+&/]|w[/.]|\b(?:with|incl(?:uding|udes?)?|plus)\b)\s*(?:\d+\s*(?:x\s*)?)?servos?\b"
-    r"|\b(?:kit|bundle|combo|pack\s+of\s+\d+)\b"
-    r")",
+    rf"^\s*(?:"
+    rf"x\s*\d+\b"
+    rf"|(?:[\(\[]\s*)?(?:\d+\s*x\b|\d+\s*(?:x\s*)?(?:pcs?|pieces?|servos?|units?)\b|pack\s+of\s+\d+\b|\d+\s*-?\s*pack\b)"
+    rf"|[\(\[]\s*(?:(?:with|incl(?:uding|udes?)?)\s+(?:{_QTY_WORD}\s*(?:x\s*)?)?servos?|servos?\s+included)\b"
+    rf"|[,;]?\s*(?:[+&/]|w[/.]|\b(?:with|incl(?:uding|udes?)?|plus)\b)\s*(?:{_QTY_WORD}\s*(?:x\s*)?)?(?:(?:pcs?|pieces?|units?)\s+)?servos?\b"
+    rf"|[,;]?\s*(?:{_QTY_WORD}\s*(?:pcs?|pieces?|units?)\s+)servos?\b"
+    rf"|[,;]?\s*\b(?:kit|bundle|combo|starter\s+set|pack\s+of\s+\d+|servos?\s+included)\b"
+    rf")",
     re.IGNORECASE,
 )
 _BUNDLED_GENERIC_SERVO_RE = re.compile(
-    r"(?:"
-    r"(?:[+&]|w[/.]|\b(?:with|incl(?:uding|udes?)?|plus|bundle(?:d)?(?:\s+with)?))\s*(?:\d+\s*(?:x\s*)?)?servos?\b"
-    r"|(?<!for\s)\b(?:\d+\s*x\s*|x\s*\d+\s+|\d+\s+)servos?\b"
-    r")(?!\s+(?:gimbal|pan|tilt|horn|mount|bracket|cable|wire|harness|driver|adapter|board|"
-    r"controller|case|shell|housing|gear|screw|tester|extension|hub|splitter|power|supply)s?\b)",
+    rf"(?:"
+    rf"(?:[+&]|w[/.]|\b(?:with|incl(?:uding|udes?)?|plus|bundle(?:d)?(?:\s+with)?))\s*(?:{_QTY_WORD}\s*(?:x\s*)?)?(?:(?:pcs?|pieces?|units?)\s+)?servos?\b"
+    rf"|\bservos?\s+included\b"
+    rf"|(?<!for\s)\b(?:{_QTY_WORD}\s*x\s*|x\s*\d+\s+|{_QTY_WORD}\s+(?:(?:pcs?|pieces?|units?)\s+)?)servos?\b"
+    rf")(?!\s+(?:gimbal|pan|tilt|horn|mount|bracket|cable|wire|harness|driver|adapter|board|"
+    rf"controller|case|shell|housing|gear|screw|tester|extension|hub|splitter|power|supply)s?\b)",
     re.IGNORECASE,
 )
 _ACTUATOR_VARIANT_SKU_RE = re.compile(r"\b(?:101090141|101090142)\b", re.IGNORECASE)
@@ -1323,14 +1363,27 @@ def _parse_has_camera(raw: Any) -> bool:
     return (raw is True) or (isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1)
 
 
-_FORBIDDEN_C_CODE_RE = re.compile(
-    r"(?:" + "|".join(re.escape(code) for code in sorted(FORBIDDEN_VARIANTS)) + r")(?!\d)"
+_URL_TOKEN_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_ASIN_TOKEN_RE = re.compile(r"(?<![A-Z0-9])B0[A-Z0-9]{8}(?![A-Z0-9])")
+_FORBIDDEN_C047_RE = re.compile(r"C047(?!\d)")
+_FORBIDDEN_OTHER_C_CODES = tuple(sorted(c for c in FORBIDDEN_VARIANTS if c != "C047"))
+_FORBIDDEN_OTHER_C_CODE_RE = re.compile(
+    r"(?:(?<![A-Z0-9])|(?<=\d))("
+    + "|".join(re.escape(code) for code in _FORBIDDEN_OTHER_C_CODES)
+    + r")(?![A-Z0-9])"
 )
 
 
 def _find_forbidden_variants(upper: str) -> set[str]:
-    """Detect all forbidden variant codes (C013, C047) consistently, even when glued to another token."""
-    return set(_FORBIDDEN_C_CODE_RE.findall(upper))
+    """Detect forbidden variant codes (C047 fail-closed; C013 anchored & ASIN/URL-safe)."""
+    no_urls = _URL_TOKEN_RE.sub(" ", upper)
+    found: set[str] = set()
+    if _FORBIDDEN_C047_RE.search(no_urls):
+        found.add("C047")
+    if _FORBIDDEN_OTHER_C_CODES:
+        no_asins = _ASIN_TOKEN_RE.sub(" ", no_urls)
+        found.update(_FORBIDDEN_OTHER_C_CODE_RE.findall(no_asins))
+    return found
 
 
 def normalize_variant(raw: str | None) -> str:
@@ -1354,8 +1407,6 @@ def normalize_variant(raw: str | None) -> str:
     codes = set(_C_CODE_RE.findall(text)) | forbidden_found
     sku_variants = {variant for sku, variant in _SEEED_SKU_TO_VARIANT.items() if sku in text}
 
-    if "C047" in codes:
-        return "C047"
     for forbidden in FORBIDDEN_VARIANTS:
         if forbidden in codes:
             return forbidden
@@ -1411,7 +1462,11 @@ def _check_variant_traps(
     raw_upper = _safe_str(raw_variant or "").upper()
     raw_no_neg = _strip_negated_voltages(raw_upper)
 
-    if variant == "C047" or "C047" in raw_upper or _TWELVE_V_RE.search(raw_no_neg):
+    if (
+        variant == "C047"
+        or "C047" in _find_forbidden_variants(raw_upper)
+        or _TWELVE_V_RE.search(raw_no_neg)
+    ):
         _add_issue(
             issues,
             "ERROR",
@@ -1987,30 +2042,53 @@ def _strip_non_output_amp_suffix(text: str) -> str:
         if match.group("conn") is not None:
             before = text[: match.start()]
             v_match = _VOLT_END_RE.search(before)
-            if v_match is not None and not _ACCESSORY_PREP_END_RE.search(
-                before[: v_match.start()]
-            ):
-                return match.group(0)
+            if v_match is not None:
+                lead = before[: v_match.start()]
+                v_text = v_match.group(0)
+                has_earlier_psu = bool(
+                    _VOLT_RE.search(lead) and _EARLIER_PSU_NOUN_RE.search(lead)
+                )
+                in_open_bracket = bool(
+                    _ACCESSORY_OPEN_BRACKET_END_RE.search(lead)
+                    and ")" not in v_text
+                    and "]" not in v_text
+                )
+                if (
+                    not _ACCESSORY_PREP_END_RE.search(lead)
+                    and not _ACCESSORY_CLAUSE_PUNCT_END_RE.search(lead)
+                    and not in_open_bracket
+                    and not has_earlier_psu
+                ):
+                    return match.group(0)
         return " | "
 
     return _NON_OUTPUT_AMP_SUFFIX_RE.sub(_repl, text)
 
 
+def _extract_per_port_amps(text: str) -> list[float]:
+    """Extract continuous current ratings explicitly tied to a single/per-port qualifier."""
+    stripped = _strip_non_output_amp_suffix(text)
+    amps: list[float] = []
+    for pattern in (_PER_PORT_BEFORE_RE, _PER_PORT_AFTER_RE):
+        for match in pattern.finditer(stripped):
+            for val in _extract_amps(match.group("amp")):
+                if val not in amps:
+                    amps.append(val)
+    return amps
+
+
 def _extract_output_amps(text: str) -> list[float]:
     """Extract continuous DC output current ratings in amperes, stripping non-output qualifiers."""
-    clean = _collapse_ws(text)
+    clean = _NEGATED_AMP_RE.sub(" | ", _collapse_ws(text))
     if not _AMP_RE.search(clean):
         return []
-    # Multi-port USB supplies/chargers/adapters (e.g. "Dual USB 5V 6A Power Supply",
-    # "5V 6A USB-C Charger (2 Ports)", "10-Port USB Charging Station") quote aggregate shared
-    # current across ports rather than a guaranteed single 5 V / >=5 A continuous servo rail;
-    # fail closed unless an explicit per-port rating is present.
-    if (
-        _USB_TOKEN_RE.search(clean)
-        and _MULTI_PORT_QUAL_RE.search(clean)
-        and not _PER_PORT_QUAL_RE.search(clean)
-    ):
-        return []
+    # Multi-port supplies/chargers/adapters (e.g. "Dual USB 5V 6A Power Supply", "GaN 3-Port
+    # Charger 5V 6A", "USB-A + USB-C 5V 6A", "Six-Port USB 5V 10A") quote aggregate shared
+    # current across ports rather than a guaranteed single 5 V / >=5 A continuous servo rail.
+    # Extract ONLY explicit per-port currents (without stripping "up to <A> per port") and fail
+    # closed if none are present.
+    if _SHARED_MULTIPORT_RE.search(clean):
+        return _extract_per_port_amps(clean)
     # Evaluate BOTH qualifier-before-number first ("4A Peak 6A" -> 4A) AND number-before-qualifier
     # first ("6A peak 4A continuous" -> 4A), using non-bridging " | " separators so stripping an
     # adjacent non-output clause never glues a continuous amp onto a trailing qualifier.
@@ -2346,6 +2424,35 @@ def _is_psu_row(item: str, part_number: str) -> bool:
     )
 
 
+def _check_forbidden_variants_on_row(
+    issues: list[ValidationIssue],
+    combined_upper: str,
+    row_id: str,
+    category: str,
+    row_loc: str,
+) -> bool:
+    """Flag any forbidden C047/C013 variant code uniformly across non-actuator BOM rows."""
+    forbidden_found = _find_forbidden_variants(combined_upper)
+    if "C047" in forbidden_found:
+        _add_issue(
+            issues,
+            "ERROR",
+            "FORBIDDEN_12V_C047",
+            row_loc,
+            f"Forbidden 12 V C047 token found on row {row_id!r} ({category!r}).",
+        )
+    for forbidden_code in sorted(forbidden_found):
+        if forbidden_code != "C047":
+            _add_issue(
+                issues,
+                "ERROR",
+                "FORBIDDEN_VARIANT",
+                row_loc,
+                f"Forbidden variant '{forbidden_code}' found on row {row_id!r} ({category!r}).",
+            )
+    return bool(forbidden_found)
+
+
 def validate_bom_csv(bom_path: Path) -> ValidationReport:
     """Validate an SO-101 bom.csv file for schema, servo variants, quantities, and peripherals."""
     counts: Counter[str] = Counter()
@@ -2523,12 +2630,22 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                             "expected 'power'."
                         ),
                     )
-                clean_power = _strip_ac_mains_voltages(_strip_negated_voltages(f"{part_number} {item}"))
+                combined_power = f"{part_number} {item}".strip()
+                row_bad = _check_forbidden_variants_on_row(
+                    bom_issues,
+                    combined_power.upper(),
+                    row_id,
+                    category,
+                    row_loc,
+                )
+                clean_power = _strip_ac_mains_voltages(_strip_negated_voltages(combined_power))
                 volts_found = _extract_volts(clean_power)
+                has_forbidden_12v = _TWELVE_V_RE.search(clean_power) is not None
                 amps_found = _extract_output_amps(clean_power)
-                row_bad = False
                 if is_passive_power_acc:
-                    if any(not math.isclose(v, 5.0, abs_tol=0.25) for v in volts_found):
+                    if has_forbidden_12v or any(
+                        not math.isclose(v, 5.0, abs_tol=0.25) for v in volts_found
+                    ):
                         row_bad = True
                         _add_issue(
                             bom_issues,
@@ -2536,23 +2653,16 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                             "WRONG_PSU_VOLTAGE",
                             row_loc,
                             (
-                                f"Power accessory row {row_id!r} specifies non-5 V rating {volts_found} V; "
+                                f"Power accessory row {row_id!r} specifies non-5 V rating {volts_found or [12.0]} V; "
                                 "SO-101 requires 5 V DC (never 12 V or 24 V)."
                             ),
                         )
                     if row_bad:
                         seen_bad_psu = True
                     continue
-                if not volts_found:
-                    row_bad = True
-                    _add_issue(
-                        bom_issues,
-                        "ERROR",
-                        "MISSING_PSU_VOLTAGE",
-                        row_loc,
-                        f"Power supply row {row_id!r} omits explicit voltage rating; must state 5 V.",
-                    )
-                elif any(not math.isclose(v, 5.0, abs_tol=0.25) for v in volts_found):
+                if has_forbidden_12v or any(
+                    not math.isclose(v, 5.0, abs_tol=0.25) for v in volts_found
+                ):
                     row_bad = True
                     _add_issue(
                         bom_issues,
@@ -2560,9 +2670,18 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                         "WRONG_PSU_VOLTAGE",
                         row_loc,
                         (
-                            f"Power supply row {row_id!r} specifies non-5 V rating {volts_found} V; "
+                            f"Power supply row {row_id!r} specifies non-5 V rating {volts_found or [12.0]} V; "
                             "SO-101 requires 5 V DC (never 12 V or 24 V)."
                         ),
+                    )
+                elif not volts_found:
+                    row_bad = True
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "MISSING_PSU_VOLTAGE",
+                        row_loc,
+                        f"Power supply row {row_id!r} omits explicit voltage rating; must state 5 V.",
                     )
                 if not amps_found:
                     row_bad = True
@@ -2596,37 +2715,28 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                 # Universal guardrail: catch stray forbidden C-codes or non-5V/non-logic ratings
                 # even on wiring/accessory rows that do not trigger servo or PSU classification.
                 combined_other = f"{part_number} {item}".strip()
-                upper_other = combined_other.upper()
-                forbidden_other = _find_forbidden_variants(upper_other)
-                if "C047" in forbidden_other:
-                    _add_issue(
-                        bom_issues,
-                        "ERROR",
-                        "FORBIDDEN_12V_C047",
-                        row_loc,
-                        f"Forbidden 12 V C047 token found on row {row_id!r} ({category!r}).",
-                    )
-                for forbidden_code in sorted(forbidden_other):
-                    if forbidden_code != "C047":
-                        _add_issue(
-                            bom_issues,
-                            "ERROR",
-                            "FORBIDDEN_VARIANT",
-                            row_loc,
-                            f"Forbidden variant '{forbidden_code}' found on row {row_id!r} ({category!r}).",
-                        )
+                _check_forbidden_variants_on_row(
+                    bom_issues,
+                    combined_other.upper(),
+                    row_id,
+                    category,
+                    row_loc,
+                )
                 is_usb_data_cable = (
                     category == "wiring"
                     and _is_passive_usb_data_cable(item, part_number)
                 )
                 clean_other = _strip_ac_mains_voltages(_strip_negated_voltages(combined_other))
                 other_volts = _extract_volts(clean_other)
-                if not is_usb_data_cable and any(
-                    not (
-                        math.isclose(v, 5.0, abs_tol=0.25)
-                        or math.isclose(v, 3.3, abs_tol=0.15)
+                if not is_usb_data_cable and (
+                    _TWELVE_V_RE.search(clean_other) is not None
+                    or any(
+                        not (
+                            math.isclose(v, 5.0, abs_tol=0.25)
+                            or math.isclose(v, 3.3, abs_tol=0.15)
+                        )
+                        for v in other_volts
                     )
-                    for v in other_volts
                 ):
                     _add_issue(
                         bom_issues,
@@ -2634,7 +2744,7 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                         "WRONG_PSU_VOLTAGE",
                         row_loc,
                         (
-                            f"Non-5 V voltage rating {other_volts} V found on row {row_id!r} "
+                            f"Non-5 V voltage rating {other_volts or [12.0]} V found on row {row_id!r} "
                             f"({category!r}); SO-101 power/accessory rows must not introduce 12 V / 24 V rails."
                         ),
                     )

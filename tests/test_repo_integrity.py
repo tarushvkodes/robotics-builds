@@ -2255,5 +2255,91 @@ def test_r12_safe_repr_ast_parity_numeric_validators_and_rocky_cc_pulldown() -> 
             sys.modules.pop(mod_name, None)
 
 
+def test_r15_order_planner_boundary_dates_dashboard_arg_groups_and_doc_cost_totals(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import shutil
+    import subprocess
+
+    # CARBON-R14-7: extreme ISO boundary dates exit 2 cleanly instead of uncaught OverflowError
+    for argv in (
+        ["--root", str(ROOT), "--deadline", "0001-01-05"],
+        ["--root", str(ROOT), "--deadline", "0001-01-05", "--json"],
+        [
+            "--root",
+            str(ROOT),
+            "--today",
+            "9999-12-25",
+            "--deadline",
+            "9999-12-30",
+            "--window-end",
+            "9999-12-31",
+        ],
+        [
+            "--root",
+            str(ROOT),
+            "--today",
+            "9999-12-25",
+            "--deadline",
+            "9999-12-30",
+            "--window-end",
+            "9999-12-31",
+            "--json",
+        ],
+    ):
+        rc = op.main(argv)
+        captured = capsys.readouterr()
+        assert rc == 2, (argv, rc, captured.err)
+        assert "error:" in captured.err and "out of range" in captured.err
+
+    # CARBON-R14-7: dashboard argGroups keeps negative leading-dot decimals attached to flags
+    node = shutil.which("node")
+    if node is not None:
+        html = (ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        m_fn = re.search(r"function argGroups\(args\)\s*\{[\s\S]*?\n  \}", html)
+        assert m_fn is not None
+        js = (
+            m_fn.group(0)
+            + "\nconsole.log(JSON.stringify(argGroups('--vx -.5 --vy -1.5 --omega -0.25 --flag')));\n"
+        )
+        res = subprocess.run([node, "-e", js], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, res.stderr
+        assert json.loads(res.stdout) == ["--vx -.5", "--vy -1.5", "--omega -0.25", "--flag"]
+
+    # OPUS-R14-4: validate_repo catches hand-written doc cost total drift in build guides and
+    # study/TOTAL_KINEMATICS_PORTFOLIO.md (mutants m7_portfolio and m8_rocky_doc + other guides).
+    assert vr.validate(ROOT, strict=True).ok
+
+    def _copy_repo(dst: Path) -> Path:
+        shutil.copytree(
+            ROOT,
+            dst,
+            ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache"),
+        )
+        return dst
+
+    for idx, (rel_file, old_str, new_str) in enumerate(
+        (
+            ("builds/rocky-desk/ROCKY-BUILD.md", "**$86.92**", "**$87.92**"),
+            ("study/TOTAL_KINEMATICS_PORTFOLIO.md", "**`$286.76`**", "**`$285.76`**"),
+            ("study/TOTAL_KINEMATICS_PORTFOLIO.md", "**All-in `$348.18`**", "**All-in `$349.18`**"),
+            ("builds/hexapods/HEXAPOD-GUIDE.md", "**BOM total (estimate, not ordered): $534.28**", "**BOM total (estimate, not ordered): $535.28**"),
+            ("builds/stringman/STRINGMAN-BUILD.md", "| **Total** | | **$631.05** |", "| **Total** | | **$632.05** |"),
+            ("builds/xlerobot/XLEROBOT-BUILD.md", "**`$541.05`**", "**`$542.05`**"),
+        )
+    ):
+        clone = _copy_repo(tmp_path / f"doc_drift_{idx}")
+        target = clone / rel_file
+        orig = target.read_text(encoding="utf-8")
+        assert old_str in orig, (rel_file, old_str)
+        target.write_text(orig.replace(old_str, new_str, 1), encoding="utf-8")
+        rep = vr.validate(clone, strict=True)
+        assert not rep.ok, (rel_file, old_str, new_str)
+        assert any(
+            i.check == "sync" and i.path == rel_file and i.level == "error" for i in rep.issues
+        ), (rel_file, rep.issues)
+
+
+
 
 

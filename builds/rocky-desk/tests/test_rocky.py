@@ -16,6 +16,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -272,8 +273,12 @@ def test_bom_csv_schema_and_exact_penny_sum() -> None:
         assert int(row["lead_time_days"]) > 0
         total_usd += expected_line
 
-    # Verify Rocky stays the lowest-cost build (<$100) and matches ROCKY-BUILD.md ($86.92).
+    # Verify Rocky stays the lowest-cost build (<$100) and matches ROCKY-BUILD.md directly.
     assert round(total_usd, 2) == 86.92
+    guide_text = (BUILD_DIR / "ROCKY-BUILD.md").read_text(encoding="utf-8")
+    total_match = re.search(r"^\|\s*\*\*Total\*\*\s*\|[^|]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|", guide_text, re.MULTILINE)
+    assert total_match is not None, "ROCKY-BUILD.md must contain a **Total** row"
+    assert float(total_match.group(1).replace(",", "")) == round(total_usd, 2)
 
 
 def test_python_non_finite_sleep_gating_cost_cli_and_nlp_hardening() -> None:
@@ -395,7 +400,7 @@ def test_python_non_finite_sleep_gating_cost_cli_and_nlp_hardening() -> None:
         ("look right not left", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
         ("turn right not left", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
         ("turn right, and leave the left alone", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
-        ("pan right toward the left monitor", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
+        ("pan right toward the right monitor", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
         ("look up right now", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
         ("look down right now", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0),
         ("look down right away", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0),
@@ -547,6 +552,7 @@ CPP_HARNESS = r"""
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -839,6 +845,20 @@ int main() {
             require(frame.eyes.pupil_x >= -1.0f && frame.eyes.pupil_x <= 1.0f, "pupil_x in [-1,1]");
             require(frame.eyes.pupil_y >= -1.0f && frame.eyes.pupil_y <= 1.0f, "pupil_y in [-1,1]");
         }
+    }
+
+    // CARBON-R14-7: out-of-range EyeState casts sanitize cleanly to IDLE with IDLE lid targets.
+    {
+        const EyeState bogus = static_cast<EyeState>(99);
+        require(sanitize_eye_state(bogus) == EyeState::IDLE, "sanitize out-of-range state");
+        require(std::strcmp(eye_state_name(bogus), "IDLE") == 0, "out-of-range state name is IDLE");
+        EyeAnimator raw_anim;
+        raw_anim.set_state(EyeState::SLEEPING);
+        raw_anim.set_state(bogus);
+        require(raw_anim.state() == EyeState::IDLE, "set_state sanitizes out-of-range enum");
+        EyeRenderState rs = raw_anim.update(0.5f);
+        require(rs.state == EyeState::IDLE, "render state is IDLE");
+        require(rs.lower_lid_ratio > 0.01f, "sanitized IDLE applies IDLE lower_lid target");
     }
 
     std::printf("ROCKY_CPP_OK\n");
@@ -1519,8 +1539,8 @@ def test_r12_look_center_recovery_non_str_neg_zero_and_redos_timing() -> None:
     neg_zero_report = rocky_brain._format_cost_report(rocky_brain.compare_cloud_vs_local(-0.0))
     assert "$-0.00" not in neg_zero_report and "-0 turns" not in neg_zero_report
 
-    # OPUS-R11-6 / OPUS-R13-4: 50 KB adversarial transcripts stay strictly linear-time.
-    # Measure best-of-5 process CPU time (immune to host-load wall-clock preemption).
+    # OPUS-R11-6 / OPUS-R13-4 / OPUS-R14-2:
+    # (1) Oversized transcripts short-circuit quickly in the O(N) guard.
     for adv in (
         "look " + "up down " * 6_250,
         "look" + " " * 50_000 + "left",
@@ -1533,8 +1553,35 @@ def test_r12_look_center_recovery_non_str_neg_zero_and_redos_timing() -> None:
             t0 = time.process_time()
             rocky_brain.parse_voice_intent(adv)
             samples_ms.append((time.process_time() - t0) * 1000.0)
-        best_cpu_ms = min(samples_ms)
-        assert best_cpu_ms < 50.0, (best_cpu_ms, samples_ms)
+        assert min(samples_ms) < 50.0, (min(samples_ms), samples_ms)
+
+    # (2) Admitted long-digit worst cases that ACTUALLY pass _is_oversized_transcript and run
+    # every regex in _normalize_text / _resolve_spatial_modifiers / _extract_angle_deg must scale
+    # linearly from n=16K to 2n=32K (ratio < 3.0) without catastrophic backtracking.
+    def _best_cpu_ms(payload: str) -> float:
+        rocky_brain.parse_voice_intent(payload)  # warmup
+        best = math.inf
+        for _ in range(5):
+            t0 = time.process_time()
+            rocky_brain.parse_voice_intent(payload)
+            best = min(best, (time.process_time() - t0) * 1000.0)
+        return best
+
+    admitted_builders = (
+        lambda n: "9" * n + " up-left",
+        lambda n: "look " + " ".join(["up-left"] * 61) + " " + "9" * n,
+        lambda n: "look left " + "+-" * (n // 2) + "9",
+        lambda n: "look " + "9" * n + " left",
+    )
+    for builder in admitted_builders:
+        s16 = builder(16_000)
+        s32 = builder(32_000)
+        assert not rocky_brain._is_oversized_transcript(s16), len(s16)
+        assert not rocky_brain._is_oversized_transcript(s32), len(s32)
+        t16 = _best_cpu_ms(s16)
+        t32 = _best_cpu_ms(s32)
+        assert t32 / max(t16, 0.5) < 3.0, (t16, t32)
+        assert t32 < 250.0, (t16, t32)
 
 
 @pytest.mark.parametrize(
@@ -1701,6 +1748,65 @@ def test_r14_cost_profile_and_dataclasses_coerce_subclasses() -> None:
     est = rocky_brain.estimate_monthly_cost(10, profile=cp)
     assert est.total_usd > 0.0 and math.isfinite(est.total_usd)
     assert type(est.total_usd) is float and type(est.mode) is str
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected_intent", "expected_angle", "expected_pan", "expected_tilt"),
+    [
+        # NEON-R14-3: leading-zero 3-digit EU decimal angles must NEVER inflate 1000x
+        # (HeadFrame rounds pan/tilt to 2 decimal places while ParsedIntent keeps exact angle)
+        ("look left 0,125°", rocky_brain.Intent.LOOK_LEFT, 0.125, -0.12, 0.0),
+        ("look left 0,500°", rocky_brain.Intent.LOOK_LEFT, 0.5, -0.5, 0.0),
+        ("look right 0,050°", rocky_brain.Intent.LOOK_RIGHT, 0.05, 0.05, 0.0),
+        ("look up 0,125 degrees", rocky_brain.Intent.LOOK_UP, 0.125, 0.0, 0.12),
+        ("look left 0,001°", rocky_brain.Intent.LOOK_LEFT, 0.001, 0.0, 0.0),
+        ("0,125° left", rocky_brain.Intent.LOOK_LEFT, 0.125, -0.12, 0.0),
+        ("look left -0,125°", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        # Controls: true thousands-grouped integers remain thousands-grouped and clamp
+        ("look left 1,000 degrees", rocky_brain.Intent.LOOK_LEFT, 1000.0, -60.0, 0.0),
+        ("look left 1,000,000 degrees", rocky_brain.Intent.LOOK_LEFT, 1_000_000.0, -60.0, 0.0),
+        # CARBON-R14-4 & NEON-R14-7: ANY contradictory directional/spatial target rejects to UNKNOWN
+        ("look left at the right monitor", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("pan right toward the left monitor", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look right to the left hand side", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look up at the floor", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look up at the bottom shelf", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look up at the desk", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look down at the ceiling", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look down at the sky", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look down at the top shelf", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look left at the top shelf", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look up at the right monitor", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        ("look left, no wait, look up at the floor", rocky_brain.Intent.UNKNOWN, None, 0.0, 0.0),
+        # Agreeing & neutral spatial targets continue to resolve cleanly
+        ("look left at the left monitor", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("look up at the ceiling", rocky_brain.Intent.LOOK_UP, None, 0.0, 25.0),
+        ("look up at the top shelf", rocky_brain.Intent.LOOK_UP, None, 0.0, 25.0),
+        ("look down at the floor", rocky_brain.Intent.LOOK_DOWN, None, 0.0, -20.0),
+        ("look down at the bottom shelf", rocky_brain.Intent.LOOK_DOWN, None, 0.0, -20.0),
+        ("look left at the monitor", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+    ],
+)
+def test_r15_eu_decimal_angles_and_contradictory_spatial_targets(
+    cmd: str,
+    expected_intent: Any,
+    expected_angle: float | None,
+    expected_pan: float,
+    expected_tilt: float,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(cmd)
+    assert parsed.intent == expected_intent, (cmd, parsed)
+    if expected_angle is None:
+        assert parsed.requested_angle_deg is None, (cmd, parsed)
+    else:
+        assert parsed.requested_angle_deg == pytest.approx(expected_angle, abs=1e-9), (cmd, parsed)
+    if expected_intent == rocky_brain.Intent.UNKNOWN:
+        assert parsed.confidence == 0.0
+    frame = rocky_brain.RockyBrain().handle_command(cmd)
+    assert frame.intent == expected_intent.value, (cmd, frame)
+    assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (cmd, frame)
+    assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
+
 
 
 

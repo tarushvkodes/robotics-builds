@@ -48,6 +48,7 @@ import itertools
 import json
 import math
 import numbers
+import operator
 import stat
 import sys
 import xml.etree.ElementTree as ET
@@ -459,8 +460,15 @@ class Hexapod:
         if isinstance(self.legs, (str, bytes)) or not isinstance(self.legs, Sequence):
             raise TypeError(f"legs must be a sequence of Leg instances, got {_safe_repr(self.legs)}")
         legs_tuple = tuple(self.legs)
+        if not legs_tuple:
+            raise ValueError("legs must be a non-empty sequence of Leg instances")
         if not all(isinstance(lg, Leg) for lg in legs_tuple):
             raise TypeError("all entries in legs must be Leg instances")
+        seen_names: set[str] = set()
+        for lg in legs_tuple:
+            if lg.name in seen_names:
+                raise ValueError(f"duplicate leg name {lg.name!r} in Hexapod.legs")
+            seen_names.add(lg.name)
         object.__setattr__(self, "legs", legs_tuple)
         object.__setattr__(self, "body_length", _require_positive("body_length", self.body_length))
         object.__setattr__(self, "body_width", _require_positive("body_width", self.body_width))
@@ -724,7 +732,7 @@ def configuration_issues(leg: Leg, angles: JointAngles) -> list[str]:
 
 
 def _to_float_or_inf(value: Any, *, name: str = "value") -> float:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or type(value).__name__ == "bool_":
         raise TypeError(f"{name} must be a number, got {_safe_repr(value)}")
     if isinstance(value, float):
         try:
@@ -740,18 +748,37 @@ def _to_float_or_inf(value: Any, *, name: str = "value") -> float:
             return float(ival)
         except OverflowError:
             return math.inf if ival > 0 else -math.inf
+    if isinstance(value, numbers.Integral):
+        try:
+            ival = operator.index(value)
+        except TypeError as exc:
+            raise TypeError(f"{name} must be a number, got {_safe_repr(value)}") from exc
+        if type(ival) is not int:
+            raise TypeError(f"{name} must be a number, got {_safe_repr(value)}")
+        try:
+            return float(ival)
+        except OverflowError:
+            return math.inf if ival > 0 else -math.inf
     if isinstance(value, numbers.Rational):
         try:
-            num = int.__index__(value.numerator)
-            den = int.__index__(value.denominator)
+            num = operator.index(value.numerator)
+            den = operator.index(value.denominator)
         except (AttributeError, TypeError) as exc:
             raise TypeError(f"{name} must be a number, got {_safe_repr(value)}") from exc
-        if den == 0:
+        if type(num) is not int or type(den) is not int or den == 0:
             raise TypeError(f"{name} must be a number, got {_safe_repr(value)}")
         try:
             return float(Fraction(num, den))
         except OverflowError:
             return math.inf if (num > 0) == (den > 0) else -math.inf
+    if isinstance(value, numbers.Real):
+        try:
+            fval = float(value)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(f"{name} must be a number, got {_safe_repr(value)}") from exc
+        if type(fval) is not float:
+            raise TypeError(f"{name} must be a number, got {_safe_repr(value)}")
+        return fval
     raise TypeError(f"{name} must be a number, got {_safe_repr(value)}")
 
 
@@ -983,15 +1010,21 @@ def _require_gait_fraction(name: str, value: Any) -> Fraction:
     raise TypeError(f"{name} must be a finite number or Fraction, got {_safe_repr(value)}")
 
 
-class _FrozenMapping(Mapping[str, Fraction]):
-    """Immutable, picklable, deepcopy- and asdict-compatible mapping for Gait.swing_start."""
+class _FrozenMapping(Mapping[Any, Any]):
+    """Immutable, picklable, deepcopy-compatible mapping backed by MappingProxyType.
+
+    Note: ``dataclasses.asdict()`` preserves ``_FrozenMapping`` instances (rather than downgrading
+    them to mutable ``dict``s); use ``.to_dict()`` or ``dict(mapping)`` for plain JSON output.
+    """
 
     __slots__ = ("_data",)
 
-    def __init__(self, items: Mapping[str, Fraction] | Iterable[tuple[str, Fraction]]) -> None:
-        object.__setattr__(self, "_data", dict(items))
+    def __init__(self, items: Any = (), /, **kwargs: Any) -> None:
+        if hasattr(self, "_data"):
+            raise AttributeError("_FrozenMapping is immutable")
+        object.__setattr__(self, "_data", MappingProxyType(dict(items, **kwargs)))
 
-    def __getitem__(self, key: str) -> Fraction:
+    def __getitem__(self, key: Any) -> Any:
         return self._data[key]
 
     def __iter__(self) -> Any:
@@ -1000,14 +1033,27 @@ class _FrozenMapping(Mapping[str, Fraction]):
     def __len__(self) -> int:
         return len(self._data)
 
+    def __contains__(self, key: object) -> bool:
+        return key in self._data
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _FrozenMapping):
+            return self._data == other._data
+        if isinstance(other, Mapping):
+            return dict(self._data) == dict(other)
+        return NotImplemented
+
     def __repr__(self) -> str:
-        return f"_FrozenMapping({self._data!r})"
+        return f"_FrozenMapping({dict(self._data)!r})"
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("_FrozenMapping is immutable")
 
     def __delattr__(self, name: str) -> None:
         raise AttributeError("_FrozenMapping is immutable")
+
+    def __reduce_ex__(self, protocol: Any) -> tuple[Any, ...]:
+        return (_FrozenMapping, (tuple(self._data.items()),))
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (_FrozenMapping, (tuple(self._data.items()),))
@@ -1081,6 +1127,15 @@ class Gait:
         object.__setattr__(self, "summary", clean_summary)
         object.__setattr__(self, "duty_factor", beta)
         object.__setattr__(self, "swing_start", _FrozenMapping(clean_starts))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a plain, JSON-serializable dictionary representation of this gait."""
+        return {
+            "name": self.name,
+            "duty_factor": float(self.duty_factor),
+            "swing_start": {k: float(v) for k, v in self.swing_start.items()},
+            "summary": self.summary,
+        }
 
     @property
     def swing_fraction(self) -> Fraction:
@@ -1213,13 +1268,44 @@ def foot_targets(
 # --------------------------------------------------------------------------------------
 
 
+def _is_coord_pair(obj: Any, *, exact_len: bool) -> bool:
+    """Return True iff obj is an ordered 2-element (or >=2) coordinate sequence or 1-D array."""
+    if isinstance(obj, (str, bytes, bytearray, memoryview, range, Mapping, set, frozenset)):
+        return False
+    is_seq = isinstance(obj, Sequence)
+    is_1d_array = hasattr(obj, "__array__") and getattr(obj, "ndim", None) == 1
+    if not (is_seq or is_1d_array):
+        return False
+    try:
+        n = len(obj)
+    except TypeError:
+        return False
+    return n == 2 if exact_len else n >= 2
+
+
+def convex_hull_exact(points: Iterable[Sequence[float]]) -> list[tuple[Fraction, Fraction]]:
+    """Exact Fraction Andrew's monotone chain preserving >53-bit integer and Rational coordinates."""
+    fpts: list[tuple[Fraction, Fraction]] = []
+    for idx, p in enumerate(points):
+        if not _is_coord_pair(p, exact_len=False):
+            raise TypeError(f"points[{idx}] must be a 2-coordinate sequence, got {_safe_repr(p)}")
+        x, fx = _to_coord_with_exact(p[0], name=f"points[{idx}][0]")
+        y, fy = _to_coord_with_exact(p[1], name=f"points[{idx}][1]")
+        if not math.isfinite(x):
+            raise ValueError(f"points[{idx}][0] must be finite, got {_safe_repr(p[0])}")
+        if not math.isfinite(y):
+            raise ValueError(f"points[{idx}][1] must be finite, got {_safe_repr(p[1])}")
+        fpts.append((fx if fx is not None else Fraction(x), fy if fy is not None else Fraction(y)))
+    return _convex_hull_exact(fpts)
+
+
 def convex_hull(points: Iterable[Sequence[float]]) -> list[tuple[float, float]]:
-    """Andrew's monotone chain: counter-clockwise hull, collinear points removed."""
+    """Andrew's monotone chain: counter-clockwise float hull, duplicates & collinear points removed."""
     validated: list[tuple[float, float]] = []
     exact_pts: list[tuple[Fraction | None, Fraction | None]] = []
     needs_exact = False
     for idx, p in enumerate(points):
-        if isinstance(p, (str, bytes)) or not isinstance(p, Sequence) or len(p) < 2:
+        if not _is_coord_pair(p, exact_len=False):
             raise TypeError(f"points[{idx}] must be a 2-coordinate sequence, got {_safe_repr(p)}")
         x, fx = _to_coord_with_exact(p[0], name=f"points[{idx}][0]")
         y, fy = _to_coord_with_exact(p[1], name=f"points[{idx}][1]")
@@ -1236,7 +1322,9 @@ def convex_hull(points: Iterable[Sequence[float]]) -> list[tuple[float, float]]:
             (fx if fx is not None else Fraction(px), fy if fy is not None else Fraction(py))
             for (px, py), (fx, fy) in zip(validated, exact_pts)
         ]
-        return [(float(fx), float(fy)) for fx, fy in _convex_hull_exact(fpts)]
+        # Round exact vertices to float and then run the deduplicating/collinearity pass below so
+        # the returned float hull never contains duplicate or float-collinear interior vertices.
+        validated = [(float(fx), float(fy)) for fx, fy in _convex_hull_exact(fpts)]
     pts = sorted(set(validated))
     if len(pts) <= 2:
         return pts
@@ -1335,10 +1423,14 @@ def _convex_hull_exact(points: Sequence[tuple[Fraction, Fraction]]) -> list[tupl
 
 
 def _to_coord_with_exact(value: Any, *, name: str) -> tuple[float, Fraction | None]:
-    """Convert coordinate (int, float, or Rational) to float (or +/-inf) plus exact Fraction when needed."""
+    """Convert coordinate (int, float, Rational, or Real) to float (or +/-inf) plus exact Fraction when needed."""
     fval = _to_float_or_inf(value, name=name)
     if isinstance(value, int) and not isinstance(value, bool):
         ival = int.__index__(value)
+        if math.isfinite(fval) and abs(ival) > (1 << 53):
+            return fval, Fraction(ival)
+    elif isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        ival = operator.index(value)
         if math.isfinite(fval) and abs(ival) > (1 << 53):
             return fval, Fraction(ival)
     elif (
@@ -1346,7 +1438,7 @@ def _to_coord_with_exact(value: Any, *, name: str) -> tuple[float, Fraction | No
         and not isinstance(value, bool)
         and math.isfinite(fval)
     ):
-        return fval, Fraction(int.__index__(value.numerator), int.__index__(value.denominator))
+        return fval, Fraction(operator.index(value.numerator), operator.index(value.denominator))
     return fval, None
 
 
@@ -1355,13 +1447,14 @@ def stability_margin(
 ) -> float:
     """Static stability margin (mm) of a CoM projection over a set of grounded feet.
 
-    Accepts ``int``, ``float``, and :class:`numbers.Rational` (such as :class:`fractions.Fraction`)
-    coordinates. Positive: the CoM is strictly inside the convex support polygon and the value is
-    the exact distance to its nearest edge. Zero or negative: on or outside an edge. Fewer than
-    three non-collinear feet give ``-inf`` (no support area). Any coordinate that is non-finite or
-    overflows IEEE-754 ``float`` returns ``nan`` (fail-closed; never treated as positive).
+    Accepts ``int``, ``float``, :class:`numbers.Rational` (such as :class:`fractions.Fraction`),
+    and :class:`numbers.Real` (including NumPy numeric scalars and 1-D coordinate rows). Positive:
+    the CoM is strictly inside the convex support polygon and the value is the exact distance to
+    its nearest edge. Zero or negative: on or outside an edge. Fewer than three non-collinear feet
+    give ``-inf`` (no support area). Any coordinate that is non-finite or overflows IEEE-754
+    ``float`` returns ``nan`` (fail-closed; never treated as positive).
     """
-    if isinstance(com, (str, bytes)) or not isinstance(com, Sequence) or len(com) != 2:
+    if not _is_coord_pair(com, exact_len=True):
         raise TypeError(
             f"com must be a 2-tuple of real numbers (int, float, or Rational), got {_safe_repr(com)}"
         )
@@ -1376,7 +1469,7 @@ def stability_margin(
     exact_pts: list[tuple[Fraction | None, Fraction | None]] = []
     needs_exact = fcx_in is not None or fcy_in is not None
     for idx, p in enumerate(points):
-        if isinstance(p, (str, bytes)) or not isinstance(p, Sequence) or len(p) < 2:
+        if not _is_coord_pair(p, exact_len=False):
             raise TypeError(f"points[{idx}] must contain numeric coordinates, got {_safe_repr(p)}")
         try:
             px, fpx = _to_coord_with_exact(p[0], name=f"points[{idx}][0]")
@@ -1718,6 +1811,27 @@ class PhaseSample:
     femur_torque_nm: Mapping[str, float]
     tibia_torque_nm: Mapping[str, float]
     left_limit: bool = False
+
+    def __post_init__(self) -> None:
+        for attr in ("feet", "angles", "loads_n", "femur_torque_nm", "tibia_torque_nm"):
+            val = getattr(self, attr)
+            if not isinstance(val, _FrozenMapping):
+                object.__setattr__(self, attr, _FrozenMapping(val))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a plain, JSON-serializable dictionary representation of this phase sample."""
+        return {
+            "phase": self.phase,
+            "contacts": list(self.contacts),
+            "feet": {k: v._asdict() for k, v in self.feet.items()},
+            "angles": {k: v._asdict() for k, v in self.angles.items()},
+            "hull": [list(pt) for pt in self.hull],
+            "margin_mm": _finite_or_none(self.margin_mm),
+            "loads_n": dict(self.loads_n),
+            "femur_torque_nm": dict(self.femur_torque_nm),
+            "tibia_torque_nm": dict(self.tibia_torque_nm),
+            "left_limit": self.left_limit,
+        }
 
 
 def _finite_or_none(value: float) -> float | None:
@@ -3203,6 +3317,10 @@ class PreflightReport:
     findings: tuple[Finding, ...]
     budget: Mapping[str, float]
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.budget, _FrozenMapping):
+            object.__setattr__(self, "budget", _FrozenMapping(self.budget))
+
     def count(self, severity: str) -> int:
         return sum(1 for f in self.findings if f.severity == severity)
 
@@ -3577,13 +3695,14 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
         f"peak draw {peak:.1f} A vs {bat.max_current_a:.1f} A "
         f"({bat.c_rating:g}C derated x{bat.c_derate:g})", peak, bat.max_current_a, "A")
 
+    full_dec = Decimal(bat.cells) * Decimal(str(bat.full_cell_v))
+    nom_dec = Decimal(bat.cells) * Decimal(str(bat.nominal_cell_v))
+    cutoff_dec = Decimal(bat.cells) * Decimal(str(bat.loaded_cutoff_cell_v))
+    need_dec = Decimal(0)
     if design.rails:
         max_rail_v = max(r.voltage_v for r in design.rails)
         need_dec = Decimal(str(max_rail_v)) + Decimal(str(design.regulator_dropout_v))
         need = float(need_dec)
-        full_dec = Decimal(bat.cells) * Decimal(str(bat.full_cell_v))
-        nom_dec = Decimal(bat.cells) * Decimal(str(bat.nominal_cell_v))
-        cutoff_dec = Decimal(bat.cells) * Decimal(str(bat.loaded_cutoff_cell_v))
         if full_dec < need_dec:
             add("battery.headroom", f"{bat.cells}S pack", "FAIL",
                 f"full pack {bat.full_v:.2f} V < {need:.2f} V needed "
@@ -3620,15 +3739,14 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
     r_main = 2.0 * design.main_feed_one_way_m * awg_resistance_ohm_per_m(design.main_feed_awg)
     drop_main_cont = i_cont * r_main
     drop_main_peak = peak * r_main
-    need_v = (
-        max(r.voltage_v for r in design.rails) + design.regulator_dropout_v
-        if design.rails
-        else 0.0
-    )
-    v_reg_nom = bat.nominal_v - drop_main_peak
-    v_reg_cutoff = bat.cutoff_v - drop_main_peak
-    reg_brown_nom = bool(design.rails) and (v_reg_nom < need_v)
-    reg_sag_cutoff = bool(design.rails) and (bat.cutoff_v >= need_v) and (v_reg_cutoff < need_v)
+    need_v = float(need_dec) if design.rails else 0.0
+    drop_peak_dec = Decimal(str(drop_main_peak))
+    v_reg_nom_dec = nom_dec - drop_peak_dec
+    v_reg_cutoff_dec = cutoff_dec - drop_peak_dec
+    v_reg_nom = float(v_reg_nom_dec)
+    v_reg_cutoff = float(v_reg_cutoff_dec)
+    reg_brown_nom = bool(design.rails) and (v_reg_nom_dec < need_dec)
+    reg_sag_cutoff = bool(design.rails) and (cutoff_dec >= need_dec) and (v_reg_cutoff_dec < need_dec)
     if reg_brown_nom or drop_main_peak > WIRE_DROP_FAIL_FRACTION * bat.nominal_v:
         sev = "FAIL"
     elif reg_sag_cutoff or drop_main_cont > WIRE_DROP_WARN_FRACTION * bat.nominal_v:

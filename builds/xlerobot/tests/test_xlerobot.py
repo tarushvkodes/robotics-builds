@@ -1154,6 +1154,36 @@ def test_r14_from_degrees_and_fk_reject_unordered_collections() -> None:
     assert geom_list == geom_tup
 
 
+def test_r15_power_profile_plain_str_validation() -> None:
+    # CARBON-R14-5: PowerProfile enforces plain non-empty str on name and plain str on description
+    class _BadStr(str):
+        def __str__(self) -> str:
+            raise RuntimeError("boom str")
+
+        def __repr__(self) -> str:
+            raise RuntimeError("boom repr")
+
+    for bad_name in (float("nan"), None, 123, b"x"):
+        with pytest.raises(TypeError, match="name must be a str"):
+            PowerProfile(bad_name, "desc", 0.2, 0.2, 0.2, 5.0)  # type: ignore[arg-type]
+    for blank_name in ("", "   ", "\t\n"):
+        with pytest.raises(ValueError, match="non-empty"):
+            PowerProfile(blank_name, "desc", 0.2, 0.2, 0.2, 5.0)
+    for bad_desc in (None, float("nan"), 123):
+        with pytest.raises(TypeError, match="description must be a str"):
+            PowerProfile("custom", bad_desc, 0.2, 0.2, 0.2, 5.0)  # type: ignore[arg-type]
+
+    p = PowerProfile(_BadStr("  custom  "), _BadStr("clean desc"), 0.2, 0.2, 0.2, 5.0)
+    assert type(p.name) is str and p.name == "custom"
+    assert type(p.description) is str and p.description == "clean desc"
+    rep = estimate_power_budget(p)
+    assert type(rep.profile_name) is str and rep.profile_name == "custom"
+    assert json.loads(json.dumps({"profile_name": rep.profile_name}, allow_nan=False)) == {
+        "profile_name": "custom"
+    }
+
+
+
 
 
 

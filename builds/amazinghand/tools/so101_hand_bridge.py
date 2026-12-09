@@ -21,6 +21,7 @@ AmazingHand servos have been ordered or bench-tested yet.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import re
@@ -28,7 +29,8 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Literal, Protocol
+from types import MappingProxyType
+from typing import Any, Literal, Protocol
 
 HandSide = Literal["right", "left"]
 FingerName = Literal["index", "middle", "ring", "thumb"]
@@ -172,6 +174,69 @@ def _safe_label(value: object) -> str:
         except Exception:  # noqa: BLE001
             return _safe_repr(value)
     return _safe_repr(value)
+
+
+def _require_bus_name(name: str, value: object) -> str:
+    """Validate and normalize a serial bus name to a non-empty stripped plain str."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a non-empty string, got {_safe_repr(value)}.")
+    try:
+        plain = str.__str__(value).strip()
+    except Exception as exc:
+        raise TypeError(f"{name} must be a non-empty string, got {_safe_repr(value)}.") from exc
+    if not plain:
+        raise ValueError(f"{name} must be a non-empty string, got {_safe_repr(value)}.")
+    return plain
+
+
+class _FrozenMapping(Mapping[Any, Any]):
+    """Immutable, picklable, deepcopy-compatible mapping backed by MappingProxyType."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, items: Any = (), /, **kwargs: Any) -> None:
+        if hasattr(self, "_data"):
+            raise AttributeError("_FrozenMapping is immutable")
+        object.__setattr__(self, "_data", MappingProxyType(dict(items, **kwargs)))
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._data[key]
+
+    def __iter__(self) -> Any:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._data
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _FrozenMapping):
+            return self._data == other._data
+        if isinstance(other, Mapping):
+            return dict(self._data) == dict(other)
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"_FrozenMapping({dict(self._data)!r})"
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("_FrozenMapping is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("_FrozenMapping is immutable")
+
+    def __reduce_ex__(self, protocol: Any) -> tuple[Any, ...]:
+        return (_FrozenMapping, (tuple(self._data.items()),))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_FrozenMapping, (tuple(self._data.items()),))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _FrozenMapping:
+        return _FrozenMapping(
+            (copy.deepcopy(k, memo), copy.deepcopy(v, memo)) for k, v in self._data.items()
+        )
 
 
 def _require_finite_float(
@@ -514,8 +579,7 @@ class HandConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "side", _require_hand_side(self.side))
-        if isinstance(self.bus_name, str):
-            object.__setattr__(self, "bus_name", _safe_label(self.bus_name))
+        object.__setattr__(self, "bus_name", _require_bus_name("bus_name", self.bus_name))
         if self.start_id is not None:
             object.__setattr__(self, "start_id", _require_int("start_id", self.start_id))
         object.__setattr__(
@@ -523,8 +587,11 @@ class HandConfig:
             "supply_voltage_v",
             _require_finite_float("supply_voltage_v", self.supply_voltage_v, error_cls=RailVoltageError),
         )
-        if isinstance(self.servo_variant, str):
-            object.__setattr__(self, "servo_variant", _safe_label(self.servo_variant))
+        if not isinstance(self.servo_variant, str):
+            raise ServoVariantError(
+                f"SCS0009 variant must be a string, got {_safe_repr(self.servo_variant)}."
+            )
+        object.__setattr__(self, "servo_variant", _safe_label(self.servo_variant))
 
     def resolved_start_id(self) -> int:
         if self.start_id is not None:
@@ -537,9 +604,18 @@ class BusValidationReport:
     """Result of validating one or two AmazingHands and optional SO-101 bus sharing."""
 
     valid: bool
-    allocations: dict[str, dict[FingerName, tuple[int, int]]]
+    allocations: Mapping[str, Mapping[FingerName, tuple[int, int]]]
     servo_count: int
     warnings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        frozen_allocs = _FrozenMapping(
+            {
+                side: (fmap if isinstance(fmap, _FrozenMapping) else _FrozenMapping(fmap))
+                for side, fmap in self.allocations.items()
+            }
+        )
+        object.__setattr__(self, "allocations", frozen_allocs)
 
 
 @dataclass(frozen=True)
@@ -547,11 +623,17 @@ class BridgeCommandResult:
     """Encoded output from commanding an AmazingHand through the bridge."""
 
     hand_side: HandSide
-    finger_poses: dict[FingerName, FingerPose]
-    servo_angles_deg: dict[int, float]
-    servo_ticks: dict[int, int]
-    packets: dict[int, bytes]
+    finger_poses: Mapping[FingerName, FingerPose]
+    servo_angles_deg: Mapping[int, float]
+    servo_ticks: Mapping[int, int]
+    packets: Mapping[int, bytes]
     any_clamped: bool
+
+    def __post_init__(self) -> None:
+        for attr in ("finger_poses", "servo_angles_deg", "servo_ticks", "packets"):
+            val = getattr(self, attr)
+            if not isinstance(val, _FrozenMapping):
+                object.__setattr__(self, attr, _FrozenMapping(val))
 
 
 # Soft-grip preset poses tailored for flexible Filaflex 82A / eSUN TPE 83A finger shells
@@ -693,6 +775,22 @@ def validate_bus_topology(
         seen_arm_ids.add(arm_id)
         validated_arm_ids.append(arm_id)
 
+    safe_arm_bus = _require_bus_name("arm_bus_name", arm_bus_name)
+    hand_list = list(hands)
+    if len(hand_list) > 1:
+        psu_remediation = (
+            "dedicated 3rd Waveshare driver board ($10.60, WS-25514) + "
+            "2x dedicated 5 V / 5 A PSUs ($20.00, 2x PSU-5V-5A-5521, one per hand; "
+            "+$30.60 total -> $317.36 baseline for 16x SCS0009 ~6.4 A rated draw; "
+            "or a single regulated 5 V / 10 A+ rail; downgrade to 1x PSU-5V-5A-5521 "
+            "at +$20.60 / $307.36 only if inline bench ammeter testing confirms < 4.0 A)"
+        )
+    else:
+        psu_remediation = (
+            "dedicated 3rd Waveshare driver board ($10.60, WS-25514) + "
+            "dedicated 5 V / 5 A PSU ($10.00, PSU-5V-5A-5521; +$20.60 total)"
+        )
+
     warnings: list[str] = []
     warned_buses: set[str] = set()
     allocations: dict[str, dict[FingerName, tuple[int, int]]] = {}
@@ -700,7 +798,7 @@ def validate_bus_topology(
     bus_id_owners: dict[str, dict[int, str]] = {}
     total_servos = 0
 
-    for hand in hands:
+    for hand in hand_list:
         if hand.side in seen_sides:
             raise ValueError(f"Duplicate hand side '{hand.side}' in topology.")
         seen_sides.add(hand.side)
@@ -710,8 +808,7 @@ def validate_bus_topology(
 
         hand_alloc = allocate_hand_ids(hand.side, hand.resolved_start_id())
         allocations[hand.side] = hand_alloc
-        safe_arm_bus = _safe_label(arm_bus_name)
-        safe_hand_bus = _safe_label(hand.bus_name)
+        safe_hand_bus = _require_bus_name("hand.bus_name", hand.bus_name)
         effective_bus = safe_arm_bus if shared_physical_bus else safe_hand_bus
         shares_arm_bus = shared_physical_bus or (safe_hand_bus == safe_arm_bus)
         owners = bus_id_owners.setdefault(effective_bus, {})
@@ -741,8 +838,7 @@ def validate_bus_topology(
                 raise BusCollisionError(
                     f"Bus ID collision between AmazingHand ({hand.side}) SCS0009 IDs and "
                     f"SO-101 STS3215 IDs on shared bus '{effective_bus}': colliding IDs {_safe_repr(overlap)}. "
-                    "Use a dedicated 3rd Waveshare driver board ($10.60, WS-25514) + dedicated "
-                    "5 V / 5 A PSU ($10.00, PSU-5V-5A-5521; +$20.60 total) for simultaneous "
+                    f"Use a {psu_remediation} for simultaneous "
                     "2-arm + AmazingHand operation: rustypot SCS and LeRobot STS cannot share "
                     "an active half-duplex UART bus."
                 )
@@ -750,9 +846,8 @@ def validate_bus_topology(
                 raise BusCollisionError(
                     f"Mixed-protocol bus error on '{effective_bus}': AmazingHand uses Feetech SCS "
                     "(big-endian, rustypot) while SO-101 uses Feetech STS (little-endian, LeRobot) "
-                    "and cannot share an active half-duplex UART bus. Use a dedicated 3rd Waveshare "
-                    "driver board ($10.60, WS-25514) + dedicated 5 V / 5 A PSU ($10.00, "
-                    "PSU-5V-5A-5521; +$20.60 total), or pass allow_mixed_protocol=True / "
+                    f"and cannot share an active half-duplex UART bus. Use a {psu_remediation}, "
+                    "or pass allow_mixed_protocol=True / "
                     "--allow-mixed-protocol only for sequential bench testing."
                 )
             if effective_bus not in warned_buses:
@@ -761,8 +856,7 @@ def validate_bus_topology(
                     f"Mixed-protocol warning on bus '{effective_bus}': AmazingHand uses Feetech SCS "
                     "(big-endian, rustypot) while SO-101 uses Feetech STS (little-endian, LeRobot). "
                     "Acknowledged for sequential bench testing only; simultaneous 2-arm + hand "
-                    "control requires a dedicated 3rd Waveshare driver board ($10.60, WS-25514) + "
-                    "dedicated 5 V / 5 A PSU ($10.00, PSU-5V-5A-5521; +$20.60 total)."
+                    f"control requires a {psu_remediation}."
                 )
 
     return BusValidationReport(
@@ -1277,7 +1371,7 @@ def _run_demo(*, as_json: bool) -> dict[str, object]:
         res = bridge.command_preset(preset, hand_side="right")
         readback = bridge.read_hand_state(hand_side="right")
         preset_summary[preset] = {
-            "servo_ticks": res.servo_ticks,
+            "servo_ticks": dict(res.servo_ticks),
             "sample_packet_hex": res.packets[1].hex(" "),
             "index_readback_deg": {
                 "flex": round(readback["index"].flex_deg, 2),
@@ -1290,7 +1384,7 @@ def _run_demo(*, as_json: bool) -> dict[str, object]:
         res = bridge.command_lerobot_gripper(
             pct, scale="percent", grip_preset="power_grasp", hand_side="right"
         )
-        lerobot_sweep[f"{pct:.0f}%"] = res.servo_ticks
+        lerobot_sweep[f"{pct:.0f}%"] = dict(res.servo_ticks)
 
     # Verify analytical differential kinematics round-trip accuracy
     max_err = 0.0
@@ -1305,7 +1399,7 @@ def _run_demo(*, as_json: bool) -> dict[str, object]:
         "mode": "simulated_pre_flight_demo",
         "supply_voltage_v": bus.supply_voltage_v,
         "servo_variant": SCS0009_ALLOWED_VARIANT,
-        "allocations": bridge.report.allocations,
+        "allocations": {side: dict(fmap) for side, fmap in bridge.report.allocations.items()},
         "presets": preset_summary,
         "lerobot_gripper_sweep": lerobot_sweep,
         "max_kinematics_roundtrip_error_deg": max_err,
@@ -1513,7 +1607,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload: dict[str, object] = {
                 "valid": report.valid,
                 "servo_count": report.servo_count,
-                "allocations": report.allocations,
+                "allocations": {side: dict(fmap) for side, fmap in report.allocations.items()},
                 "warnings": list(report.warnings),
             }
             if args.json:
@@ -1521,7 +1615,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(f"VALID bus topology ({report.servo_count} SCS0009 servos):")
                 for side, fmap in report.allocations.items():
-                    print(f"  {side}: {fmap}")
+                    print(f"  {side}: {dict(fmap)}")
                 for warning in report.warnings:
                     print(f"  WARNING: {warning}")
             return 0

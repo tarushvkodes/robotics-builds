@@ -1445,6 +1445,108 @@ def test_r14_bridge_exact_projection_boundary_voltage_coercion_and_pair_psu() ->
         assert "6.4 A" in text or "6.4A" in text
 
 
+def test_r15_bus_name_validation_dual_hand_psu_advice_and_frozen_reports() -> None:
+    import copy
+    import pickle
+    from collections.abc import Mapping
+    from types import MappingProxyType
+
+    # CARBON-R14-3 & OPUS-R14-3: HandConfig and validate_bus_topology reject non-str/blank bus_name,
+    # strip whitespace to prevent STS/SCS and dual-hand ID collision bypasses, and stay hashable.
+    for bad_non_str in (None, 123, ["x"], b"bus"):
+        with pytest.raises(TypeError):
+            HandConfig(side="right", bus_name=bad_non_str)  # type: ignore[arg-type]
+    for bad_blank in ("", "   ", "\t\n"):
+        with pytest.raises(ValueError):
+            HandConfig(side="right", bus_name=bad_blank)
+    with pytest.raises(ServoVariantError):
+        HandConfig(side="right", servo_variant=b"C001")  # type: ignore[arg-type]
+
+    hc_ws = HandConfig(side="right", bus_name="  /dev/tty.usbmodem1  ")
+    assert hc_ws.bus_name == "/dev/tty.usbmodem1"
+    assert isinstance(hash(hc_ws), int)
+
+    # Trailing space cannot bypass half-duplex STS/SCS collision gate
+    with pytest.raises(BusCollisionError):
+        validate_bus_topology(
+            [HandConfig(side="right", bus_name="/dev/tty.usbmodem1 ")],
+            arm_bus_name="/dev/tty.usbmodem1",
+        )
+    # Trailing space cannot bypass dual-hand servo ID collision gate
+    with pytest.raises(BusCollisionError):
+        validate_bus_topology(
+            [
+                HandConfig(side="right", bus_name="busA", start_id=1),
+                HandConfig(side="left", bus_name="busA ", start_id=1),
+            ]
+        )
+    # Non-str / blank arm_bus_name rejected directly in validate_bus_topology
+    with pytest.raises(TypeError):
+        validate_bus_topology([HandConfig(side="right")], arm_bus_name=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        validate_bus_topology([HandConfig(side="right")], arm_bus_name="   ")
+
+    # NEON-R14-6 / CARBON-R14-3 / OPUS-R14-1: dual-hand (16-servo) remediation recommends
+    # 2x PSU-5V-5A-5521 (+$30.60 -> $317.36 baseline for ~6.4 A rated), while single-hand keeps +$20.60.
+    with pytest.raises(BusCollisionError) as exc_1h:
+        validate_bus_topology(
+            [HandConfig(side="right", start_id=7)],
+            shared_physical_bus=True,
+            allow_mixed_protocol=False,
+        )
+    assert "+$20.60 total" in str(exc_1h.value) and "+$30.60" not in str(exc_1h.value)
+
+    pair_hands = [
+        HandConfig(side="right", start_id=7),
+        HandConfig(side="left", start_id=15),
+    ]
+    with pytest.raises(BusCollisionError) as exc_2h_mix:
+        validate_bus_topology(pair_hands, shared_physical_bus=True, allow_mixed_protocol=False)
+    msg_2h_mix = str(exc_2h_mix.value)
+    assert "2x PSU-5V-5A-5521" in msg_2h_mix and "+$30.60" in msg_2h_mix and "$317.36" in msg_2h_mix
+
+    with pytest.raises(BusCollisionError) as exc_2h_id:
+        validate_bus_topology(
+            [HandConfig(side="right", start_id=1), HandConfig(side="left", start_id=9)],
+            shared_physical_bus=True,
+            allow_mixed_protocol=False,
+        )
+    msg_2h_id = str(exc_2h_id.value)
+    assert "2x PSU-5V-5A-5521" in msg_2h_id and "+$30.60" in msg_2h_id and "$317.36" in msg_2h_id
+
+    rep_2h_warn = validate_bus_topology(
+        pair_hands, shared_physical_bus=True, allow_mixed_protocol=True
+    )
+    assert rep_2h_warn.valid and rep_2h_warn.warnings
+    assert "2x PSU-5V-5A-5521" in rep_2h_warn.warnings[0]
+    assert "+$30.60" in rep_2h_warn.warnings[0] and "$317.36" in rep_2h_warn.warnings[0]
+
+    # CARBON-R14-7 & OPUS-R14-3: BusValidationReport.allocations and BridgeCommandResult dicts are
+    # deeply frozen (_FrozenMapping backed by MappingProxyType, deepcopy/pickle safe).
+    bridge = SO101HandBridge([HandConfig(side="right", start_id=1)], SimulatedSCSBus())
+    assert isinstance(bridge.report.allocations, Mapping)
+    assert not isinstance(bridge.report.allocations, dict)
+    assert isinstance(bridge.report.allocations._data, MappingProxyType)
+    with pytest.raises(TypeError):
+        bridge.report.allocations["right"] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        bridge.report.allocations["right"]["index"] = (200, 201)  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        bridge.report.allocations.__init__({})  # type: ignore[misc]
+    assert copy.deepcopy(bridge.report) == bridge.report
+    assert pickle.loads(pickle.dumps(bridge.report)) == bridge.report
+
+    cmd_res = bridge.command_preset("pinch", hand_side="right")
+    for attr in ("finger_poses", "servo_angles_deg", "servo_ticks", "packets"):
+        val = getattr(cmd_res, attr)
+        assert isinstance(val, Mapping) and not isinstance(val, dict)
+        with pytest.raises(TypeError):
+            val["bad"] = None
+    assert copy.deepcopy(cmd_res) == cmd_res
+    assert pickle.loads(pickle.dumps(cmd_res)) == cmd_res
+
+
+
 
 
 
