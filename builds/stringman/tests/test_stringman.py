@@ -1383,10 +1383,46 @@ def test_r23_gram_conditioning_alpha_tol_large_scale_clearance_and_mutant_kills(
         assert d_tiny == pytest.approx(d_ref, abs=1e-12)
 
 
+def test_r24_statics_force_scale_tolerance_zero_clamp_and_buffer_guards() -> None:
+    sq = ((0.0, 0.0, 2.0), (4.0, 0.0, 2.0), (4.0, 4.0, 2.0), (0.0, 4.0, 2.0))
 
+    # OPUS-5: huge tension_limit_n never scales lower/interval tolerance to accept infeasible or slack poses.
+    sol_unreach_big = rc.solve_statics((5.0, 2.0, 1.0), sq, 1.0, 0.0, 1e12)
+    assert sol_unreach_big.status == rc.STATUS_UNREACHABLE
+    assert min(sol_unreach_big.tensions_n) < 0.0
 
+    sol_slack_big = rc.solve_statics((2.0, 2.0, 1.0), sq, 1.0, 1.5, 1e12)
+    assert sol_slack_big.status == rc.STATUS_SLACK
 
+    for tiny_w in (1e-9, 1e-13):
+        sol_tiny = rc.solve_statics((5.0, 2.0, 1.0), sq, tiny_w, 0.0, 500.0)
+        assert sol_tiny.status == rc.STATUS_UNREACHABLE, (tiny_w, sol_tiny)
 
+    # OPUS-5 property: max_supported_weight_n == 0.0 implies no W > 0 solves to STATUS_OK.
+    for ext_hub in ((5.0, 2.0, 1.0), (4.5, 2.0, 1.0), (-0.5, 2.0, 1.0)):
+        assert rc.max_supported_weight_n(ext_hub, sq, 0.0, 1e12) == 0.0
+        for w in (1e-12, 1e-9, 1e-3, 1.0, 1e6):
+            assert rc.solve_statics(ext_hub, sq, w, 0.0, 1e12).status != rc.STATUS_OK
 
+    # alpha_interval n == 0 lower bound does NOT widen with huge tension_limit_n.
+    lo_z, hi_z = rc.alpha_interval((2.0, 2.0, -0.5, 2.0), (0.5, -0.5, 0.0, 0.5), 0.0, 1e12)
+    assert lo_z > hi_z
 
+    # OPUS-10 (rc-zero-clamp kill): tiny negative numerical noise clamps cleanly to >= 0.0.
+    sol_clamp = rc.solve_statics((0.25, 0.5, 1.5), sq, 1e6, 0.0, 1e7)
+    assert sol_clamp.status == rc.STATUS_OK
+    assert min(sol_clamp.tensions_n) >= 0.0
+
+    # NEON-5 & CARBON-5: reject memoryview, bytearray, bytes, str, and range uniformly.
+    for bad_vec in (memoryview(b"\x02\x02\x01"), bytearray(b"\x02\x02\x01"), b"\x02\x02\x01", "123", range(1, 4)):
+        with pytest.raises(TypeError):
+            rc.solve_statics(bad_vec, sq, 10.0)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            rc.max_supported_weight_n(bad_vec, sq)  # type: ignore[arg-type]
+    for bad_exits in (memoryview(b"1234"), bytearray(b"1234"), range(4)):
+        with pytest.raises(TypeError):
+            rc.solve_statics((2.0, 2.0, 1.0), bad_exits, 10.0)  # type: ignore[arg-type]
+    for bad_loads in (memoryview(b"abc"), bytearray(b"abc"), b"abc", "123", range(1, 4)):
+        with pytest.raises(TypeError):
+            rc.power_line_budget(5.0, loads_w=bad_loads)  # type: ignore[arg-type]
 

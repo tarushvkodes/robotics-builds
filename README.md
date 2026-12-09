@@ -59,7 +59,7 @@ The dashboard's trap reference lists every `trap_warning` in every BOM, searchab
 
 ## Total Kinematics designs
 
-These are designed in their own repositories and are not built from this one; they appear here because they reuse these builds. The figures are design BOMs as of December 8, 2026, and the validator does not check them. None of the four has hardware yet.
+These are designed in their own repositories and are not built from this one; they appear here because they reuse these builds. The figures are design BOMs as of December 8, 2026; the validator cross-checks them against the dashboard's `#portfolio-data` snapshot and [study/TOTAL_KINEMATICS_PORTFOLIO.md](study/TOTAL_KINEMATICS_PORTFOLIO.md), though their source BOMs live outside this repository. None of the four has hardware yet.
 
 | Design | What it is | Design BOM | Limit | State |
 | --- | --- | ---: | --- | --- |

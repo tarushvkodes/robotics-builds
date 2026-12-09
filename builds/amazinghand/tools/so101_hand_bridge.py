@@ -672,13 +672,38 @@ class BusValidationReport:
     def __post_init__(self) -> None:
         if not isinstance(self.valid, bool):
             raise TypeError(f"valid must be a bool, got {_safe_repr(self.valid)}.")
-        frozen_allocs = _FrozenMapping(
-            {
-                side: (fmap if isinstance(fmap, _FrozenMapping) else _FrozenMapping(fmap))
-                for side, fmap in self.allocations.items()
-            }
-        )
-        object.__setattr__(self, "allocations", frozen_allocs)
+        if not isinstance(self.allocations, Mapping):
+            raise TypeError(
+                f"allocations must be a Mapping, got {_safe_repr(self.allocations)}."
+            )
+        normalized_allocs: dict[str, _FrozenMapping[FingerName, tuple[int, int]]] = {}
+        for side, fmap in self.allocations.items():
+            if not isinstance(fmap, Mapping):
+                raise TypeError(
+                    f"allocations[{_safe_repr(side)}] must be a Mapping, got {_safe_repr(fmap)}."
+                )
+            normalized_allocs[side] = (
+                fmap if isinstance(fmap, _FrozenMapping) else _FrozenMapping(fmap)
+            )
+        object.__setattr__(self, "allocations", _FrozenMapping(normalized_allocs))
+        sc = _require_int("servo_count", self.servo_count)
+        if sc < 0:
+            raise ValueError(f"servo_count must be >= 0, got {_safe_int_str(sc)}.")
+        object.__setattr__(self, "servo_count", sc)
+        if isinstance(self.warnings, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+            self.warnings, Sequence
+        ):
+            raise TypeError(
+                f"warnings must be a sequence of strings, got {_safe_repr(self.warnings)}."
+            )
+        frozen_warnings: list[str] = []
+        for idx, item in enumerate(self.warnings):
+            if not isinstance(item, str):
+                raise TypeError(
+                    f"warnings[{idx}] must be a str, got {_safe_repr(item)}."
+                )
+            frozen_warnings.append(str.__str__(item))
+        object.__setattr__(self, "warnings", tuple(frozen_warnings))
 
     def to_dict(self) -> dict[str, Any]:
         """Return a plain, JSON-serializable dictionary representation of this report."""
@@ -705,10 +730,14 @@ class BridgeCommandResult:
     any_clamped: bool
 
     def __post_init__(self) -> None:
+        valid_side = _require_hand_side(self.hand_side)
+        object.__setattr__(self, "hand_side", valid_side)
         if not isinstance(self.any_clamped, bool):
             raise TypeError(f"any_clamped must be a bool, got {_safe_repr(self.any_clamped)}.")
         for attr in ("finger_poses", "servo_angles_deg", "servo_ticks", "packets"):
             val = getattr(self, attr)
+            if not isinstance(val, Mapping):
+                raise TypeError(f"{attr} must be a Mapping, got {_safe_repr(val)}.")
             if not isinstance(val, _FrozenMapping):
                 object.__setattr__(self, attr, _FrozenMapping(val))
 
@@ -1004,6 +1033,24 @@ def validate_bus_topology(
     allow_mixed_protocol: bool = False,
 ) -> BusValidationReport:
     """Enforce Traps #1, #2, and #3 across single-hand, dual-hand, and SO-101 setups."""
+    if not isinstance(shared_physical_bus, bool):
+        raise TypeError(
+            f"shared_physical_bus must be a bool, got {_safe_repr(shared_physical_bus)}."
+        )
+    if not isinstance(allow_mixed_protocol, bool):
+        raise TypeError(
+            f"allow_mixed_protocol must be a bool, got {_safe_repr(allow_mixed_protocol)}."
+        )
+    if isinstance(hands, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+        hands, Sequence
+    ):
+        raise TypeError(f"hands must be a sequence of HandConfig, got {_safe_repr(hands)}.")
+    if isinstance(arm_sts_ids, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+        arm_sts_ids, Sequence
+    ):
+        raise TypeError(
+            f"arm_sts_ids must be a sequence of integer IDs, got {_safe_repr(arm_sts_ids)}."
+        )
     if not hands:
         raise ValueError("At least one HandConfig is required.")
     validated_arm_ids: list[int] = []
@@ -1154,6 +1201,8 @@ def finger_to_servos(
       - lateral_sign = +1.0 for right hand, -1.0 for mirrored left palm so positive
         abd_deg consistently represents anatomical outward splay on both hands.
     """
+    if not isinstance(clamp, bool):
+        raise TypeError(f"clamp must be a bool, got {_safe_repr(clamp)}.")
     valid_side = _require_hand_side(hand_side)
     p = params or DifferentialKinematicsParams()
     orig_flex = _require_finite_float("flex_deg", flex_deg)
@@ -1399,6 +1448,12 @@ class SimulatedSCSBus:
 
     def read_present_positions(self, servo_ids: Sequence[int]) -> dict[int, int]:
         self.supply_voltage_v = validate_supply_voltage(self.supply_voltage_v)
+        if isinstance(servo_ids, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+            servo_ids, Sequence
+        ):
+            raise TypeError(
+                f"servo_ids must be a sequence of integer IDs, got {_safe_repr(servo_ids)}."
+            )
         validated_ids = [_require_scs_servo_id(sid, allow_broadcast=False) for sid in servo_ids]
         return {sid: self.positions.get(sid, SCS0009_CENTER_TICK) for sid in validated_ids}
 
@@ -1417,6 +1472,24 @@ class SO101HandBridge:
         shared_physical_bus: bool = False,
         allow_mixed_protocol: bool = False,
     ) -> None:
+        if not isinstance(shared_physical_bus, bool):
+            raise TypeError(
+                f"shared_physical_bus must be a bool, got {_safe_repr(shared_physical_bus)}."
+            )
+        if not isinstance(allow_mixed_protocol, bool):
+            raise TypeError(
+                f"allow_mixed_protocol must be a bool, got {_safe_repr(allow_mixed_protocol)}."
+            )
+        if isinstance(hands, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+            hands, Sequence
+        ):
+            raise TypeError(f"hands must be a sequence of HandConfig, got {_safe_repr(hands)}.")
+        if isinstance(arm_sts_ids, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+            arm_sts_ids, Sequence
+        ):
+            raise TypeError(
+                f"arm_sts_ids must be a sequence of integer IDs, got {_safe_repr(arm_sts_ids)}."
+            )
         if kinematics is not None and not isinstance(kinematics, DifferentialKinematicsParams):
             raise TypeError(
                 f"kinematics must be a DifferentialKinematicsParams or None, got {_safe_repr(kinematics)}."

@@ -2974,4 +2974,50 @@ def test_r23_degree_reduction_and_vertical_load_share_strict_validation() -> Non
             hs.vertical_load_share(bad_feet, good_com, 10.0)  # type: ignore[arg-type]
 
 
+def test_r24_det3_and_sequence_buffer_guards() -> None:
+    # CARBON-5 (kills M5 det3 mutant): det3 rejects bytearray, memoryview, and range for m and m[i].
+    for bad_m in (
+        bytearray(),
+        memoryview(b""),
+        range(0),
+        bytearray(b"\x01\x02\x03"),
+        memoryview(b"\x01\x02\x03"),
+        range(3),
+    ):
+        with pytest.raises(TypeError, match="m must be a 3x3 numeric matrix"):
+            hs.det3(bad_m)  # type: ignore[arg-type]
+    for bad_row in (
+        bytearray(),
+        memoryview(b""),
+        range(0),
+        bytearray(b"\x01\x02\x03"),
+        memoryview(b"\x01\x02\x03"),
+        range(3),
+    ):
+        with pytest.raises(TypeError, match=r"m\[0\] must be a 3-element row"):
+            hs.det3([bad_row, (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)])  # type: ignore[list-item]
+
+    # CARBON-5: PowerDesign, Hexapod, design_from_dict, and preflight reject bytearray/memoryview/range.
+    base_design = hs.recommended_design()
+    for bad_seq in (bytearray(), memoryview(b""), range(0)):
+        with pytest.raises(TypeError):
+            dataclasses.replace(base_design, gpio=bad_seq)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            dataclasses.replace(base_design, rails=bad_seq)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            hs.Hexapod(legs=bad_seq)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            hs.preflight(base_design, gaits=bad_seq)  # type: ignore[arg-type]
+        d = hs.design_to_dict(base_design)
+        d["gpio"] = bad_seq
+        with pytest.raises(ValueError, match="gpio"):
+            hs.design_from_dict(d)
+        d_rails = hs.design_to_dict(base_design)
+        d_rails["rails"] = bad_seq
+        with pytest.raises(ValueError, match="rails"):
+            hs.design_from_dict(d_rails)
+        d2 = hs.design_to_dict(base_design)
+        d2["rails"][0]["legs"] = bad_seq
+        with pytest.raises(ValueError, match="legs"):
+            hs.design_from_dict(d2)
 

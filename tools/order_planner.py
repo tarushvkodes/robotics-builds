@@ -101,20 +101,23 @@ def cart_key(row: bs.BomRow) -> str:
     two builds merge while a 12 V C047 never does. Other parts use the part number
     without parentheticals, then the item name.
     """
-    match = SERVO_RE.search(row.part_number)
-    if match is None and ACTUATOR_RE.search(row.category):
-        match = SERVO_RE.search(row.item)
+    norm_pn = bs.normalize_unicode_text(row.part_number)
+    norm_item = bs.normalize_unicode_text(row.item)
+    norm_cat = bs.normalize_unicode_text(row.category)
+    match = SERVO_RE.search(norm_pn)
+    if match is None and ACTUATOR_RE.search(norm_cat):
+        match = SERVO_RE.search(norm_item)
     if match is not None:
         family = FAMILY_NAMES[bs.compact(match.group(1))]
         if match.group(2):
             return f"{family}-{match.group(2).upper()}"
         if family in VOLTAGE_SPLIT_FAMILIES:
-            volt = VOLT_RE.search(f"{row.part_number} {row.item}")
+            volt = VOLT_RE.search(f"{norm_pn} {norm_item}")
             if volt:
                 return f"{family}@{volt.group(1)}V"
         return family
-    part = _part_key(row.part_number)
-    return part if part else "ITEM:" + bs.compact(row.item)
+    part = _part_key(norm_pn)
+    return part if part else "ITEM:" + bs.compact(norm_item)
 
 
 def primary_vendor(vendor: str) -> str:
@@ -142,7 +145,7 @@ def _tokens(text: str, drop: Iterable[str] = ()) -> set[str]:
     dropped = set(drop)
     return {
         token
-        for token in re.findall(r"[a-z0-9]+", text.lower())
+        for token in re.findall(r"[a-z0-9]+", bs.normalize_unicode_text(text).lower())
         if token not in STOPWORDS and token not in dropped and not token.isdigit()
     }
 

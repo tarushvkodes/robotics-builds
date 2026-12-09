@@ -2233,6 +2233,54 @@ def test_r23_strict_bool_guards_on_bridge_dataclasses() -> None:
     assert BridgeCommandResult("right", {}, {}, {}, {}, any_clamped=True).any_clamped is True
 
 
+def test_r24_report_validation_buffer_guards_and_strict_bools() -> None:
+    # NEON-6: BusValidationReport and BridgeCommandResult full field validation.
+    with pytest.raises(TypeError, match="allocations must be a Mapping"):
+        BusValidationReport(valid=True, allocations="abc", servo_count=8)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="servo_count"):
+        BusValidationReport(valid=True, allocations={}, servo_count=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="servo_count must be >= 0"):
+        BusValidationReport(valid=True, allocations={}, servo_count=-5)
+    for bad_warn in ("abc", b"abc", bytearray(b"abc"), memoryview(b"abc"), range(3), [123]):
+        with pytest.raises(TypeError, match="warnings"):
+            BusValidationReport(valid=True, allocations={}, servo_count=8, warnings=bad_warn)  # type: ignore[arg-type]
+    rep_ok = BusValidationReport(valid=True, allocations={}, servo_count=8, warnings=["note"])  # type: ignore[arg-type]
+    assert rep_ok.warnings == ("note",)
 
+    for bad_side in (123, "middle", None):
+        with pytest.raises((TypeError, ValueError)):
+            BridgeCommandResult(
+                hand_side=bad_side,  # type: ignore[arg-type]
+                finger_poses={},
+                servo_angles_deg={},
+                servo_ticks={},
+                packets={},
+                any_clamped=False,
+            )
 
+    # CARBON-5 & NEON-6: reject str/bytes/bytearray/memoryview/range on hands, arm_sts_ids, servo_ids.
+    hc = HandConfig("right", start_id=7)
+    bus = SimulatedSCSBus()
+    for bad_seq in ("12", b"\x01\x02", bytearray(b"\x01\x02"), memoryview(b"\x01\x02"), range(1, 3)):
+        with pytest.raises(TypeError, match="arm_sts_ids"):
+            validate_bus_topology([hc], arm_sts_ids=bad_seq)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="hands"):
+            validate_bus_topology(bad_seq)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="arm_sts_ids"):
+            SO101HandBridge([hc], bus, arm_sts_ids=bad_seq)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="servo_ids"):
+            bus.read_present_positions(bad_seq)  # type: ignore[arg-type]
+
+    # CARBON-3: strict bool guards on entry-point safety-gate flags.
+    for bad_bool in ("false", "0", 0, 1, None):
+        with pytest.raises(TypeError, match="shared_physical_bus must be a bool"):
+            validate_bus_topology([hc], shared_physical_bus=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="allow_mixed_protocol must be a bool"):
+            validate_bus_topology([hc], shared_physical_bus=True, allow_mixed_protocol=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="shared_physical_bus must be a bool"):
+            SO101HandBridge([hc], bus, shared_physical_bus=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="allow_mixed_protocol must be a bool"):
+            SO101HandBridge([hc], bus, shared_physical_bus=True, allow_mixed_protocol=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="clamp must be a bool"):
+            finger_to_servos(150.0, 0.0, clamp=bad_bool)  # type: ignore[arg-type]
 

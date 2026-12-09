@@ -65,77 +65,213 @@ _UNICODE_CONFUSABLE_TRANS = str.maketrans(
         "\u2501": "-",  # BOX DRAWINGS HEAVY HORIZONTAL
         "\u23af": "-",  # HORIZONTAL LINE EXTENSION
         "\u30fc": "-",  # KATAKANA-HIRAGANA PROLONGED SOUND MARK
-        # Fraction / division slashes and ratio colons
+        # Fraction / division slashes, ratio colons, and Braille blank
         "\u2044": "/",  # FRACTION SLASH
         "\u2215": "/",  # DIVISION SLASH
         "\u29f8": "/",  # BIG SOLIDUS
         "\u2236": ":",  # RATIO
         "\u02d0": ":",  # MODIFIER LETTER TRIANGULAR COLON
-        # Cyrillic Latin-lookalike homoglyphs
+        "\u2800": " ",  # BRAILLE PATTERN BLANK
+        # Non-Cf Default_Ignorable Hangul fillers
+        "\u115f": "",  # HANGUL CHOSEONG FILLER
+        "\u1160": "",  # HANGUL JUNGSEONG FILLER
+        "\u3164": "",  # HANGUL FILLER
+        "\uffa0": "",  # HALFWIDTH HANGUL FILLER
+        # Cyrillic Latin-lookalike homoglyphs (strictly case-closed)
         "\u0410": "A",
         "\u0430": "a",
         "\u0412": "B",
+        "\u0432": "b",
+        "\u1c80": "b",
         "\u0421": "C",
         "\u0441": "c",
+        "\u1c83": "c",
+        "\u0500": "D",
+        "\u0501": "d",
         "\u0415": "E",
         "\u0435": "e",
         "\u041d": "H",
+        "\u043d": "h",
+        "\u04ba": "H",
         "\u04bb": "h",
         "\u0406": "I",
         "\u0456": "i",
         "\u0408": "J",
         "\u0458": "j",
         "\u041a": "K",
+        "\u043a": "k",
         "\u041c": "M",
+        "\u043c": "m",
         "\u041e": "O",
         "\u043e": "o",
+        "\u1c82": "o",
         "\u0420": "P",
         "\u0440": "p",
+        "\u051a": "Q",
+        "\u051b": "q",
         "\u0405": "S",
         "\u0455": "s",
         "\u0422": "T",
+        "\u0442": "t",
+        "\u1c84": "t",
+        "\u1c85": "t",
         "\u0474": "V",
         "\u0475": "v",
+        "\u051c": "W",
+        "\u051d": "w",
         "\u0425": "X",
         "\u0445": "x",
         "\u04ae": "Y",
         "\u04af": "y",
         "\u0423": "Y",
         "\u0443": "y",
-        "\u051a": "Q",
-        "\u051b": "q",
-        "\u051c": "W",
-        "\u051d": "w",
-        "\u0501": "d",
-        "\u0261": "g",
-        # Greek Latin-lookalike homoglyphs
+        # Greek Latin-lookalike homoglyphs (strictly case-closed)
         "\u0391": "A",
         "\u03b1": "a",
         "\u0392": "B",
+        "\u03b2": "b",
+        "\u03f9": "C",
+        "\u03f2": "c",
+        "\u03a3": "C",
+        "\u03c2": "c",
+        "\u03c3": "c",
         "\u0395": "E",
         "\u03b5": "e",
-        "\u0396": "Z",
         "\u0397": "H",
+        "\u03b7": "h",
         "\u0399": "I",
         "\u03b9": "i",
         "\u039a": "K",
         "\u03ba": "k",
         "\u039c": "M",
+        "\u03bc": "m",
         "\u03fa": "M",
-        "\u039d": "N",
+        "\u03fb": "m",
         "\u039f": "O",
         "\u03bf": "o",
         "\u03a1": "P",
         "\u03c1": "p",
         "\u03a4": "T",
-        "\u03a5": "Y",
+        "\u03c4": "t",
+        "\u03a5": "U",
         "\u03c5": "u",
+        "\u039d": "V",
+        "\u03bd": "v",
         "\u03a7": "X",
         "\u03c7": "x",
-        "\u03bd": "v",
-        "\u03f9": "C",
-        "\u03f2": "c",
-        "\u03c2": "c",
+        "\u0396": "Z",
+        "\u03b6": "z",
+        # Latin extensions, Coptic, math lookalikes, and small capitals (strictly case-closed)
+        "\u0131": "i",
+        "\ua7ac": "G",
+        "\u0261": "g",
+        "\ua75e": "V",
+        "\ua75f": "v",
+        "\u2228": "V",
+        "\u2ca4": "C",
+        "\u2ca5": "c",
+        "\u1d00": "A",
+        "\u0299": "B",
+        "\u1d04": "C",
+        "\u1d05": "D",
+        "\u1d07": "E",
+        "\ua730": "F",
+        "\u0262": "G",
+        "\u029c": "H",
+        "\u026a": "I",
+        "\ua7ae": "I",
+        "\u1d0a": "J",
+        "\u1d0b": "K",
+        "\u029f": "L",
+        "\u1d0d": "M",
+        "\u0274": "N",
+        "\u1d0f": "O",
+        "\u1d18": "P",
+        "\ua7af": "Q",
+        "\u0280": "R",
+        "\u01a6": "R",
+        "\ua731": "S",
+        "\u1d1b": "T",
+        "\u1d1c": "U",
+        "\u1d20": "V",
+        "\u1d21": "W",
+        "\u028f": "Y",
+        "\u1d22": "Z",
+        # Cherokee Latin-lookalike homoglyphs (strictly case-closed)
+        "\u13aa": "A",
+        "\uab7a": "a",
+        "\u13f4": "B",
+        "\u13fc": "b",
+        "\u13df": "C",
+        "\uabaf": "c",
+        "\u13a0": "D",
+        "\uab70": "d",
+        "\u13ac": "E",
+        "\uab7c": "e",
+        "\u13bd": "G",
+        "\uab8d": "g",
+        "\u13c0": "G",
+        "\uab90": "g",
+        "\u13ee": "G",
+        "\uabbe": "g",
+        "\u13bb": "H",
+        "\uab8b": "h",
+        "\u13ab": "J",
+        "\uab7b": "j",
+        "\u13e6": "K",
+        "\uabb6": "k",
+        "\u13de": "L",
+        "\uabae": "l",
+        "\u13b7": "M",
+        "\uab87": "m",
+        "\u13e2": "P",
+        "\uabb2": "p",
+        "\u13a1": "R",
+        "\uab71": "r",
+        "\u13d2": "R",
+        "\uaba2": "r",
+        "\u13d5": "S",
+        "\uaba5": "s",
+        "\u13da": "S",
+        "\uabaa": "s",
+        "\u13a2": "T",
+        "\uab72": "t",
+        "\u13d9": "V",
+        "\uaba9": "v",
+        "\u13b3": "W",
+        "\uab83": "w",
+        "\u13d4": "W",
+        "\uaba4": "w",
+        "\u13a9": "Y",
+        "\uab79": "y",
+        "\u13c3": "Z",
+        "\uab93": "z",
+        # Lisu Latin-lookalike homoglyphs (uncased Lo)
+        "\ua4ee": "A",
+        "\ua4d0": "B",
+        "\ua4da": "C",
+        "\ua4d3": "D",
+        "\ua4f0": "E",
+        "\ua4dd": "F",
+        "\ua4d6": "G",
+        "\ua4e7": "H",
+        "\ua4f2": "I",
+        "\ua4d9": "J",
+        "\ua4d7": "K",
+        "\ua4e1": "L",
+        "\ua4df": "M",
+        "\ua4e0": "N",
+        "\ua4f3": "O",
+        "\ua4d1": "P",
+        "\ua4e3": "R",
+        "\ua4e2": "S",
+        "\ua4d4": "T",
+        "\ua4f4": "U",
+        "\ua4e6": "V",
+        "\ua4ea": "W",
+        "\ua4eb": "X",
+        "\ua4ec": "Y",
+        "\ua4dc": "Z",
     }
 )
 
@@ -408,7 +544,7 @@ def summarize_statuses(rows: Sequence[BomRow]) -> str:
 
 
 def normalize_unicode_text(text: str) -> str:
-    """Canonicalize Unicode text: NFKD, strip Cf/Mn/Mc/Me, map Pd/lookalike dashes, slashes, colons, and confusables."""
+    """Canonicalize Unicode text: NFKD, drop Default_Ignorable/Cf/Mn/Mc/Me, map Pd/Zs/confusables."""
     if text.isascii():
         return text
     folded = unicodedata.normalize("NFKD", text.translate(_UNICODE_CONFUSABLE_TRANS))
@@ -417,7 +553,16 @@ def normalize_unicode_text(text: str) -> str:
         cat = unicodedata.category(ch)
         if cat in {"Cf", "Mn", "Mc", "Me"}:
             continue
-        out.append("-" if cat == "Pd" else ch)
+        if cat == "Cn":
+            cp = ord(ch)
+            if cp == 0x2065 or 0xFFF0 <= cp <= 0xFFF8 or 0xE0000 <= cp <= 0xE0FFF:
+                continue
+        if cat == "Pd":
+            out.append("-")
+        elif cat == "Zs":
+            out.append(" ")
+        else:
+            out.append(ch)
     return "".join(out).translate(_UNICODE_CONFUSABLE_TRANS)
 
 

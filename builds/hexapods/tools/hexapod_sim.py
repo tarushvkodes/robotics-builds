@@ -489,7 +489,9 @@ class Hexapod:
     com_offset: tuple[float, float] = (0.0, 0.0)
 
     def __post_init__(self) -> None:
-        if isinstance(self.legs, (str, bytes)) or not isinstance(self.legs, Sequence):
+        if isinstance(self.legs, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+            self.legs, Sequence
+        ):
             raise TypeError(f"legs must be a sequence of Leg instances, got {_safe_repr(self.legs)}")
         legs_tuple = tuple(self.legs)
         if not legs_tuple:
@@ -3340,12 +3342,16 @@ class PowerDesign:
         if not isinstance(self.name, str) or not _plain_str(self.name).strip():
             raise ValueError("design.name must be a non-empty string")
         object.__setattr__(self, "name", _plain_str(self.name))
-        if isinstance(self.rails, (str, bytes)) or not isinstance(self.rails, Sequence):
+        if isinstance(self.rails, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+            self.rails, Sequence
+        ):
             raise TypeError(f"design.rails must be a sequence of Rail, got {_safe_repr(self.rails)}")
         rails_tuple = tuple(self.rails)
         if not all(isinstance(r, Rail) for r in rails_tuple):
             raise TypeError("all entries in design.rails must be Rail instances")
-        if isinstance(self.gpio, (str, bytes)) or not isinstance(self.gpio, Sequence):
+        if isinstance(self.gpio, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+            self.gpio, Sequence
+        ):
             raise TypeError(
                 f"design.gpio must be a sequence of GpioLoad, got {_safe_repr(self.gpio)}"
             )
@@ -3516,7 +3522,7 @@ def design_from_dict(data: Mapping[str, Any]) -> PowerDesign:
             raise ValueError(f"invalid design: unknown keys {bad_keys}")
         if (
             "rails" not in data
-            or isinstance(data["rails"], (str, bytes))
+            or isinstance(data["rails"], (str, bytes, bytearray, memoryview, range))
             or not isinstance(data["rails"], Sequence)
         ):
             raise TypeError("'rails' must be a list of rail objects")
@@ -3525,7 +3531,9 @@ def design_from_dict(data: Mapping[str, Any]) -> PowerDesign:
             if not isinstance(raw_rail, Mapping):
                 raise TypeError(f"rails[{idx}] must be an object")
             raw_legs = raw_rail.get("legs", ())
-            if isinstance(raw_legs, (str, bytes)) or not isinstance(raw_legs, Sequence):
+            if isinstance(
+                raw_legs, (str, bytes, bytearray, memoryview, range)
+            ) or not isinstance(raw_legs, Sequence):
                 raise TypeError(f"rails[{idx}].legs must be a list of leg names")
             rails_list.append(Rail(**{**dict(raw_rail), "legs": tuple(raw_legs)}))
         rails = tuple(rails_list)
@@ -3533,7 +3541,9 @@ def design_from_dict(data: Mapping[str, Any]) -> PowerDesign:
         if not isinstance(raw_battery, Mapping):
             raise TypeError("'battery' must be an object")
         raw_gpio = data.get("gpio", ())
-        if isinstance(raw_gpio, (str, bytes)) or not isinstance(raw_gpio, Sequence):
+        if isinstance(raw_gpio, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+            raw_gpio, Sequence
+        ):
             raise TypeError("'gpio' must be a list of GPIO load objects")
         gpio_list: list[GpioLoad] = []
         for idx, raw_load in enumerate(raw_gpio):
@@ -3595,7 +3605,9 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
     if gaits is None:
         gait_objs = list(GAITS.values())
     else:
-        if isinstance(gaits, (str, bytes)) or not isinstance(gaits, Iterable):
+        if isinstance(gaits, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+            gaits, Iterable
+        ):
             raise TypeError(
                 f"gaits must be a sequence of gait names or Gait instances, got {_safe_repr(gaits)}"
             )

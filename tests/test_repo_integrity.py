@@ -9,7 +9,9 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import date
@@ -1053,7 +1055,16 @@ def catalog_repo(root: Path) -> None:
     the SO-101 driver board, so the repo lists $132.00 and costs $144.00 bought apart."""
     for info in bs.CATALOG:
         write(root, info.guide, f"# {info.name}\n")
-        write(root, info.tool, "print('demo')\n")
+        if info.slug == "so-101":
+            write(
+                root,
+                info.tool,
+                "from types import SimpleNamespace\n"
+                "def validate_bom_csv(path):\n"
+                "    return SimpleNamespace(ok=True, issues=[])\n",
+            )
+        else:
+            write(root, info.tool, "print('demo')\n")
         code = info.slug[:2].upper()
         frame = make_row(
             id=f"{code}01",
@@ -3496,6 +3507,278 @@ def test_r23_unicode_confusables_url_bounds_so101_wiring_pct_eq_and_opus7_anchor
             so101_bom.write_text(orig_so101, encoding="utf-8")
 
 
+def test_r24_unicode_case_closure_cart_key_equations_wiring_html_and_anchors(
+    tmp_path: Path,
+) -> None:
+    import unicodedata
 
+    # 1. Exhaustive 0..0x10FFFF case-closure sweep & single-source normalizer identity (CARBON-1, OPUS-3, OPUS-10).
+    vs_mod = vr._load_verify_servos(ROOT / "builds/so-101/tools/verify_servos.py")
+    assert vs_mod._normalize_unicode_text is bs.normalize_unicode_text
+    assert bs.normalize_unicode_text("\u0474") == "V"
+    assert bs.normalize_unicode_text("\u0475") == "v"
+    assert bs.normalize_unicode_text("\u2800") == " "
+    for ch_conf, exp_ch in (
+        ("\u1d20", "V"),
+        ("\u13d9", "V"),
+        ("\ua75e", "V"),
+        ("\u2228", "V"),
+        ("\u1d04", "C"),
+        ("\u13df", "C"),
+        ("\u2ca4", "C"),
+        ("\ua4e6", "V"),
+        ("\ua4da", "C"),
+        ("\u041e", "O"),
+        ("\u039f", "O"),
+    ):
+        assert bs.normalize_unicode_text(ch_conf) == exp_ch, hex(ord(ch_conf))
+    for filler in ("\u115f", "\u1160", "\u3164", "\uffa0"):
+        assert bs.normalize_unicode_text(f"12{filler}V") == "12V", hex(ord(filler))
 
+    asym_u: list[int] = []
+    asym_l: list[int] = []
+    for cp in range(0x110000):
+        if 0xD800 <= cp <= 0xDFFF:
+            continue
+        ch = chr(cp)
+        if unicodedata.category(ch) == "Mn":
+            continue
+        norm_ch = bs.normalize_unicode_text(ch)
+        if len(ch.upper()) == 1 and norm_ch.upper() != bs.normalize_unicode_text(ch.upper()).upper():
+            asym_u.append(cp)
+        if len(ch.lower()) == 1 and norm_ch.lower() != bs.normalize_unicode_text(ch.lower()).lower():
+            asym_l.append(cp)
+    assert asym_u == [], [hex(cp) for cp in asym_u[:10]]
+    assert asym_l == [], [hex(cp) for cp in asym_l[:10]]
+
+    # CARBON-1 & OPUS-3 high_risk_labels across lowercase Cyrillic/Greek, Lisu, small-caps, Cherokee.
+    for item_txt, pn_txt, expected in (
+        ("Feetech s\u0442s3215", "s\u0442s3215-c001", ("STS3215",)),
+        ("TowerPro \u043cg996r", "\u043cg996r", ("MG996R",)),
+        ("TowerPro \u03bcg996r", "\u00b5g996r", ("MG996R",)),
+        ("Feetech \ua4e2\ua4d4\ua4e23215", "", ("STS3215",)),
+        ("Feetech \ua731\u1d1b\ua7313215", "", ("STS3215",)),
+        ("Feetech \u13da\u13a2\u13da3215", "", ("STS3215",)),
+    ):
+        assert bs.high_risk_labels(item_txt, pn_txt) == expected, (item_txt, pn_txt)
+
+    # 2. NEON-1: order_planner.cart_key normalizes Unicode before SERVO_RE/ACTUATOR_RE/VOLT_RE.
+    def _mk(pn: str, item: str, cat: str = "actuators") -> bs.BomRow:
+        return bs.BomRow(
+            "so-101", "bom.csv", 2, "X", cat, item, pn,
+            Decimal(1), Decimal("20.00"), Decimal("20.00"), "V", "", 5, "not_ordered", (), "",
+        )
+
+    assert op.cart_key(_mk("STS3215\u2013C001", "Feetech servo 7.4V")) == "STS3215-C001"
+    assert op.cart_key(_mk("STS3215\u2013C044", "Feetech servo 7.4V")) == "STS3215-C044"
+    assert op.cart_key(_mk("STS3215\u2212C044", "Feetech servo 7.4V")) == "STS3215-C044"
+    assert op.cart_key(_mk("ST\u04053215-C001", "Feetech servo 7.4V")) == "STS3215-C001"
+    assert op.cart_key(_mk("DM\u2013H6215", "Damiao hub motor")) == "DM-H6215"
+    assert op.cart_key(_mk("SCS0009", "Feetech servo 6\u200bV")) == "SCS0009@6V"
+
+    # 3. CARBON-3: strict bool guards on validate() and Validator().
+    for bad_bool in ("false", "0", 0, 1, None):
+        with pytest.raises(TypeError, match="allow_empty_builds must be a bool"):
+            vr.validate(tmp_path, allow_empty_builds=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="strict must be a bool"):
+            vr.validate(tmp_path, strict=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="allow_empty_builds must be a bool"):
+            vr.Validator(tmp_path, allow_empty=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="strict must be a bool"):
+            vr.Validator(tmp_path, False, strict=bad_bool)  # type: ignore[arg-type]
+
+    # 4. CARBON-6: offline HTML catches external/broken srcset, imagesrcset, and meta refresh.
+    for tag, body_html in (
+        (
+            "srcset_ext",
+            (
+                '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" '
+                'srcset="https://cdn.example.com/x.png 2x" alt="">'
+            ),
+        ),
+        (
+            "imagesrcset_ext",
+            (
+                '<link rel="preload" as="image" imagesrcset="data:image/gif;base64,R0lGODlhAQABAAAAACw= 1x, '
+                'https://cdn.example.com/y.png 2x">'
+            ),
+        ),
+        (
+            "meta_refresh_ext",
+            '<meta http-equiv="refresh" content="0;url=https://evil.example">',
+        ),
+        (
+            "srcset_broken",
+            '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" srcset="missing.png 2x" alt="">',
+        ),
+        (
+            "meta_refresh_broken",
+            '<meta http-equiv="refresh" content="0; url=missing.html">',
+        ),
+    ):
+        hp = tmp_path / f"html_{tag}"
+        write(hp, "README.md", "# T\n")
+        write(
+            hp,
+            "docs/p.html",
+            f'<!doctype html><html lang="en"><head><meta charset="utf-8">{body_html}'
+            "<title>T</title></head><body></body></html>\n",
+        )
+        rep_h = vr.validate(hp, allow_empty_builds=True)
+        assert rep_h.status("html") == "FAIL", (tag, rep_h.errors)
+
+    # Full clone checks for NEON-1 end-to-end, OPUS-7, OPUS-8, OPUS-9, and CARBON-7.
+    clone = tmp_path / "repo_r24"
+    shutil.copytree(
+        ROOT,
+        clone,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"),
+        copy_function=shutil.copy,
+    )
+    for dirpath, dirnames, filenames in os.walk(clone):
+        dp = Path(dirpath)
+        dp.chmod(dp.stat().st_mode | 0o700)
+        for fname in filenames:
+            fp = dp / fname
+            fp.chmod(fp.stat().st_mode | 0o200)
+        for dname in dirnames:
+            sub = dp / dname
+            sub.chmod(sub.stat().st_mode | 0o700)
+    assert vr.validate(clone, strict=True).ok
+
+    # NEON-1 end-to-end: cross-BOM price conflict on en-dash STS3215\u2013C001 is caught by Validator.
+    sm_bom = clone / "builds/stringman/bom.csv"
+    orig_sm_bom = sm_bom.read_text(encoding="utf-8")
+    try:
+        mut_sm = orig_sm_bom.replace(
+            "SM-06,servos,Feetech STS3215-C001 serial-bus servo (7.4 V 1/345; gripper fingers and wrist),STS3215-C001,2,20.00,40.00,",
+            "SM-06,servos,Feetech STS3215-C001 serial-bus servo (7.4 V 1/345; gripper fingers and wrist),STS3215\u2013C001,2,25.00,50.00,",
+            1,
+        )
+        assert mut_sm != orig_sm_bom
+        sm_bom.write_text(mut_sm, encoding="utf-8")
+        rep_endash = vr.validate(clone, strict=True)
+        assert any(
+            i.check == "price" and "cross-BOM unit_usd conflict on STS3215-C001" in i.message
+            for i in rep_endash.errors
+        ), rep_endash.errors
+    finally:
+        sm_bom.write_text(orig_sm_bom, encoding="utf-8")
+
+    # OPUS-7: all 6 D4 + 2 D1 + quarter derived-equation variants caught.
+    rocky_md = clone / "builds/rocky-desk/ROCKY-BUILD.md"
+    orig_rocky = rocky_md.read_text(encoding="utf-8")
+    try:
+        for line_txt, exp_needle in (
+            ("Test line: 50% of $86.92 = $86.92", "derived equation"),
+            ("Test line: 50 % of $86.92 = $86.92", "derived equation"),
+            ("Test line: 50\u00a0% of $86.92 = $86.92", "derived equation"),
+            ("Test line: 50 percent of $86.92 = $86.92", "derived equation"),
+            ("Test line: half of $86.92 = $86.92", "derived equation"),
+            ("Test line: total: 50 % of $86.92 = $86.92", "derived equation"),
+            ("Test line: quarter of $86.92 = $86.92", "derived equation"),
+            ("Test line: 50 % of $1,000.00 = $400.00", "derived equation"),
+            ("Test line: 50 % of $1,000.00 = $500.00", "unreconciled cost figure"),
+            ("Test line: half of $1,000.00 = $500.00", "unreconciled cost figure"),
+        ):
+            rocky_md.write_text(orig_rocky + "\n" + line_txt + "\n", encoding="utf-8")
+            rep_eq = vr.validate(clone, strict=True)
+            assert not rep_eq.ok and any(
+                i.check == "sync" and i.path == "builds/rocky-desk/ROCKY-BUILD.md" and exp_needle in i.message
+                for i in rep_eq.errors
+            ), (line_txt, rep_eq.errors)
+    finally:
+        rocky_md.write_text(orig_rocky, encoding="utf-8")
+
+    # OPUS-8: check_so101_bom fails closed on renamed validate_bom_csv & attaches bom.row[N] to C047.
+    so101_tool = clone / "builds/so-101/tools/verify_servos.py"
+    orig_so101_tool = so101_tool.read_text(encoding="utf-8")
+    try:
+        so101_tool.write_text(
+            orig_so101_tool.replace("def validate_bom_csv(", "def broken_validate_bom_csv(", 1),
+            encoding="utf-8",
+        )
+        rep_renamed = vr.validate(clone, strict=True)
+        assert not rep_renamed.ok and any(
+            i.check == "build" and i.path == "builds/so-101/tools/verify_servos.py"
+            for i in rep_renamed.errors
+        ), rep_renamed.errors
+    finally:
+        so101_tool.write_text(orig_so101_tool, encoding="utf-8")
+
+    so101_bom = clone / "builds/so-101/bom.csv"
+    orig_so101_bom = so101_bom.read_text(encoding="utf-8")
+    try:
+        so101_bom.write_text(orig_so101_bom.replace(",STS3215-C001,", ",STS3215-C047,", 1), encoding="utf-8")
+        rep_c047 = vr.validate(clone, strict=True)
+        assert any(
+            i.check == "trap"
+            and i.path == "builds/so-101/bom.csv"
+            and i.line == 2
+            and "FORBIDDEN_12V_C047" in i.message
+            for i in rep_c047.errors
+        ), rep_c047.errors
+    finally:
+        so101_bom.write_text(orig_so101_bom, encoding="utf-8")
+
+    # OPUS-9: rewording SM-06 AliExpress quote in BOM + drifting doc fails closed.
+    sm_doc = clone / "builds/stringman/STRINGMAN-BUILD.md"
+    orig_sm_doc = sm_doc.read_text(encoding="utf-8")
+    try:
+        sm_bom.write_text(
+            orig_sm_bom.replace("upstream AliExpress quote", "upstream AliExpress listing", 1),
+            encoding="utf-8",
+        )
+        sm_doc.write_text(orig_sm_doc.replace("vs $21.55 AliExpress ref", "vs $21.65 AliExpress ref", 1), encoding="utf-8")
+        rep_ali = vr.validate(clone, strict=True)
+        assert not rep_ali.ok and any(
+            i.check == "sync" and i.path == "builds/stringman/STRINGMAN-BUILD.md" and "AliExpress ref" in i.message
+            for i in rep_ali.errors
+        ), rep_ali.errors
+    finally:
+        sm_bom.write_text(orig_sm_bom, encoding="utf-8")
+        sm_doc.write_text(orig_sm_doc, encoding="utf-8")
+
+    # CARBON-7: README.md:66-69, STRINGMAN-BUILD.md:43-51, ORDER_SCHEDULE.md, and MAD Components anchors.
+    for entry in (
+        ("README.md", 67, "$529.48", "$599.48", ""),
+        ("README.md", 67, "$600.00", "$650.00", ""),
+        ("README.md", 68, "$668.78", "$699.78", ""),
+        ("README.md", 68, "$800.00", "$850.00", ""),
+        ("README.md", 69, "$2,370.53", "$2,400.53", ""),
+        ("README.md", 69, "$2,200.00", "$2,250.00", ""),
+        ("README.md", 69, "$170.53 over", "$199.53 over", ""),
+        ("builds/stringman/STRINGMAN-BUILD.md", 43, "$244.00", "$245.00", ""),
+        ("builds/stringman/STRINGMAN-BUILD.md", 44, "$97.00", "$98.00", ""),
+        ("builds/stringman/STRINGMAN-BUILD.md", 46, "$55.00", "$56.00", ""),
+        ("builds/stringman/STRINGMAN-BUILD.md", 48, "$39.40", "$40.40", ""),
+        ("builds/stringman/STRINGMAN-BUILD.md", 49, "$32.40", "$33.40", ""),
+        ("builds/stringman/STRINGMAN-BUILD.md", 51, "$0.00", "$1.00", ""),
+        ("builds/stringman/ORDER_SCHEDULE.md", 46, "$244.00", "$245.00", ""),
+        ("builds/stringman/ORDER_SCHEDULE.md", 53, "$15.51", "$16.51", ""),
+        ("ROADMAP.md", 59, "$76 each", "$77 each", "MAD Components"),
+        ("ROADMAP.md", 59, "$729.60", "$739.60", "ROADMAP MAD Components total"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 94, "$76 × 12", "$77 × 12", "MAD Components list total"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 94, "$912", "$913", "MAD Components list total"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 94, "$729.60", "$739.60", "MAD Components discounted total"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 16, "$729.60", "$739.60", "MAD Components"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 67, "$729.60", "$739.60", "MAD Components"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 81, "$729.60", "$739.60", "MAD Components"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 116, "$729.60", "$739.60", "MAD Components"),
+    ):
+        rel_file, line_no, old_tok, new_tok, exp_msg = entry
+        target = clone / rel_file
+        orig = target.read_text(encoding="utf-8")
+        lines = orig.splitlines(keepends=True)
+        assert old_tok in lines[line_no - 1], (rel_file, line_no, lines[line_no - 1])
+        lines[line_no - 1] = lines[line_no - 1].replace(old_tok, new_tok, 1)
+        try:
+            target.write_text("".join(lines), encoding="utf-8")
+            rep_m = vr.validate(clone, strict=True)
+            assert not rep_m.ok and any(
+                i.check == "sync" and i.path == rel_file and exp_msg in i.message
+                for i in rep_m.errors
+            ), (rel_file, line_no, old_tok, exp_msg, rep_m.errors)
+        finally:
+            target.write_text(orig, encoding="utf-8")
 

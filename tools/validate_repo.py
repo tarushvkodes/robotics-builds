@@ -26,12 +26,14 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import hashlib
 import html
 import importlib.util
 import json
 import os
 import re
 import sys
+import unicodedata
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -62,25 +64,28 @@ CHECKS: dict[str, str] = {
 }
 ROW_CHECKS = frozenset({"schema", "price"})
 _STRINGMAN_UPSTREAM_BENCHMARK = Decimal("634.05")
-_VERIFY_SERVOS_MOD: Any = None
+_VERIFY_SERVOS_CACHE: dict[tuple[Path, bytes], Any] = {}
 
 
-def _load_verify_servos() -> Any:
-    """Lazily load builds/so-101/tools/verify_servos.py relative to this validator module."""
-    global _VERIFY_SERVOS_MOD
-    if _VERIFY_SERVOS_MOD is not None:
-        return _VERIFY_SERVOS_MOD
-    vs_path = Path(__file__).resolve().parent.parent / "builds/so-101/tools/verify_servos.py"
-    if not vs_path.is_file():
-        return None
-    mod_name = "_rb_validate_verify_servos"
-    spec = importlib.util.spec_from_file_location(mod_name, vs_path)
+def _load_verify_servos(vs_path: Path) -> Any:
+    """Load builds/so-101/tools/verify_servos.py from the target root (never cached across roots or edits)."""
+    resolved = vs_path.resolve()
+    digest = hashlib.sha256(resolved.read_bytes()).digest()
+    cache_key = (resolved, digest)
+    cached = _VERIFY_SERVOS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    mod_name = f"_rb_validate_verify_servos_{abs(hash(cache_key))}"
+    spec = importlib.util.spec_from_file_location(mod_name, resolved)
     if spec is None or spec.loader is None:
-        return None
+        raise ImportError(f"cannot create module spec for {resolved}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
-    spec.loader.exec_module(mod)
-    _VERIFY_SERVOS_MOD = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(mod_name, None)
+    _VERIFY_SERVOS_CACHE[cache_key] = mod
     return mod
 
 # Built by concatenation so that this file does not trip its own scan.
@@ -129,6 +134,7 @@ NETWORK_CALL_RE = re.compile(
     r"|\bimport\s*\("
 )
 REF_ATTRS = ("src", "href", "data", "poster", "xlink:href", "action", "formaction", "background")
+SRCSET_ATTRS = ("srcset", "imagesrcset")
 IDREF_ATTRS = (
     "for",
     "list",
@@ -511,8 +517,63 @@ class Report:
         }
 
 
+def _parse_srcset_urls(raw: str) -> list[str]:
+    """Extract candidate URLs from an HTML srcset / imagesrcset attribute (preserving data: URIs)."""
+    urls: list[str] = []
+    pos = 0
+    n = len(raw)
+    while pos < n:
+        while pos < n and raw[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= n:
+            break
+        if raw[pos:].lower().startswith("data:"):
+            comma = raw.find(",", pos)
+            if comma == -1:
+                end = n
+            else:
+                ws = re.search(r"\s", raw[comma + 1 :])
+                end = (comma + 1 + ws.start()) if ws else n
+            urls.append(raw[pos:end].rstrip(","))
+            pos = end
+        else:
+            m = re.match(r"[^\s,]+", raw[pos:])
+            if m is None:
+                break
+            urls.append(m.group(0))
+            pos += m.end()
+        next_comma = raw.find(",", pos)
+        if next_comma == -1:
+            break
+        pos = next_comma + 1
+    return urls
+
+
+_EQ_SPACE_PCT_RE = re.compile(r"\s*%")
+_EQ_PERCENT_WORD_RE = re.compile(r"\bpercent\b", re.IGNORECASE)
+_EQ_HALF_OF_RE = re.compile(r"\bhalf\s+of\b", re.IGNORECASE)
+_EQ_QUARTER_OF_RE = re.compile(r"\bquarter\s+of\b", re.IGNORECASE)
+
+
+def _canonicalize_equation_line(line: str) -> str:
+    """Normalize NFKC, spacing before '%', 'percent', 'half of', and 'quarter of' before equation matching."""
+    canon = unicodedata.normalize("NFKC", line)
+    if "$" not in canon:
+        return canon
+    canon = _EQ_SPACE_PCT_RE.sub("%", canon)
+    canon = _EQ_PERCENT_WORD_RE.sub("%", canon)
+    canon = _EQ_SPACE_PCT_RE.sub("%", canon)
+    canon = _EQ_HALF_OF_RE.sub("50% of", canon)
+    canon = _EQ_QUARTER_OF_RE.sub("25% of", canon)
+    return canon
+
+
 class Validator:
     def __init__(self, root: Path, allow_empty: bool, *, strict: bool = False) -> None:
+        if not isinstance(allow_empty, bool):
+            raise TypeError(f"allow_empty_builds must be a bool, got {allow_empty!r}")
+        if not isinstance(strict, bool):
+            raise TypeError(f"strict must be a bool, got {strict!r}")
         self.root = root
         self.allow_empty = allow_empty
         self.strict = strict
@@ -620,20 +681,50 @@ class Validator:
                 )
 
     def check_so101_bom(self, load_issues: Sequence[bs.Issue]) -> None:
-        """Run SO-101 electrical/variant/PD/SKU/USB-C hardware-trap validation when present."""
+        """Run SO-101 electrical/variant/PD/SKU/USB-C hardware-trap validation fail-closed."""
         so101_bom = self.root / "builds/so-101/bom.csv"
         so101_tool = self.root / "builds/so-101/tools/verify_servos.py"
-        if not so101_bom.is_file() or not so101_tool.is_file():
+        if not so101_bom.is_file():
             return
         if any(i.level == "error" and i.path == "builds/so-101/bom.csv" for i in load_issues):
             return
-        tool_text = bs.read_text(so101_tool)
-        if tool_text is None or "def validate_bom_csv(" not in tool_text:
+        if not so101_tool.is_file():
+            self.error(
+                "build",
+                "builds/so-101/tools/verify_servos.py",
+                None,
+                "missing SO-101 validator tool; cannot run SO-101 hardware-trap checks",
+            )
             return
-        vs_mod = _load_verify_servos()
-        if vs_mod is None:
+        try:
+            vs_mod = _load_verify_servos(so101_tool)
+        except Exception as exc:  # noqa: BLE001
+            self.error(
+                "build",
+                "builds/so-101/tools/verify_servos.py",
+                None,
+                f"failed to load SO-101 validator: {exc}",
+            )
             return
-        rep = vs_mod.validate_bom_csv(so101_bom)
+        validate_fn = getattr(vs_mod, "validate_bom_csv", None)
+        if not callable(validate_fn):
+            self.error(
+                "build",
+                "builds/so-101/tools/verify_servos.py",
+                None,
+                "SO-101 validator is missing callable validate_bom_csv()",
+            )
+            return
+        try:
+            rep = validate_fn(so101_bom)
+        except Exception as exc:  # noqa: BLE001
+            self.error(
+                "build",
+                "builds/so-101/tools/verify_servos.py",
+                None,
+                f"SO-101 validator raised while checking bom.csv: {exc}",
+            )
+            return
         for issue in rep.issues:
             if issue.severity != "ERROR":
                 continue
@@ -984,6 +1075,43 @@ class Validator:
                         )
                     continue
                 self.check_target(path, value, tag.line, "html", page=True)
+            for attr in SRCSET_ATTRS:
+                raw_srcset = tag.attrs.get(attr, "").strip()
+                if not raw_srcset:
+                    continue
+                for candidate in _parse_srcset_urls(raw_srcset):
+                    self.stats["html_refs"] += 1
+                    if candidate.startswith("//") or NETWORK_SCHEME_RE.match(candidate):
+                        self.error(
+                            "html",
+                            rel,
+                            tag.line,
+                            f"<{tag.name} {attr}> loads {candidate!r} from the network; "
+                            "the page must stay self-contained",
+                        )
+                        continue
+                    self.check_target(path, candidate, tag.line, "html", page=True)
+            if tag.name == "meta" and tag.attrs.get("http-equiv", "").strip().lower() == "refresh":
+                content = tag.attrs.get("content", "")
+                ref_m = re.search(
+                    r"(?:^|[;\s])url\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s;]+))",
+                    content,
+                    flags=re.IGNORECASE,
+                )
+                if ref_m is not None:
+                    refresh_url = (ref_m.group(1) or ref_m.group(2) or ref_m.group(3) or "").strip()
+                    if refresh_url:
+                        self.stats["html_refs"] += 1
+                        if refresh_url.startswith("//") or NETWORK_SCHEME_RE.match(refresh_url):
+                            self.error(
+                                "html",
+                                rel,
+                                tag.line,
+                                f'<meta http-equiv="refresh"> redirects to {refresh_url!r} on the '
+                                "network; the page must stay self-contained",
+                            )
+                        else:
+                            self.check_target(path, refresh_url, tag.line, "html", page=True)
             for attr in IDREF_ATTRS:
                 for token in tag.attrs.get(attr, "").split():
                     if token not in known:
@@ -1104,6 +1232,111 @@ class Validator:
                                                 f"{design_slug!r} does not appear on its row in "
                                                 "study/TOTAL_KINEMATICS_PORTFOLIO.md",
                                             )
+                    readme_path = self.root / "README.md"
+                    if readme_path.is_file():
+                        readme_text = bs.read_text(readme_path) or ""
+                        if "## Total Kinematics designs" in readme_text:
+                            tk_section = readme_text.split("## Total Kinematics designs", 1)[1]
+                            tk_start_line = readme_text[: readme_text.index("## Total Kinematics designs")].count("\n") + 1
+                            readme_rows: dict[str, tuple[int, str, str]] = {}
+                            for off, rline in enumerate(tk_section.splitlines()):
+                                if off > 0 and rline.startswith("## "):
+                                    break
+                                rrm = re.match(
+                                    r"^\|\s*([A-Za-z0-9_-]+)\s*\|([^|]*)\|([^|]*)\|([^|]*)\|",
+                                    rline,
+                                )
+                                if rrm and rrm.group(1).lower() not in {"design", "---"}:
+                                    readme_rows[rrm.group(1).lower()] = (
+                                        tk_start_line + off,
+                                        rrm.group(3),
+                                        rrm.group(4),
+                                    )
+                            for design in data.get("designs", ()):
+                                if not isinstance(design, dict):
+                                    continue
+                                design_slug = design.get("slug")
+                                if not isinstance(design_slug, str):
+                                    continue
+                                r_entry = readme_rows.get(design_slug.lower())
+                                if r_entry is None:
+                                    self.error(
+                                        "sync",
+                                        "README.md",
+                                        tk_start_line,
+                                        f"#portfolio-data lists {design_slug!r}, which has no row in "
+                                        "README.md Total Kinematics designs table",
+                                    )
+                                    continue
+                                r_line_no, bom_cell, limit_cell = r_entry
+                                expected_amts: set[Decimal] = set()
+                                cost_raw = design.get("cost_usd")
+                                cost_dec = bs._decimal(cost_raw) if isinstance(cost_raw, str) else None
+                                if cost_dec is not None:
+                                    expected_amts.add(bs.to_money(cost_dec))
+                                    full_cost = bs.usd(cost_dec)
+                                    whole_cost = (
+                                        f"${int(cost_dec):,}"
+                                        if cost_dec == cost_dec.to_integral_value()
+                                        else full_cost
+                                    )
+                                    if full_cost not in bom_cell and whole_cost not in bom_cell:
+                                        self.error(
+                                            "sync",
+                                            "README.md",
+                                            r_line_no,
+                                            f"README Total Kinematics row for {design_slug!r} does "
+                                            f"not match #portfolio-data cost {full_cost}",
+                                        )
+                                combined_cells = f"{bom_cell} | {limit_cell}"
+                                for comp in design.get("compare", ()):
+                                    if not isinstance(comp, dict):
+                                        continue
+                                    comp_raw = comp.get("usd")
+                                    comp_dec = (
+                                        bs._decimal(comp_raw) if isinstance(comp_raw, str) else None
+                                    )
+                                    if comp_dec is None:
+                                        continue
+                                    expected_amts.add(bs.to_money(comp_dec))
+                                    full_comp = bs.usd(comp_dec)
+                                    whole_comp = (
+                                        f"${int(comp_dec):,}"
+                                        if comp_dec == comp_dec.to_integral_value()
+                                        else full_comp
+                                    )
+                                    if (
+                                        full_comp not in combined_cells
+                                        and whole_comp not in combined_cells
+                                    ):
+                                        self.error(
+                                            "sync",
+                                            "README.md",
+                                            r_line_no,
+                                            f"README Total Kinematics row for {design_slug!r} does "
+                                            f"not match #portfolio-data compare figure {full_comp}",
+                                        )
+                                    if comp.get("limit") is True and cost_dec is not None and cost_dec > comp_dec:
+                                        over_delta = bs.to_money(cost_dec - comp_dec)
+                                        expected_amts.add(over_delta)
+                                        if "over" in limit_cell.lower() and bs.usd(over_delta) not in limit_cell:
+                                            self.error(
+                                                "sync",
+                                                "README.md",
+                                                r_line_no,
+                                                f"README Total Kinematics row for {design_slug!r} "
+                                                f"over-budget delta does not match {bs.usd(over_delta)}",
+                                            )
+                                for usd_m in re.finditer(r"\$([0-9,]+(?:\.\d{2})?)", combined_cells):
+                                    parsed = bs._decimal(usd_m.group(1).replace(",", ""))
+                                    if parsed is None or bs.to_money(parsed) not in expected_amts:
+                                        self.error(
+                                            "sync",
+                                            "README.md",
+                                            r_line_no,
+                                            f"README Total Kinematics row for {design_slug!r} has "
+                                            f"unreconciled figure ${usd_m.group(1)} vs #portfolio-data",
+                                        )
             elif kind in ("", "module", "text/javascript", "application/javascript"):
                 starts = _line_index(body)
                 for match in NETWORK_CALL_RE.finditer(body):
@@ -1758,12 +1991,47 @@ class Validator:
                         )
                     )
                 else:
+                    sm_doc_text = bs.read_text(self.root / rel) or ""
+                    ali_doc_m = re.search(
+                        r"^\|\s*STS3215-C001 gripper servos[^\n]*AliExpress ref[^\n]*\|\s*SM-06\s*\|",
+                        sm_doc_text,
+                        flags=re.MULTILINE,
+                    )
+                    if ali_doc_m is not None:
+                        ali_line = sm_doc_text.count("\n", 0, ali_doc_m.start()) + 1
+                        self.error(
+                            "sync",
+                            rel,
+                            ali_line,
+                            "SM-06 AliExpress ref in doc cannot be reconciled because "
+                            "builds/stringman/bom.csv SM-06 trap_warning omits a parseable "
+                            "upstream AliExpress quote",
+                        )
+                    else:
+                        anchors.append(
+                            (
+                                rel,
+                                r"^\|\s*STS3215-C001 gripper servos[^\n]*unified\s+\$([0-9,]+\.\d{2})[^\n]*\|\s*SM-06\s*\|\s*\$([0-9,]+\.\d{2})\s*\|",
+                                (sm_servo_unit, sm_servo_line),
+                                "Stringman BOM table SM-06 unified unit price & line total",
+                                1,
+                            )
+                        )
+            for sm_id, sm_row, sm_lbl in (
+                ("SM-01", sm_motors_row, "Stringman BOM table SM-01 motors row"),
+                ("SM-02", sm_pcbs_row, "Stringman BOM table SM-02 PCBs/wires row"),
+                ("SM-05", sm_cams_row, "Stringman BOM table SM-05 cameras row"),
+                ("SM-07", sm_psus_row, "Stringman BOM table SM-07 24 V supplies row"),
+                ("SM-08", sm_sd_row, "Stringman BOM table SM-08 microSD row"),
+                ("SM-15", _row_by_id(stringman, "SM-15"), "Stringman BOM table SM-15 carry-over row"),
+            ):
+                if sm_row is not None:
                     anchors.append(
                         (
                             rel,
-                            r"^\|\s*STS3215-C001 gripper servos[^\n]*unified\s+\$([0-9,]+\.\d{2})\s+vs\s+\$[0-9,]+\.\d{2}\s+AliExpress ref\)\s*\|\s*SM-06\s*\|\s*\$([0-9,]+\.\d{2})\s*\|",
-                            (sm_servo_unit, sm_servo_line),
-                            "Stringman BOM table SM-06 unified unit price & line total",
+                            rf"\|\s*{sm_id}\s*\|\s*\$([0-9,]+\.\d{{2}})\s*\|",
+                            (sm_row.line_usd,),
+                            sm_lbl,
                             1,
                         )
                     )
@@ -1888,6 +2156,27 @@ class Validator:
                         1,
                     )
                 )
+            for sm_row in stringman.rows:
+                if sm_row.id == "SM-15":
+                    anchors.append(
+                        (
+                            sched_rel,
+                            r"^\|\s*Carry-over\s*\|\s*SM-15\s*\|\s*\$([0-9,]+\.\d{2})\s*\|",
+                            (sm_row.line_usd,),
+                            "Stringman order schedule SM-15 carry-over row",
+                            1,
+                        )
+                    )
+                elif re.fullmatch(r"SM-\d{2}", sm_row.id):
+                    anchors.append(
+                        (
+                            sched_rel,
+                            rf"^\|\s*{re.escape(sm_row.id)}\s*\|[^|\n]*\|[^|\n]*\|\s*\$([0-9,]+\.\d{{2}})\s*\|",
+                            (sm_row.line_usd,),
+                            f"Stringman order schedule {sm_row.id} line total",
+                            1,
+                        )
+                    )
 
         if amazinghand is not None:
             bom_rel = "builds/amazinghand/AMAZINGHAND-BOM.md"
@@ -3309,7 +3598,6 @@ class Validator:
         # Documented external vendor quotes in study/TOTAL_KINEMATICS_PORTFOLIO.md (MAD motors, etc.)
         global_allowed.update(
             {
-                Decimal("729.60"),  # MAD Components 12x motor university quote
                 Decimal("208.17"),  # hand1 estimated lines
                 Decimal("2425.53"),  # dog1 replacement BOM incl. Pi 4
             }
@@ -3362,8 +3650,7 @@ class Validator:
                         )
                     else:
                         expected_half = bs.to_money(sum_93 / Decimal(2))
-                        global_allowed.add(sum_93)
-                        global_allowed.add(expected_half)
+                        global_allowed.update({cnc_93, sheet_93, cap_93, sum_93, expected_half})
                         if half_93 != expected_half:
                             self.error(
                                 "sync",
@@ -3439,6 +3726,136 @@ class Validator:
                         f"cross-document consensus {tuple(str(v) for v in consensus)}",
                     )
 
+        # Cross-anchor MAD Components motor quote + arithmetic (unit * qty * (1 - disc%) = net)
+        # across TOTAL_KINEMATICS_PORTFOLIO.md (:16, :67, :81, :94, :116) and ROADMAP.md (:59).
+        mad_records: list[tuple[str, int, tuple[Decimal, int, Decimal, Decimal]]] = []
+        if pf_doc_text is not None:
+            mad_pf_m = re.search(
+                r"^\|\s*\*\*MAD Components\*\*\s*\|\s*`dog1`\s*\(`(\d+)`\s+leg motors\)\s*\|"
+                r"\s*\*\*`\$([0-9,]+(?:\.\d{2})?)\s*[×x]\s*(\d+)`\*\*\s*\(`\$([0-9,]+(?:\.\d{2})?)`\s+list\)"
+                r"\s+with\s+\*\*(\d+(?:\.\d+)?)%\s+university discount\*\*\s*=\s*"
+                r"\*\*`\$([0-9,]+\.\d{2})`\s+shipped to Purdue\*\*",
+                pf_doc_text,
+                flags=re.MULTILINE,
+            )
+            if mad_pf_m is None:
+                self.error(
+                    "sync",
+                    portfolio_rel,
+                    None,
+                    "missing expected MAD Components motor quote anchor",
+                )
+            else:
+                mad_pf_line = pf_doc_text.count("\n", 0, mad_pf_m.start()) + 1
+                mad_qty_col = int(mad_pf_m.group(1))
+                mad_unit = bs.parse_decimal(mad_pf_m.group(2).replace(",", ""))
+                mad_qty = int(mad_pf_m.group(3))
+                mad_list = bs.parse_decimal(mad_pf_m.group(4).replace(",", ""))
+                mad_disc = bs.parse_decimal(mad_pf_m.group(5))
+                mad_net = bs.parse_decimal(mad_pf_m.group(6).replace(",", ""))
+                if (
+                    mad_unit is not None
+                    and mad_list is not None
+                    and mad_disc is not None
+                    and mad_net is not None
+                ):
+                    u_m, l_m, n_m = bs.to_money(mad_unit), bs.to_money(mad_list), bs.to_money(mad_net)
+                    if mad_qty_col != mad_qty:
+                        self.error(
+                            "sync",
+                            portfolio_rel,
+                            mad_pf_line,
+                            f"MAD Components motor count ({mad_qty_col}) conflicts with formula qty ({mad_qty})",
+                        )
+                    expected_list = bs.to_money(u_m * Decimal(mad_qty))
+                    if l_m != expected_list:
+                        self.error(
+                            "sync",
+                            portfolio_rel,
+                            mad_pf_line,
+                            f"MAD Components list total states ${l_m:.2f}, but ${u_m:.2f} x {mad_qty} = ${expected_list:.2f}",
+                        )
+                    expected_net = bs.to_money(
+                        expected_list * (Decimal(100) - mad_disc) / Decimal(100)
+                    )
+                    if n_m != expected_net:
+                        self.error(
+                            "sync",
+                            portfolio_rel,
+                            mad_pf_line,
+                            f"MAD Components discounted total states ${n_m:.2f}, but "
+                            f"${expected_list:.2f} x (100% - {mad_disc}%) = ${expected_net:.2f}",
+                        )
+                    mad_records.append((portfolio_rel, mad_pf_line, (u_m, mad_qty, mad_disc, n_m)))
+                    global_allowed.update({u_m, expected_list, expected_net})
+        if rm_doc_text is not None:
+            mad_rm_m = re.search(
+                r"^\|\s*MAD Components\s*\|[^\n]*motors are\s*\$([0-9,]+(?:\.\d{2})?)\s+each,[^\n]*"
+                r"against the\s+(\d+)\s+dog1 needs,\s+and\s*\$([0-9,]+\.\d{2})\s+shipped to Purdue\s+"
+                r"with the\s+(\d+(?:\.\d+)?)%\s+university discount",
+                rm_doc_text,
+                flags=re.MULTILINE,
+            )
+            if mad_rm_m is None:
+                self.error(
+                    "sync",
+                    "ROADMAP.md",
+                    None,
+                    "missing expected MAD Components motor quote anchor",
+                )
+            else:
+                mad_rm_line = rm_doc_text.count("\n", 0, mad_rm_m.start()) + 1
+                rm_unit = bs.parse_decimal(mad_rm_m.group(1).replace(",", ""))
+                rm_qty = int(mad_rm_m.group(2))
+                rm_net = bs.parse_decimal(mad_rm_m.group(3).replace(",", ""))
+                rm_disc = bs.parse_decimal(mad_rm_m.group(4))
+                if rm_unit is not None and rm_net is not None and rm_disc is not None:
+                    ru_m, rn_m = bs.to_money(rm_unit), bs.to_money(rm_net)
+                    rm_expected_net = bs.to_money(
+                        ru_m * Decimal(rm_qty) * (Decimal(100) - rm_disc) / Decimal(100)
+                    )
+                    if rn_m != rm_expected_net:
+                        self.error(
+                            "sync",
+                            "ROADMAP.md",
+                            mad_rm_line,
+                            f"ROADMAP MAD Components total states ${rn_m:.2f}, but "
+                            f"${ru_m:.2f} x {rm_qty} x (100% - {rm_disc}%) = ${rm_expected_net:.2f}",
+                        )
+                    mad_records.append(("ROADMAP.md", mad_rm_line, (ru_m, rm_qty, rm_disc, rn_m)))
+                    global_allowed.add(rm_expected_net)
+        if len(mad_records) >= 2:
+            mad_counts = Counter(rec[2] for rec in mad_records)
+            mad_consensus, mad_top = mad_counts.most_common(1)[0]
+            if len(mad_counts) > 1:
+                for rec_rel, rec_line, rec_tuple in mad_records:
+                    if mad_top > 1 and rec_tuple == mad_consensus:
+                        continue
+                    self.error(
+                        "sync",
+                        rec_rel,
+                        rec_line,
+                        f"MAD Components quote tuple {tuple(str(v) for v in rec_tuple)} drifts "
+                        f"from cross-document consensus {tuple(str(v) for v in mad_consensus)}",
+                    )
+            expected_mad_net = mad_consensus[3]
+            if pf_doc_text is not None:
+                mad_mention_re = re.compile(
+                    r"(?:MAD\s+`?\$([0-9,]+\.\d{2})`?\s+motor|`?\$([0-9,]+\.\d{2})`?\s+(?:MAD\b|`dog1`\s+motor))"
+                )
+                for m_line_no, m_line in enumerate(pf_doc_text.splitlines(), start=1):
+                    for mm in mad_mention_re.finditer(m_line):
+                        raw_m = mm.group(1) or mm.group(2)
+                        parsed_m = bs.parse_decimal(raw_m.replace(",", ""))
+                        if parsed_m is None or bs.to_money(parsed_m) != expected_mad_net:
+                            self.error(
+                                "sync",
+                                portfolio_rel,
+                                m_line_no,
+                                f"MAD Components motor figure ${raw_m} drifts from consensus "
+                                f"{bs.usd(expected_mad_net)}",
+                            )
+
         all_catalog_slugs = frozenset(info.slug for info in bs.CATALOG)
         doc_scope_map: dict[str, tuple[frozenset[str], set[Decimal]]] = {
             "builds/so-101/SO101-BUILD.md": (frozenset({"so-101", "xlerobot"}), so101_allowed),
@@ -3477,11 +3894,11 @@ class Validator:
         )
         key_part_line_re = re.compile(r"\b(?:PSU-5V-5A-5521|WS-25514)\b")
         exact_usd_re = re.compile(
-            r"(?<![~≈])\$([0-9,]+\.\d{2})(?!\s*/\s*(?:mo(?:nth)?|1M|min|hr|k)\b)",
+            r"(?<![~≈])(?<!~\*\*)(?<!≈\*\*)(?<!~`)(?<!≈`)\$([0-9,]+\.\d{2})(?!\s*/\s*(?:mo(?:nth)?|1M|min|hr|k)\b)",
             re.IGNORECASE,
         )
         whole_usd_re = re.compile(
-            r"(?<![~≈\$–—-])(?<![0-9])\$([0-9,]+)(?![0-9,.]|\s*(?:[–—-]\s*\$|/(?:mo(?:nth)?|1M|min|hr|k)\b|[kM]\b))",
+            r"(?<![~≈\$–—-])(?<!~\*\*)(?<!≈\*\*)(?<!~`)(?<!≈`)(?<![0-9])\$([0-9,]+)(?![0-9,.]|\s*(?:[–—-]\s*\$|/(?:mo(?:nth)?|1M|min|hr|k)\b|[kM]\b))",
             re.IGNORECASE,
         )
 
@@ -3502,6 +3919,15 @@ class Validator:
             re.IGNORECASE,
         )
 
+        eq_or_of_usd_re = re.compile(
+            r"(?:^|\s)=(?:\s|$)|\bof\s+(?:\*\*|`){0,2}\$",
+            re.IGNORECASE,
+        )
+        approx_span_re = re.compile(
+            r"(?:[~≈]\s*(?:\*\*|`){0,2}|(?:\*\*|`){1,2}\s*[~≈]\s*)\$[0-9,]+(?:\.\d{2})?(?:`|\*\*){0,2}(?:\s*\([^)\n]*\))?"
+        )
+        cli_flag_eq_re = re.compile(r"--[A-Za-z0-9_-]+=\S+")
+
         present_slugs = frozenset(by_slug)
         for rel in sorted(doc_texts):
             req_slugs, allowed_for_doc = doc_scope_map.get(rel, (all_catalog_slugs, global_allowed))
@@ -3509,8 +3935,9 @@ class Validator:
                 continue
             text = doc_texts[rel]
             for line_no, line in enumerate(text.splitlines(), start=1):
+                canon_line = _canonicalize_equation_line(line)
                 suspects: list[str] = []
-                for span_m in pct_of_usd_span_re.finditer(line):
+                for span_m in pct_of_usd_span_re.finditer(canon_line):
                     num_raw = span_m.group(1)
                     num_dec = bs.parse_decimal(num_raw.replace(",", ""))
                     if num_dec is None or num_dec <= bs.ZERO:
@@ -3538,7 +3965,7 @@ class Validator:
                                 f"derived share states {raw_pct}% of ${den_raw} for "
                                 f"${num_raw}, but arithmetic implies {implied}%",
                             )
-                for eq_m in pct_of_eq_re.finditer(line):
+                for eq_m in pct_of_eq_re.finditer(canon_line):
                     raw_pct = eq_m.group(1)
                     den_raw = eq_m.group(2)
                     res_raw = eq_m.group(3)
@@ -3568,6 +3995,16 @@ class Validator:
                             f"derived equation states {raw_pct}% of ${den_raw} = ${res_raw}, "
                             f"but arithmetic implies ${expected_res}",
                         )
+                eq_probe_line = approx_span_re.sub(
+                    " ", cli_flag_eq_re.sub(" ", WEB_URL_RE.sub(" ", canon_line))
+                )
+                if eq_or_of_usd_re.search(eq_probe_line):
+                    for m in exact_usd_re.finditer(eq_probe_line):
+                        if m.group(1) not in suspects:
+                            suspects.append(m.group(1))
+                    for m in whole_usd_re.finditer(eq_probe_line):
+                        if m.group(1) not in suspects:
+                            suspects.append(m.group(1))
                 for span_m in bold_span_re.finditer(line):
                     for m in exact_usd_re.finditer(span_m.group(1)):
                         if m.group(1) not in suspects:
@@ -3596,6 +4033,10 @@ class Validator:
 
 def validate(root: Path, *, allow_empty_builds: bool = False, strict: bool = False) -> Report:
     """Run every check against the repository at ``root``."""
+    if not isinstance(allow_empty_builds, bool):
+        raise TypeError(f"allow_empty_builds must be a bool, got {allow_empty_builds!r}")
+    if not isinstance(strict, bool):
+        raise TypeError(f"strict must be a bool, got {strict!r}")
     return Validator(Path(root).resolve(), allow_empty_builds, strict=strict).run()
 
 

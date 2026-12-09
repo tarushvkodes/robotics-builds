@@ -513,8 +513,10 @@ def _dot(a: Sequence[float], b: Sequence[float]) -> float:
 
 
 def _require_vec3(name: str, value: object) -> Vec3:
-    """Validate an ordered 3-element sequence of finite coordinates (rejecting set/dict/str/bytes)."""
-    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+    """Validate an ordered 3-element sequence of finite coordinates (rejecting buffers/range/str/set)."""
+    if isinstance(value, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+        value, Sequence
+    ):
         raise TypeError(f"{name} must be an ordered 3-element sequence, got {_safe_repr(value)}")
     if len(value) != 3:
         raise ValueError(f"{name} must be 3 finite coordinates, got {_safe_repr(value)}")
@@ -526,7 +528,9 @@ def _require_vec3(name: str, value: object) -> Vec3:
 
 def _require_exits(exits: object) -> tuple[Vec3, Vec3, Vec3, Vec3]:
     """Validate an ordered 4-element sequence of 3-D line exit coordinates."""
-    if isinstance(exits, (str, bytes, bytearray)) or not isinstance(exits, Sequence):
+    if isinstance(exits, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+        exits, Sequence
+    ):
         raise TypeError(f"exits must be an ordered 4-element sequence, got {_safe_repr(exits)}")
     if len(exits) != 4:
         raise ValueError("a Stringman hub hangs from exactly four lines")
@@ -647,11 +651,15 @@ def alpha_interval(
     tension_limit_n: float = math.inf,
 ) -> tuple[float, float]:
     """Exact [alpha_lo, alpha_hi] with min <= T_p + alpha * n <= limit. Empty when lo > hi."""
-    tol = 1e-11 * max(
-        1.0,
+    force_scale = max(
         abs(min_tension_n),
-        abs(tension_limit_n) if math.isfinite(tension_limit_n) else 0.0,
         max((abs(t) for t in particular), default=0.0),
+    )
+    lower_tol = 1e-11 * force_scale
+    upper_tol = (
+        1e-11 * max(force_scale, abs(tension_limit_n))
+        if math.isfinite(tension_limit_n)
+        else lower_tol
     )
     lo, hi = -math.inf, math.inf
     for t, n in zip(particular, nullspace):
@@ -661,7 +669,7 @@ def alpha_interval(
         elif n < 0.0:
             hi = min(hi, (min_tension_n - t) / n)
             lo = max(lo, (tension_limit_n - t) / n)
-        elif not (min_tension_n - tol <= t <= tension_limit_n + tol):
+        elif not (min_tension_n - lower_tol <= t <= tension_limit_n + upper_tol):
             return (math.inf, -math.inf)
     return (lo, hi)
 
@@ -761,16 +769,23 @@ def solve_statics(
     alpha_lo, alpha_hi = alpha_interval(tp, n, min_t_f, limit_t_f)
     status: str | None = None
     alpha_star = 0.0
-    scale_ref = max(1.0, limit_t_f, weight_f)
-    interval_tol = max(PULL_INTERVAL_TOL, 1e-11 * scale_ref)
-    limit_tol = max(1e-9, 1e-11 * scale_ref)
+    force_scale = max(weight_f, min_t_f, max(abs(t) for t in tp))
+    interval_tol = max(PULL_INTERVAL_TOL * min(1.0, force_scale), 1e-11 * force_scale)
+    lower_tol = 1e-11 * force_scale
+    limit_tol = max(1e-9 * min(1.0, force_scale), 1e-11 * max(force_scale, limit_t_f))
     if taut_lo <= taut_hi + interval_tol:
         if taut_lo > taut_hi:
             alpha_taut = 0.5 * (taut_lo + taut_hi)
         else:
             alpha_taut = minimax_alpha(tp, n, taut_lo, taut_hi)
-        peak_taut = max(tp[i] + alpha_taut * n[i] for i in range(4))
-        if alpha_lo <= alpha_hi + interval_tol and peak_taut <= limit_t_f + limit_tol:
+        taut_t = [tp[i] + alpha_taut * n[i] for i in range(4)]
+        peak_taut = max(taut_t)
+        min_taut = min(taut_t)
+        if (
+            alpha_lo <= alpha_hi + max(interval_tol, limit_tol)
+            and min_taut >= min_t_f - lower_tol
+            and peak_taut <= limit_t_f + limit_tol
+        ):
             alpha_star = alpha_taut
             status = STATUS_OK
     if status is None:
@@ -781,16 +796,27 @@ def solve_statics(
             else:
                 alpha_star = minimax_alpha(tp, n, pull_lo, pull_hi)
             raw_t = [tp[i] + alpha_star * n[i] for i in range(4)]
-            peak_pull = max(raw_t)
-            status = STATUS_OVER_LIMIT if peak_pull > limit_t_f + limit_tol else STATUS_SLACK
+            if min(raw_t) < -lower_tol:
+                alpha_star = minimax_alpha(tp, n)
+                status = STATUS_UNREACHABLE
+            else:
+                peak_pull = max(raw_t)
+                status = STATUS_OVER_LIMIT if peak_pull > limit_t_f + limit_tol else STATUS_SLACK
         else:
             alpha_star = minimax_alpha(tp, n)
             status = STATUS_UNREACHABLE
     raw_tensions = tuple(tp[i] + alpha_star * n[i] for i in range(4))
-    zero_clamp_tol = 1e-11 * max(1.0, weight_f)
-    tensions: Quad = tuple(
-        0.0 if -zero_clamp_tol <= t < 0.0 else t for t in raw_tensions
-    )  # type: ignore[assignment]
+    zero_clamp_tol = 1e-11 * force_scale
+    if status != STATUS_UNREACHABLE:
+        tensions: Quad = tuple(
+            0.0 if -zero_clamp_tol <= t < 0.0 else t for t in raw_tensions
+        )  # type: ignore[assignment]
+    else:
+        tensions = raw_tensions  # type: ignore[assignment]
+    if status == STATUS_OK and min(tensions) < min_t_f - lower_tol:
+        raise ValueError(
+            f"statics postcondition violated: STATUS_OK with min tension {min(tensions):.3e} N < {min_t_f:.3e} N"
+        )
     residual = _norm(_sub(columns_times(columns, tensions), wrench))
     res_tol = max(RESIDUAL_TOLERANCE_N, 1e-11 * weight_f)
     if (
@@ -1196,6 +1222,12 @@ def power_line_budget(
         and math.isfinite(four_r)
         and four_r >= sys.float_info.min
     )
+    if isinstance(loads_w, (str, bytes, bytearray, memoryview, range)) or not isinstance(
+        loads_w, Sequence
+    ):
+        raise TypeError(
+            f"loads_w must be a sequence of finite non-negative watt loads, got {_safe_repr(loads_w)}"
+        )
     rows: list[tuple[float, float | None, float | None]] = []
     for load in loads_w:
         load_f = _as_finite_float(load)
