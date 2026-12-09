@@ -1240,6 +1240,102 @@ def test_r20_frozen_mapping_copy_deepcopy_pickle_and_report_immutability() -> No
     assert set(parsed["power_budgets"]) == set(POWER_PROFILES)
 
 
+def test_r22_azimuth_reduction_type_guards_per_branch_avg_asdict_json_and_subnormals() -> None:
+    import dataclasses
+    from types import SimpleNamespace
+
+    # CARBON-R21-4: exact 360*2^51 deg coincident wheels caught by modulo-360 reduction BEFORE deg->rad,
+    # and extreme angle magnitudes (1e307 rad / deg) rejected cleanly so JSON never overflows.
+    with pytest.raises(ValueError, match="Degenerate"):
+        OmniBaseGeometry.from_degrees(wheel_azimuths_deg=(0.0, 360.0 * (2**51), 120.0))
+    with pytest.raises(ValueError, match="exceeds maximum supported magnitude"):
+        OmniBaseGeometry.from_degrees(wheel_azimuths_deg=(0.0, 120.0, 1e307))
+    with pytest.raises(ValueError, match="exceeds maximum supported magnitude"):
+        OmniBaseGeometry(wheel_azimuths_rad=(0.0, 2.1, 1e307))
+
+    # CARBON-R21-4: falsy geometry=False, non-ChassisTwist, and duck-typed NaN limits rejected cleanly.
+    tw = ChassisTwist(10.0, 0.0, 0.0)
+    fake_geom = SimpleNamespace(
+        jacobian=OmniBaseGeometry().jacobian,
+        inverse_jacobian=OmniBaseGeometry().inverse_jacobian,
+        max_wheel_rad_s=float("nan"),
+    )
+    for bad_geom in (False, 0, {}, fake_geom):
+        with pytest.raises(TypeError):
+            inverse_kinematics(tw, geometry=bad_geom)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            forward_kinematics((0.0, 0.0, 0.0), geometry=bad_geom)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            saturate_wheel_speeds(tw, geometry=bad_geom)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            OmniOdometry(geometry=bad_geom)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            run_demo_payload(bad_geom, BatterySpec())  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        OmniOdometry(initial_pose=False)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        inverse_kinematics(False)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        saturate_wheel_speeds(False)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        OmniOdometry().step_twist(False, 0.1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        run_demo_payload(OmniBaseGeometry(), False)  # type: ignore[arg-type]
+
+    # CARBON-R21-8: subnormal 5e-324 limits rejected before heading/runtime underflow.
+    with pytest.raises(ValueError, match="below minimum supported physical limit"):
+        OmniBaseGeometry(max_wheel_rad_s=5e-324)
+    with pytest.raises(ValueError, match="below minimum supported capacity"):
+        BatterySpec(capacity_ah=5e-324)
+
+    # CARBON-R21-8: per-branch continuous average overload warnings on dual servo bucks & Buck #3.
+    arms_prof = PowerProfile(
+        "arms_max", "full arms", arm_duty=1.0, base_duty=0.0, head_duty=0.0, sbc_load_w=5.0
+    )
+    rep_1a = estimate_power_budget(arms_prof, BatterySpec(servo_buck_max_a=6.5, servo_buck_count=2))
+    assert any("Buck #1A" in w and "continuous rating" in w for w in rep_1a.warnings), rep_1a.warnings
+
+    base_prof = PowerProfile(
+        "base_max", "full base+head", arm_duty=0.0, base_duty=1.0, head_duty=1.0, sbc_load_w=5.0
+    )
+    rep_1b = estimate_power_budget(base_prof, BatterySpec(servo_buck_max_a=4.0, servo_buck_count=2))
+    assert any("Buck #1B" in w and "continuous rating" in w for w in rep_1b.warnings), rep_1b.warnings
+
+    hub_prof = PowerProfile(
+        "hub_max",
+        "heavy usb cameras on hub",
+        arm_duty=0.1,
+        base_duty=0.0,
+        head_duty=0.0,
+        sbc_load_w=5.0,
+        camera_count=10,
+        include_onboard_sbc=False,
+    )
+    rep_b3 = estimate_power_budget(hub_prof, BatterySpec(hub_buck_max_a=3.0))
+    assert any(
+        "Average 5V USB hub rail current" in w and "Buck #3 continuous rating" in w
+        for w in rep_b3.warnings
+    ), rep_b3.warnings
+
+    # CARBON-R21-8: dataclasses.asdict(PowerBudgetReport) is JSON-serializable cleanly, and
+    # sequence fields on PowerBudgetReport / SaturationResult freeze mutable list inputs.
+    rep = estimate_power_budget("chore_teleop")
+    asdict_json = json.loads(json.dumps(dataclasses.asdict(rep), allow_nan=False))
+    assert asdict_json["subsystem_load_w"] == dict(rep.subsystem_load_w)
+    mut_warnings = ["warn-a"]
+    rep_frozen_w = dataclasses.replace(rep, warnings=mut_warnings)  # type: ignore[arg-type]
+    mut_warnings.append("mutated")
+    assert rep_frozen_w.warnings == ("warn-a",)
+    assert isinstance(rep_frozen_w.warnings, tuple)
+
+    sat = saturate_wheel_speeds(ChassisTwist(0.5, 0.0, 0.0))
+    mut_w = list(sat.wheel_rad_s)
+    sat_frozen = dataclasses.replace(sat, wheel_rad_s=mut_w)  # type: ignore[arg-type]
+    mut_w[0] = 999.0
+    assert isinstance(sat_frozen.wheel_rad_s, tuple) and sat_frozen.wheel_rad_s[0] != 999.0
+
+
+
 
 
 

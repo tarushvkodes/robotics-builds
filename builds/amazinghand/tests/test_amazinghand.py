@@ -2069,6 +2069,7 @@ def test_r21_cost_rounding_ragged_csv_and_duplicate_pair_id_guards(tmp_path: Pat
     assert bridge._parse_finite_cost("0.005", allow_zero=True) is None
     assert bridge._parse_finite_cost("0.0051") == Decimal("0.01")
     assert bridge._parse_finite_cost("10.004") == Decimal("10.00")
+    assert bridge._parse_finite_cost("10.004", allow_zero=True) == Decimal("10.00")
     assert bridge._parse_finite_cost("0.00", allow_zero=True) == Decimal("0.00")
 
     builds_root = Path(__file__).resolve().parents[2]
@@ -2159,17 +2160,54 @@ def test_r21_cost_rounding_ragged_csv_and_duplicate_pair_id_guards(tmp_path: Pat
         assert "$" not in rem_1 and "WS-25514" in rem_1, (name, rem_1)
         assert "$" not in rem_2 and "WS-25514" in rem_2, (name, rem_2)
 
-    # Quantized arithmetic consistency: 10.004 + 10.004 quantizes to $10.00 + $10.00 = +$20.00.
+    # Quantized arithmetic consistency: 10.004 + 10.004 quantizes to $10.00 + $10.00 = +$20.00,
+    # and sub-cent pair line_usd rows (144.004 + 52.764) quantize per line to $286.76 (not $286.77).
     costs_q, rem_q1, rem_q2 = _run_isolated(
         "quantized_sum",
         lambda d: (
             _replace_cell(d / "so-101" / "bom.csv", ",2,10.60,21.20,", ",2,10.004,21.20,"),
             _replace_cell(d / "so-101" / "bom.csv", ",2,10.00,20.00,", ",2,10.004,20.00,"),
+            _replace_cell(d / "amazinghand" / "bom_pair.csv", ",16,9.00,144.00,", ",16,9.00,144.004,"),
+            _replace_cell(d / "amazinghand" / "bom_pair.csv", ",4,13.19,52.76,", ",4,13.19,52.764,"),
         ),
     )
     assert costs_q == (Decimal("10.00"), Decimal("10.00"), Decimal("286.76"))
     assert "($10.00, WS-25514)" in rem_q1 and "+$20.00 total" in rem_q1, rem_q1
     assert "($20.00, 2x PSU-5V-5A-5521" in rem_q2 and "+$30.00 total" in rem_q2, rem_q2
+
+    # NEON-R21-6 & CARBON-R21-7 (M1, M2): reject duplicate CSV header names and empty/blank id cells.
+    def _write_dup_header_so101(d: Path) -> None:
+        (d / "so-101" / "bom.csv").write_text(
+            "id,unit_usd,unit_usd\nSO101-ELC-01,10.00,99.99\nSO101-PWR-01,10.60,21.20\n",
+            encoding="utf-8",
+        )
+
+    def _write_dup_header_pair(d: Path) -> None:
+        (d / "amazinghand" / "bom_pair.csv").write_text(
+            "id,line_usd,line_usd\nAH-01,100.00,500.00\n",
+            encoding="utf-8",
+        )
+
+    empty_id_so101 = (
+        ' ,actuators,"Blank ID Row",STS3215-C001,1,20.00,20.00,'
+        'Seeed,https://example.com,10,not_ordered,,'
+    )
+    empty_id_pair = (
+        ' ,actuators,"Blank Pair Row",SCS0009-C001,1,9.00,9.00,'
+        'Seeed,https://example.com,10,not_ordered,,'
+    )
+
+    for name, fn in (
+        ("dup_header_so101", _write_dup_header_so101),
+        ("dup_header_pair", _write_dup_header_pair),
+        ("empty_id_so101", lambda d: _append_line(d / "so-101" / "bom.csv", empty_id_so101)),
+        ("empty_id_pair", lambda d: _append_line(d / "amazinghand" / "bom_pair.csv", empty_id_pair)),
+    ):
+        costs, rem_1, rem_2 = _run_isolated(name, fn)
+        assert costs is None, (name, costs)
+        assert "$" not in rem_1 and "WS-25514" in rem_1, (name, rem_1)
+        assert "$" not in rem_2 and "WS-25514" in rem_2, (name, rem_2)
+
 
 
 

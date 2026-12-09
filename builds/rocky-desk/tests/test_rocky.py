@@ -1965,3 +1965,36 @@ def test_r18_headframe_direct_construction_normalizes_negative_zero() -> None:
     assert "lids=0.00" in ascii_tiny and "-0.00" not in ascii_tiny, ascii_tiny
 
 
+def test_r22_headframe_rejects_non_bool_flags() -> None:
+    # CARBON-R21-9: blink and sleeping_gated must be strict bools (never coerce "false"/"0"/1 to True).
+    for bad_flag in ("false", "0", "", 1, 0, None, []):
+        with pytest.raises(TypeError, match="blink"):
+            rocky_brain.HeadFrame(
+                "rocky.head.v1",
+                "center",
+                "IDLE",
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                bad_flag,  # type: ignore[arg-type]
+                "ok",
+            )
+        with pytest.raises(TypeError, match="sleeping_gated"):
+            rocky_brain.HeadFrame(
+                "rocky.head.v1",
+                "center",
+                "IDLE",
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                False,
+                "ok",
+                sleeping_gated=bad_flag,  # type: ignore[arg-type]
+            )
+
+
+

@@ -3221,5 +3221,141 @@ def test_r21_remaining_benchmark_anchors_and_layer2_share_guards(
         assert sync_docs.main(["--root", str(clone)]) == 0
 
 
+def test_r22_remaining_doc_anchors_portfolio_matrix_and_r21_mutant_kills(tmp_path: Path) -> None:
+    """NEON-R21-5, CARBON-R21-6, OPUS-R21-5 & OPUS-R21-6: remaining anchors, portfolio matrix & mutant kills."""
+    import os
+    import shutil
+
+    def _copy_writable(src: Path, dst: Path) -> Path:
+        shutil.copytree(
+            src,
+            dst,
+            ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"
+            ),
+            copy_function=shutil.copy,
+        )
+        for dirpath, dirnames, filenames in os.walk(dst):
+            dp = Path(dirpath)
+            dp.chmod(dp.stat().st_mode | 0o700)
+            for fname in filenames:
+                fp = dp / fname
+                fp.chmod(fp.stat().st_mode | 0o200)
+            for dname in dirnames:
+                sub = dp / dname
+                sub.chmod(sub.stat().st_mode | 0o700)
+        return dst
+
+    clone = _copy_writable(ROOT, tmp_path / "r22_doc_anchors_clone")
+
+    # 1. NEON-R21-5, CARBON-R21-6, OPUS-R21-5 & OPUS-R21-6: every remaining doc figure & cross-ref
+    # anchor fails validate(strict=True) at its exact line, including cross-BOM collisions ($9, $15, $65).
+    for rel_file, line_no, old_tok, new_tok in (
+        ("builds/stringman/STRINGMAN-BUILD.md", 7, "$20.00", "$21.00"),
+        ("builds/stringman/STRINGMAN-BUILD.md", 7, "$20.00", "$15.00"),
+        ("builds/stringman/STRINGMAN-BUILD.md", 47, "$20.00", "$21.00"),
+        ("builds/stringman/STRINGMAN-BUILD.md", 47, "$40.00", "$41.00"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 78, "$99", "$65"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 93, "= $674", "= $675"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 102, "$244", "$245"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 102, "$61", "$62"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 102, "$97", "$96"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 102, "$65", "$66"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 102, "$40", "$41"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 102, "$39.40", "$39.50"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 102, "$32.40", "$32.50"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 102, "$55", "$56"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 103, "$99", "$65"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 103, "$9` Seeed", "$8` Seeed"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 103, "$72` for", "$73` for"),
+        ("builds/rocky-desk/ROCKY-BUILD.md", 11, "`$99` Seeed kit", "`$9` Seeed kit"),
+    ):
+        target = clone / rel_file
+        orig = target.read_text(encoding="utf-8")
+        lines = orig.splitlines(keepends=True)
+        assert old_tok in lines[line_no - 1], (rel_file, line_no, lines[line_no - 1])
+        lines[line_no - 1] = lines[line_no - 1].replace(old_tok, new_tok, 1)
+        try:
+            target.write_text("".join(lines), encoding="utf-8")
+            rep = vr.validate(clone, strict=True)
+            assert not rep.ok, (rel_file, line_no, old_tok, new_tok)
+            assert any(
+                i.check == "sync" and i.path == rel_file and i.line == line_no
+                for i in rep.errors
+            ), (rel_file, line_no, rep.errors)
+        finally:
+            target.write_text(orig, encoding="utf-8")
+
+    # Swap $72.82 <-> $34.49 on AMAZINGHAND-BOM.md:116 (both values exist in ah_allowed).
+    ah_md = clone / "builds/amazinghand/AMAZINGHAND-BOM.md"
+    orig_ah = ah_md.read_text(encoding="utf-8")
+    try:
+        ah_lines = orig_ah.splitlines(keepends=True)
+        assert "$72.82" in ah_lines[115] and "$34.49" in ah_lines[115]
+        ah_lines[115] = (
+            ah_lines[115]
+            .replace("$72.82", "__TMP__")
+            .replace("$34.49", "$72.82")
+            .replace("__TMP__", "$34.49")
+        )
+        ah_md.write_text("".join(ah_lines), encoding="utf-8")
+        rep_swap = vr.validate(clone, strict=True)
+        assert not rep_swap.ok and any(
+            i.check == "sync" and i.path == "builds/amazinghand/AMAZINGHAND-BOM.md" and i.line == 116
+            for i in rep_swap.errors
+        ), rep_swap.errors
+    finally:
+        ah_md.write_text(orig_ah, encoding="utf-8")
+
+    # 2. CARBON-R21-6: Layer-2 multi-word qualifier ("of the full"), "totalling", "Neufangled BOM benchmark".
+    sm_md = clone / "builds/stringman/STRINGMAN-BUILD.md"
+    orig_sm = sm_md.read_text(encoding="utf-8")
+    try:
+        for bad_line, needle in (
+            ("- **Share:** **$40.00** (`10.0%` of the full `$631.05` checkout)", "derived share"),
+            ("- Extra kit totalling $9,999.99 before tax", "unreconciled cost figure"),
+            ("- Reference Neufangled BOM benchmark $9,999.99", "unreconciled cost figure"),
+            ("- Discount note (`50%` of `$1,000 = $600`)", "derived equation"),
+        ):
+            sm_md.write_text(orig_sm + "\n" + bad_line + "\n", encoding="utf-8")
+            rep = vr.validate(clone, strict=True)
+            assert not rep.ok and any(
+                i.check == "sync"
+                and i.path == "builds/stringman/STRINGMAN-BUILD.md"
+                and needle in i.message
+                for i in rep.errors
+            ), (bad_line, rep.errors)
+    finally:
+        sm_md.write_text(orig_sm, encoding="utf-8")
+
+    # 3. OPUS-R21-5: approximate-figure lookbehinds (?<![0-9~≈]) on pct_of_usd_span_re & pct_of_clause_re.
+    rocky_md = clone / "builds/rocky-desk/ROCKY-BUILD.md"
+    orig_rocky = rocky_md.read_text(encoding="utf-8")
+    try:
+        rocky_md.write_text(
+            orig_rocky
+            + "\n- Estimate: ~$300 (45% of $700) and ≈$350 (50% of ~$700) and **~$300** (45% of $700) "
+            + "and ~**$300** (45% of $700) and $86.92 (12% of ~$700)\n",
+            encoding="utf-8",
+        )
+        rep_approx = vr.validate(clone, strict=True)
+        assert rep_approx.ok, rep_approx.render()
+
+        rocky_md.write_text(
+            orig_rocky + "\n- Exact wrong share: $86.92 (10% of $348.18)\n",
+            encoding="utf-8",
+        )
+        rep_exact_bad = vr.validate(clone, strict=True)
+        assert not rep_exact_bad.ok and any(
+            i.check == "sync"
+            and i.path == "builds/rocky-desk/ROCKY-BUILD.md"
+            and "derived share" in i.message
+            for i in rep_exact_bad.errors
+        ), rep_exact_bad.errors
+    finally:
+        rocky_md.write_text(orig_rocky, encoding="utf-8")
+
+
+
 
 

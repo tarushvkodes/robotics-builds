@@ -223,7 +223,7 @@ Order dates and gates are in [ORDER_SCHEDULE.md](ORDER_SCHEDULE.md). Every date 
 - Print PETG only. PLA creeps under constant line tension (SM-13).
 - Use the Neufangled print files and their published print settings. Do not rescale parts.
 - Before the break, slice everything and write down total filament grams and print hours. One 1 kg spool is budgeted (SM-13). If the slicer reports more than about 900 g, buy a second spool.
-- The BOM marks the PETG spool as shared with the xlerobot and tk1 builds. If those builds draw from it, buy a dedicated spool for this one.
+- The BOM marks the PETG spool as shared with the xlerobot, hexapods, and tk1 builds. If those builds draw from it, buy a dedicated spool for this one.
 - Printer access in Virginia is not confirmed. The reply to the Bambu H2D application is due around Dec 19. The backups are a local makerspace or an online print service; ask for PETG explicitly and allow extra shipping days.
 - If the live BOM lists any printed part that is not PETG (for example a resin finger gear in a Tough 1000 class resin), that part is outside the $631.05 repo BOM and needs a print service.
 - Print the anchors and spools first, then the gripper body.

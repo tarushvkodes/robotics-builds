@@ -127,13 +127,17 @@ class HeadFrame:
             "eyelid_openness",
             _require_finite_number("HeadFrame.eyelid_openness", self.eyelid_openness),
         )
-        object.__setattr__(self, "blink", bool(self.blink))
+        if not isinstance(self.blink, bool):
+            raise TypeError(f"HeadFrame.blink must be a bool, got {_safe_repr(self.blink)}")
         object.__setattr__(
             self,
             "spoken_reply",
             _require_plain_str("HeadFrame.spoken_reply", self.spoken_reply),
         )
-        object.__setattr__(self, "sleeping_gated", bool(self.sleeping_gated))
+        if not isinstance(self.sleeping_gated, bool):
+            raise TypeError(
+                f"HeadFrame.sleeping_gated must be a bool, got {_safe_repr(self.sleeping_gated)}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-ready dictionary matching the `rocky.head.v1` schema."""

@@ -67,6 +67,9 @@ MAX_TIE_OFF_M = 10.0
 CUT_INCREMENT_BOUNDS_M = (0.001, 5.0)
 RESIDUAL_TOLERANCE_N = 1e-9
 PULL_INTERVAL_TOL = 1e-12
+MIN_WORKSPACE_HEIGHT_M = 0.05
+MIN_NULLSPACE_SCALE = 1e-9
+MIN_GRAM_PIVOT_REL = 1e-12
 SUPPLY_V = 24.0
 AWG30_OHM_PER_M = 0.3386  # annealed copper at 20 C
 POWER_LINE_CONDUCTORS = 2  # supply and return, out and back
@@ -326,9 +329,10 @@ class RoomSpec:
                     "ceiling_fan_blade_z_m must be above the floor and at or below the ceiling"
                 )
             object.__setattr__(self, "ceiling_fan_blade_z_m", blade_f)
-        if self.anchor_z_m <= self.gripper_rod_m:
+        if self.anchor_z_m - self.gripper_rod_m < MIN_WORKSPACE_HEIGHT_M:
             raise ValueError(
-                f"anchor height {self.anchor_z_m:.2f} m leaves no room to hang the "
+                f"anchor height {self.anchor_z_m:.2f} m leaves less than "
+                f"{MIN_WORKSPACE_HEIGHT_M:g} m clearance above the "
                 f"{self.gripper_rod_m:.2f} m gripper rod"
             )
 
@@ -467,13 +471,23 @@ def routing(spec: RoomSpec) -> tuple[tuple[str, str, float], ...]:
 
 def max_working_length_m(spec: RoomSpec, wall_run_m: float) -> float:
     """Spool-to-hub length with the hub at floor reach over the far corner (worst case)."""
+    if not isinstance(spec, RoomSpec):
+        raise TypeError(f"spec must be a RoomSpec instance, got {_safe_repr(spec)}")
+    run_f = _as_finite_float(wall_run_m)
+    if run_f is None or run_f < 0.0:
+        raise ValueError(f"wall_run_m must be finite and >= 0, got {_safe_repr(wall_run_m)}")
     drop = spec.anchor_z_m - spec.floor_reach_z_m
-    return wall_run_m + math.sqrt(spec.diagonal_m**2 + drop**2)
+    return run_f + math.sqrt(spec.diagonal_m**2 + drop**2)
 
 
 def cut_length_m(spec: RoomSpec, working_m: float) -> float:
     """Working length + dead wraps left on the spool + knots, rounded up to the cut increment."""
-    raw = working_m + spec.spool_reserve_m + spec.tie_off_m
+    if not isinstance(spec, RoomSpec):
+        raise TypeError(f"spec must be a RoomSpec instance, got {_safe_repr(spec)}")
+    work_f = _as_finite_float(working_m)
+    if work_f is None or work_f < 0.0:
+        raise ValueError(f"working_m must be finite and >= 0, got {_safe_repr(working_m)}")
+    raw = work_f + spec.spool_reserve_m + spec.tie_off_m
     steps = math.ceil(raw / spec.cut_increment_m - 1e-9)
     return round(steps * spec.cut_increment_m, 6)
 
@@ -498,8 +512,29 @@ def _dot(a: Sequence[float], b: Sequence[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
 
 
+def _require_vec3(name: str, value: object) -> Vec3:
+    """Validate an ordered 3-element sequence of finite coordinates (rejecting set/dict/str/bytes)."""
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise TypeError(f"{name} must be an ordered 3-element sequence, got {_safe_repr(value)}")
+    if len(value) != 3:
+        raise ValueError(f"{name} must be 3 finite coordinates, got {_safe_repr(value)}")
+    vals = [_as_finite_float(c) for c in value]
+    if any(v is None for v in vals):
+        raise ValueError(f"{name} must be 3 finite coordinates, got {_safe_repr(value)}")
+    return (vals[0], vals[1], vals[2])  # type: ignore[return-value]
+
+
+def _require_exits(exits: object) -> tuple[Vec3, Vec3, Vec3, Vec3]:
+    """Validate an ordered 4-element sequence of 3-D line exit coordinates."""
+    if isinstance(exits, (str, bytes, bytearray)) or not isinstance(exits, Sequence):
+        raise TypeError(f"exits must be an ordered 4-element sequence, got {_safe_repr(exits)}")
+    if len(exits) != 4:
+        raise ValueError("a Stringman hub hangs from exactly four lines")
+    return tuple(_require_vec3(f"exits[{idx}]", pt) for idx, pt in enumerate(exits))  # type: ignore[return-value]
+
+
 def _norm(v: Sequence[float]) -> float:
-    return math.sqrt(sum(c * c for c in v))
+    return math.hypot(*v)
 
 
 def _cross(a: Sequence[float], b: Sequence[float]) -> Vec3:
@@ -526,9 +561,13 @@ def _solve3(matrix: Sequence[Sequence[float]], rhs: Sequence[float]) -> list[flo
         [float(matrix[r][0]), float(matrix[r][1]), float(matrix[r][2]), float(rhs[r])]
         for r in range(3)
     ]
+    max_abs = max(abs(a[r][c]) for r in range(3) for c in range(3))
+    if not math.isfinite(max_abs) or max_abs == 0.0:
+        raise ValueError("singular 3 x 3 system: line directions do not span 3-D")
+    pivot_tol = MIN_GRAM_PIVOT_REL * max_abs
     for col in range(3):
         pivot = max(range(col, 3), key=lambda r: abs(a[r][col]))
-        if a[pivot][col] == 0.0:
+        if not math.isfinite(a[pivot][col]) or abs(a[pivot][col]) <= pivot_tol:
             raise ValueError("singular 3 x 3 system: line directions do not span 3-D")
         a[col], a[pivot] = a[pivot], a[col]
         for r in range(col + 1, 3):
@@ -538,16 +577,18 @@ def _solve3(matrix: Sequence[Sequence[float]], rhs: Sequence[float]) -> list[flo
     x = [0.0, 0.0, 0.0]
     for r in (2, 1, 0):
         x[r] = (a[r][3] - sum(a[r][k] * x[k] for k in range(r + 1, 3))) / a[r][r]
+        if not math.isfinite(x[r]):
+            raise ValueError("singular 3 x 3 system: non-finite solution")
     return x
 
 
 def line_directions(hub: Sequence[float], exits: Sequence[Sequence[float]]) -> tuple[Vec3, ...]:
     """Unit vectors from the hub toward each line exit: the columns of A."""
-    if len(exits) != 4:
-        raise ValueError("a Stringman hub hangs from exactly four lines")
+    hub_clean = _require_vec3("hub", hub)
+    exits_clean = _require_exits(exits)
     columns = []
-    for exit_point in exits:
-        d = _sub(exit_point, hub)
+    for exit_point in exits_clean:
+        d = _sub(exit_point, hub_clean)
         length = _norm(d)
         if length == 0.0 or d[2] <= 0.0:
             raise ValueError("the hub must sit strictly below every line exit")
@@ -560,7 +601,7 @@ def nullspace_vector(columns: Sequence[Sequence[float]]) -> Quad:
     a0, a1, a2, a3 = columns
     raw = (_det3(a1, a2, a3), -_det3(a0, a2, a3), _det3(a0, a1, a3), -_det3(a0, a1, a2))
     scale = _norm(raw)
-    if scale == 0.0:
+    if not math.isfinite(scale) or scale < MIN_NULLSPACE_SCALE:
         raise ValueError("degenerate geometry: line directions do not span 3-D")
     if raw[0] < 0.0:
         scale = -scale
@@ -681,20 +722,8 @@ def solve_statics(
         raise ValueError(
             f"tension_limit_n must be finite and > min_tension_n, got {_safe_repr(tension_limit_n)}"
         )
-    if len(hub) != 3:
-        raise ValueError(f"hub must be 3 finite coordinates, got {_safe_repr(hub)}")
-    hub_vals = [_as_finite_float(c) for c in hub]
-    if any(v is None for v in hub_vals):
-        raise ValueError(f"hub must be 3 finite coordinates, got {_safe_repr(hub)}")
-    hub_clean: Vec3 = (hub_vals[0], hub_vals[1], hub_vals[2])  # type: ignore[assignment]
-    exits_clean: list[Vec3] = []
-    for idx, exit_pt in enumerate(exits):
-        if len(exit_pt) != 3:
-            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {_safe_repr(exit_pt)}")
-        ev = [_as_finite_float(c) for c in exit_pt]
-        if any(v is None for v in ev):
-            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {_safe_repr(exit_pt)}")
-        exits_clean.append((ev[0], ev[1], ev[2]))  # type: ignore[arg-type]
+    hub_clean = _require_vec3("hub", hub)
+    exits_clean = _require_exits(exits)
     columns = line_directions(hub_clean, exits_clean)
     n = nullspace_vector(columns)
     wrench = (0.0, 0.0, weight_f)
@@ -730,6 +759,16 @@ def solve_statics(
         0.0 if -1e-11 <= t < 0.0 else t for t in raw_tensions
     )  # type: ignore[assignment]
     residual = _norm(_sub(columns_times(columns, tensions), wrench))
+    res_tol = max(RESIDUAL_TOLERANCE_N, 1e-11 * weight_f)
+    if (
+        not all(math.isfinite(t) for t in tensions)
+        or not math.isfinite(residual)
+        or residual > res_tol
+    ):
+        raise ValueError(
+            f"ill-conditioned statics geometry: force residual {residual:.3e} N exceeds "
+            f"tolerance {res_tol:.3e} N"
+        )
     return StaticsSolution(
         hub=hub_clean,
         weight_n=weight_f,
@@ -765,20 +804,8 @@ def max_supported_weight_n(
         raise ValueError(
             f"tension_limit_n must be finite and > min_tension_n, got {_safe_repr(tension_limit_n)}"
         )
-    if len(hub) != 3:
-        raise ValueError(f"hub must be 3 finite coordinates, got {_safe_repr(hub)}")
-    hub_vals = [_as_finite_float(c) for c in hub]
-    if any(v is None for v in hub_vals):
-        raise ValueError(f"hub must be 3 finite coordinates, got {_safe_repr(hub)}")
-    hub_clean: Vec3 = (hub_vals[0], hub_vals[1], hub_vals[2])  # type: ignore[assignment]
-    exits_clean: list[Vec3] = []
-    for idx, exit_pt in enumerate(exits):
-        if len(exit_pt) != 3:
-            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {_safe_repr(exit_pt)}")
-        ev = [_as_finite_float(c) for c in exit_pt]
-        if any(v is None for v in ev):
-            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {_safe_repr(exit_pt)}")
-        exits_clean.append((ev[0], ev[1], ev[2]))  # type: ignore[arg-type]
+    hub_clean = _require_vec3("hub", hub)
+    exits_clean = _require_exits(exits)
     columns = line_directions(hub_clean, exits_clean)
     n = nullspace_vector(columns)
     unit = min_norm_solution(columns, (0.0, 0.0, 1.0))
@@ -794,6 +821,8 @@ def max_supported_weight_n(
                 continue
             weight = (c1 * b2 - c2 * b1) / det
             alpha = (a1 * c2 - a2 * c1) / det
+            if not (math.isfinite(weight) and math.isfinite(alpha)):
+                continue
             feasible = all(
                 a * weight + b * alpha <= c + 1e-9 * max(1.0, abs(c)) for a, b, c in constraints
             )
@@ -973,8 +1002,9 @@ def hub_levels(spec: RoomSpec, count: int) -> tuple[float, ...]:
         raise TypeError(f"spec must be a RoomSpec instance, got {_safe_repr(spec)}")
     n = _require_int_in_range("count", count, 1, MAX_GRID_COUNT)
     lo, hi = spec.floor_reach_z_m, spec.anchor_z_m
+    hi_cap = math.nextafter(hi, -math.inf)
     step = (hi - lo) / n
-    return tuple(lo + k * step for k in range(n))
+    return tuple(min(lo + k * step, hi_cap) for k in range(n))
 
 
 def _sample(spec: RoomSpec, x: float, y: float, z: float) -> Sample:
@@ -1003,7 +1033,8 @@ def evaluate_section(spec: RoomSpec, nx: int = 24, nz: int = 24) -> Section:
     nx = _require_grid_count("nx", nx)
     nz = _require_grid_count("nz", nz)
     lo, hi = spec.floor_reach_z_m, spec.anchor_z_m
-    zs = tuple(lo + (k + 0.5) * (hi - lo) / nz for k in range(nz))
+    hi_cap = math.nextafter(hi, -math.inf)
+    zs = tuple(min(lo + (k + 0.5) * (hi - lo) / nz, hi_cap) for k in range(nz))
     y = spec.width_m / 2.0
     samples = tuple(_sample(spec, x, y, z) for z in zs for x in cell_centers(spec.length_m, nx))
     return Section(nx, nz, lo, hi, samples)
@@ -1622,8 +1653,19 @@ def _attrs(**kw: object) -> str:
     return " ".join(f'{k.replace("_", "-")}="{v}"' for k, v in kw.items() if v is not None)
 
 
-def _rect(x: float, y: float, w: float, h: float, **kw: object) -> str:
-    return f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" {_attrs(**kw)}/>'
+def _edge_digits(span_px: float, count: int) -> int:
+    """Choose enough decimal places so rendered heatmap cells never collapse to 0.0 px."""
+    cell_px = abs(span_px) / count if count > 0 else 0.0
+    if cell_px >= 1.0 or cell_px <= 0.0:
+        return 1
+    return max(1, min(6, -math.floor(math.log10(cell_px)) + 2))
+
+
+def _rect(x: float, y: float, w: float, h: float, *, digits: int = 1, **kw: object) -> str:
+    return (
+        f'<rect x="{x:.{digits}f}" y="{y:.{digits}f}" '
+        f'width="{w:.{digits}f}" height="{h:.{digits}f}" {_attrs(**kw)}/>'
+    )
 
 
 def _line(x1: float, y1: float, x2: float, y2: float, **kw: object) -> str:
@@ -1636,12 +1678,18 @@ def _text(x: float, y: float, content: str, size: float = 11, **kw: object) -> s
 
 
 def _edges(
-    origin: float, scale: float, extent: float, count: int, flip: bool = False
+    origin: float,
+    scale: float,
+    extent: float,
+    count: int,
+    flip: bool = False,
+    digits: int | None = None,
 ) -> list[float]:
     """Pixel edges of count equal cells, rounded once so neighbouring cells tile exactly."""
+    d = _edge_digits(extent * scale, count) if digits is None else digits
     if flip:
-        return [round(origin + (extent - i * extent / count) * scale, 1) for i in range(count + 1)]
-    return [round(origin + i * extent / count * scale, 1) for i in range(count + 1)]
+        return [round(origin + (extent - i * extent / count) * scale, d) for i in range(count + 1)]
+    return [round(origin + i * extent / count * scale, d) for i in range(count + 1)]
 
 
 def render_svg(analysis: RoomAnalysis) -> str:
@@ -1709,8 +1757,9 @@ def render_svg(analysis: RoomAnalysis) -> str:
             font_weight=600,
         )
     )
-    xe = _edges(plan_x, sp, length, ws.nx)
-    ye = _edges(plan_y, sp, width, ws.ny, flip=True)
+    plan_d = max(_edge_digits(plan_w, ws.nx), _edge_digits(plan_h, ws.ny))
+    xe = _edges(plan_x, sp, length, ws.nx, digits=plan_d)
+    ye = _edges(plan_y, sp, width, ws.ny, flip=True, digits=plan_d)
     add('<g shape-rendering="crispEdges">')
     for idx, sample in enumerate(ws.level(0)):
         i, j = idx % ws.nx, idx // ws.nx
@@ -1720,6 +1769,7 @@ def render_svg(analysis: RoomAnalysis) -> str:
                 ye[j + 1],
                 xe[i + 1] - xe[i],
                 ye[j] - ye[j + 1],
+                digits=plan_d,
                 fill=_fill_for(sample, limit),
             )
         )
@@ -1803,9 +1853,14 @@ def render_svg(analysis: RoomAnalysis) -> str:
     )
     add(_rect(sec_x, sz(height), sec_w, (height - z_anchor) * ss, fill=_BAND))
     add(_rect(sec_x, sz(z_reach), sec_w, z_reach * ss, fill=_BAND))
-    xe = _edges(sec_x, ss, length, sec.nx)
+    sec_d = max(
+        _edge_digits(sec_w, sec.nx),
+        _edge_digits((sec.z_hi_m - sec.z_lo_m) * ss, sec.nz),
+    )
+    xe = _edges(sec_x, ss, length, sec.nx, digits=sec_d)
     ze = [
-        round(sz(sec.z_lo_m + k * (sec.z_hi_m - sec.z_lo_m) / sec.nz), 1) for k in range(sec.nz + 1)
+        round(sz(sec.z_lo_m + k * (sec.z_hi_m - sec.z_lo_m) / sec.nz), sec_d)
+        for k in range(sec.nz + 1)
     ]
     add('<g shape-rendering="crispEdges">')
     for idx, sample in enumerate(sec.samples):
@@ -1816,6 +1871,7 @@ def render_svg(analysis: RoomAnalysis) -> str:
                 ze[k + 1],
                 xe[i + 1] - xe[i],
                 ze[k] - ze[k + 1],
+                digits=sec_d,
                 fill=_fill_for(sample, limit),
             )
         )

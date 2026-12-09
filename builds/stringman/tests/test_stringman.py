@@ -1245,6 +1245,83 @@ def test_r15_cell_centers_and_hub_levels_input_validation() -> None:
     assert len(rc.hub_levels(spec, _LieInt(4))) == 4
 
 
+def test_r22_rank_tolerance_clearance_svg_precision_ordered_inputs_and_shared_with(
+    bom_by_id: dict[str, dict[str, str]],
+    manual: str,
+) -> None:
+    # CARBON-R21-3: coplanar rank-2 cable curtain MUST NOT certify status="ok".
+    exits_coplanar = [(k, 0.7 * k + 0.1, 2.3) for k in (0.0, 1.1, 2.3, 3.7)]
+    hub_coplanar = (1.5, 0.7 * 1.5 + 0.1, 1.0)
+    with pytest.raises(ValueError, match="degenerate|singular|ill-conditioned"):
+        rc.solve_statics(hub_coplanar, exits_coplanar, 10.0)
+    with pytest.raises(ValueError, match="degenerate|singular"):
+        rc.max_supported_weight_n(hub_coplanar, exits_coplanar)
+    cols_coplanar = rc.line_directions(hub_coplanar, exits_coplanar)
+    with pytest.raises(ValueError, match="degenerate"):
+        rc.nullspace_vector(cols_coplanar)
+
+    # Near-singular 3x3 Gram matrix rejected by scaled pivot tolerance (not only exact 0.0).
+    with pytest.raises(ValueError, match="singular"):
+        rc._solve3(((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1e-16)), (1.0, 1.0, 1.0))
+
+    # CARBON-R21-3: degenerate 1-ULP and sub-5cm vertical workspace clearances rejected upfront,
+    # while minimum valid clearance (0.05 m) analyzes cleanly within RESIDUAL_TOLERANCE_N.
+    for bad_blade in (math.nextafter(0.50, math.inf), 0.500000000001, 0.54):
+        with pytest.raises(ValueError, match="rod|clearance"):
+            rc.RoomSpec(4.27, 3.66, 2.44, gripper_rod_m=0.50, ceiling_fan_blade_z_m=bad_blade)
+
+    thin_spec = rc.RoomSpec(4.27, 3.66, 2.44, gripper_rod_m=0.50, ceiling_fan_blade_z_m=0.55)
+    thin_analysis = rc.analyze(thin_spec, nx=6, ny=6, nz=4, section_nz=48)
+    assert thin_analysis.workspace.max_residual_n <= rc.RESIDUAL_TOLERANCE_N
+
+    # CARBON-R21-9: render_svg() never emits zero-width or zero-height heatmap rects on dense/thin grids.
+    dense_spec = rc.RoomSpec(1.0, 20.0, 2.44)
+    dense_analysis = rc.analyze(dense_spec, nx=200, ny=12, nz=2, section_nz=2)
+    for svg_text in (rc.render_svg(dense_analysis), rc.render_svg(thin_analysis)):
+        root = ET.fromstring(svg_text)
+        rects = root.findall(f".//{SVG_NS}rect")
+        assert rects
+        for rect in rects:
+            assert float(rect.attrib["width"]) > 0.0, rect.attrib
+            assert float(rect.attrib["height"]) > 0.0, rect.attrib
+
+    # CARBON-R21-9: statics & direction helpers reject unordered set/dict containers; cut helpers reject bad inputs.
+    spec = rc.RoomSpec(**EXAMPLE_ROOM)
+    valid_exits = rc.line_exits(spec)
+    valid_hub = (2.0, 1.8, 1.0)
+    for bad_hub in ({2.0, 1.8, 1.0}, {0: 2.0, 1: 1.8, 2: 1.0}, "123", b"123"):
+        with pytest.raises(TypeError):
+            rc.solve_statics(bad_hub, valid_exits, 10.0)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            rc.max_supported_weight_n(bad_hub, valid_exits)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            rc.line_directions(bad_hub, valid_exits)  # type: ignore[arg-type]
+    for bad_exits in (set(valid_exits), {i: e for i, e in enumerate(valid_exits)}):
+        with pytest.raises(TypeError):
+            rc.solve_statics(valid_hub, bad_exits, 10.0)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            rc.max_supported_weight_n(valid_hub, bad_exits)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            rc.line_directions(valid_hub, bad_exits)  # type: ignore[arg-type]
+    for bad_len in (-10.0, -0.001, math.nan, math.inf, -math.inf, True, "5.0"):
+        with pytest.raises(ValueError):
+            rc.cut_length_m(spec, bad_len)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            rc.max_working_length_m(spec, bad_len)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        rc.cut_length_m("not-a-spec", 5.0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        rc.max_working_length_m("not-a-spec", 3.0)  # type: ignore[arg-type]
+
+    # CARBON-R21-6: STRINGMAN-BUILD.md names every build listed in SM-13's shared_with column.
+    shared_builds = [s.strip() for s in bom_by_id["SM-13"]["shared_with"].split(";") if s.strip()]
+    assert set(shared_builds) == {"xlerobot", "hexapods", "tk1"}
+    petg_line = next(ln for ln in manual.splitlines() if "PETG spool as shared with" in ln)
+    for slug in shared_builds:
+        assert slug in petg_line, (slug, petg_line)
+
+
+
 
 
 

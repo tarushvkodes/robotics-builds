@@ -1252,11 +1252,14 @@ class Validator:
             else Decimal("655.00")
         )
         sm_upstream_ref = _STRINGMAN_UPSTREAM_BENCHMARK
-        sm_servo_unit = (
-            row.unit_usd
-            if stringman is not None and (row := _row_by_id(stringman, "SM-06")) is not None
-            else None
-        )
+        sm_motors_row = _row_by_id(stringman, "SM-01") if stringman is not None else None
+        sm_pcbs_row = _row_by_id(stringman, "SM-02") if stringman is not None else None
+        sm_cams_row = _row_by_id(stringman, "SM-05") if stringman is not None else None
+        sm_servo_row = _row_by_id(stringman, "SM-06") if stringman is not None else None
+        sm_psus_row = _row_by_id(stringman, "SM-07") if stringman is not None else None
+        sm_sd_row = _row_by_id(stringman, "SM-08") if stringman is not None else None
+        sm_servo_unit = sm_servo_row.unit_usd if sm_servo_row is not None else None
+        sm_servo_line = sm_servo_row.line_usd if sm_servo_row is not None else None
         sm_petg_unit = (
             row.unit_usd
             if stringman is not None and (row := _row_by_id(stringman, "SM-13")) is not None
@@ -1316,8 +1319,10 @@ class Validator:
             else Decimal("99.00")
         )
         ah_servos_usd: Decimal | None = None
+        ah_servo_unit: Decimal | None = None
         if amazinghand is not None:
             ah_servo_row = _row_by_id(amazinghand, "ah-servo-scs0009")
+            ah_servo_unit = ah_servo_row.unit_usd if ah_servo_row is not None else None
             ah_servos_usd = (
                 ah_servo_row.line_usd
                 if ah_servo_row is not None
@@ -1639,6 +1644,14 @@ class Validator:
                     ),
                     (
                         rel,
+                        r"unified cross-BOM `STS3215-C001` `\$([0-9,]+\.\d{2})` pricing vs `\$([0-9,]+\.\d{2})` upstream Neufangled BOM benchmark",
+                        (sm_servo_unit, sm_upstream_ref),
+                        "Stringman intro unified STS3215-C001 unit price & upstream Neufangled benchmark",
+                        1,
+                    )
+                    if sm_servo_unit is not None
+                    else (
+                        rel,
                         r"vs\s+`\$([0-9,]+\.\d{2})`\s+upstream Neufangled BOM benchmark",
                         (sm_upstream_ref,),
                         "Stringman intro upstream Neufangled benchmark",
@@ -1672,6 +1685,16 @@ class Validator:
                             sm_upstream_ref,
                         ),
                         "Stringman assembled benchmark, savings delta & upstream reference",
+                        1,
+                    )
+                )
+            if sm_servo_unit is not None and sm_servo_line is not None:
+                anchors.append(
+                    (
+                        rel,
+                        r"^\|\s*STS3215-C001 gripper servos[^\n]*unified\s+\$([0-9,]+\.\d{2})\s+vs\s+\$[0-9,]+\.\d{2}\s+AliExpress ref\)\s*\|\s*SM-06\s*\|\s*\$([0-9,]+\.\d{2})\s*\|",
+                        (sm_servo_unit, sm_servo_line),
+                        "Stringman BOM table SM-06 unified unit price & line total",
                         1,
                     )
                 )
@@ -1848,13 +1871,6 @@ class Validator:
                     ),
                     (
                         bom_rel,
-                        r"self-sourcing\s*\(\$([0-9,]+\.\d{2})\s+whole-spool",
-                        (amazinghand.total,),
-                        "AmazingHand takeaway 1-hand total",
-                        1,
-                    ),
-                    (
-                        bom_rel,
                         r"^\|\s*\*\*Alternative Benchmark\*\*\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s+Seeed Studio",
                         (ah_seeed_ref,),
                         "AmazingHand summary table Seeed kit benchmark",
@@ -1875,6 +1891,20 @@ class Validator:
                         1,
                     ),
                     (
+                        bom_rel,
+                        r"Seeed's\s+\*\*\$([0-9,]+(?:\.\d{2})?)\s+complete kit undercuts self-sourcing\s*\(\$([0-9,]+\.\d{2})\s+whole-spool\s*/\s*\$([0-9,]+\.\d{2})\s+parts basis\)\s+by\s+\$([0-9,]+\.\d{2})\s+checkout\s*\(\$([0-9,]+\.\d{2})\s+parts basis\)\*\*",
+                        (
+                            ah_seeed_ref,
+                            amazinghand.total,
+                            ah_parts_1h,
+                            bs.to_money(amazinghand.total - ah_seeed_ref),
+                            bs.to_money(ah_parts_1h - ah_seeed_ref),
+                        ),
+                        "AmazingHand takeaway Seeed kit benchmark, self-source totals & checkout/parts deltas",
+                        1,
+                    )
+                    if ah_parts_1h is not None
+                    else (
                         bom_rel,
                         r"Seeed's\s+\*\*\$([0-9,]+(?:\.\d{2})?)\s+complete kit\b",
                         (ah_seeed_ref,),
@@ -2599,6 +2629,34 @@ class Validator:
                     ),
                 )
             )
+            if (
+                sm_motors_row is not None
+                and sm_pcbs_row is not None
+                and sm_cams_row is not None
+                and sm_pis is not None
+                and sm_servo_row is not None
+                and sm_psus_row is not None
+                and sm_sd_row is not None
+            ):
+                anchors.append(
+                    (
+                        portfolio_rel,
+                        r"^\|\s*\*\*2\.\s*Stringman\*\*[^|\n]*\|[^|\n]*\*\*`\$([0-9,]+(?:\.\d{2})?)`\s+custom PCBs & twisted power-line wires set\*\*[^|\n]*\|[^|\n]*`4× DM-H6215`\s+`\$([0-9,]+(?:\.\d{2})?)`\s+via BOM Foxtech\s+`\$([0-9,]+(?:\.\d{2})?)`\s+link[^|\n]*cameras\s+`\$([0-9,]+(?:\.\d{2})?)`;\s*Pis\s+`\$([0-9,]+(?:\.\d{2})?)`;\s*gripper\s+`STS3215-C001`\s+`\$([0-9,]+(?:\.\d{2})?)`\s+unified Seeed[^|\n]*PSUs\s+`\$([0-9,]+(?:\.\d{2})?)`;\s*microSD\s+`\$([0-9,]+(?:\.\d{2})?)`;\s*custom PCBs\+wires\s+`\$([0-9,]+(?:\.\d{2})?)`\)",
+                        (
+                            sm_pcbs_row.line_usd,
+                            sm_motors_row.line_usd,
+                            sm_motors_row.unit_usd,
+                            sm_cams_row.line_usd,
+                            sm_pis,
+                            sm_servo_row.line_usd,
+                            sm_psus_row.line_usd,
+                            sm_sd_row.line_usd,
+                            sm_pcbs_row.line_usd,
+                        ),
+                        "Portfolio Stringman BOM line-item breakdown",
+                        1,
+                    )
+                )
         if amazinghand is not None:
             anchors.extend(
                 (
@@ -2611,24 +2669,53 @@ class Validator:
                     ),
                     (
                         portfolio_rel,
-                        r"^\|\s*\*\*B2\b[^\n]*or\s+`\$([0-9,]+\.\d{2})`\s+whole-spool\s*\(`\$([0-9,]+\.\d{2})`\s+parts basis\)",
-                        (amazinghand.total, ah_parts_1h)
-                        if ah_parts_1h is not None
-                        else (amazinghand.total,),
-                        "Portfolio B2 AmazingHand whole-spool & parts-basis totals",
+                        r"^\|\s*\*\*B2\b[^\n]*at\s+`\$([0-9,]+(?:\.\d{2})?)`\s*\(Seeed kit\)\s+or\s+`\$([0-9,]+\.\d{2})`\s+whole-spool\s*\(`\$([0-9,]+\.\d{2})`\s+parts basis\)",
+                        (ah_seeed_ref, amazinghand.total, ah_parts_1h),
+                        "Portfolio B2 AmazingHand Seeed kit, whole-spool & parts-basis totals",
+                        1,
+                    )
+                    if ah_parts_1h is not None
+                    else (
+                        portfolio_rel,
+                        r"^\|\s*\*\*B2\b[^\n]*at\s+`\$([0-9,]+(?:\.\d{2})?)`\s*\(Seeed kit\)\s+or\s+`\$([0-9,]+\.\d{2})`\s+whole-spool",
+                        (ah_seeed_ref, amazinghand.total),
+                        "Portfolio B2 AmazingHand Seeed kit & whole-spool totals",
                         1,
                     ),
                     (
                         portfolio_rel,
                         r"^\|\s*\*\*3\.\s*AmazingHand\*\*[^|\n]*\|[^|\n]*\|[^|\n]*DIY single whole-spool:\s*`\$([0-9,]+\.\d{2})`\*\*\s*\(`\$([0-9,]+\.\d{2})`\s+parts basis",
-                        (amazinghand.total, ah_parts_1h)
-                        if ah_parts_1h is not None
-                        else (amazinghand.total,),
+                        (amazinghand.total, ah_parts_1h),
                         "Portfolio AmazingHand single whole-spool & parts-basis totals",
+                        1,
+                    )
+                    if ah_parts_1h is not None
+                    else (
+                        portfolio_rel,
+                        r"^\|\s*\*\*3\.\s*AmazingHand\*\*[^|\n]*\|[^|\n]*\|[^|\n]*DIY single whole-spool:\s*`\$([0-9,]+\.\d{2})`\*\*",
+                        (amazinghand.total,),
+                        "Portfolio AmazingHand single whole-spool total",
+                        1,
+                    ),
+                    (
+                        portfolio_rel,
+                        r"^\|\s*\*\*3\.\s*AmazingHand\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\*\*Seeed right-hand kit:\s*`\$([0-9,]+(?:\.\d{2})?)`\*\*",
+                        (ah_seeed_ref,),
+                        "Portfolio AmazingHand Seeed right-hand kit benchmark",
                         1,
                     ),
                 )
             )
+            if ah_servos_usd is not None and ah_servo_unit is not None:
+                anchors.append(
+                    (
+                        portfolio_rel,
+                        r"^\|\s*\*\*3\.\s*AmazingHand\*\*[^|\n]*\|[^|\n]*\|[^|\n]*`\$([0-9,]+(?:\.\d{2})?)`\s+for\s+`8× SCS0009`\s+@\s+`\$([0-9,]+(?:\.\d{2})?)`\s+Seeed",
+                        (ah_servos_usd, ah_servo_unit),
+                        "Portfolio AmazingHand SCS0009 servo subtotal & unit price",
+                        1,
+                    )
+                )
             if (
                 pair_total is not None
                 and ah_pair_3rd_board is not None
@@ -3181,11 +3268,11 @@ class Validator:
 
         bold_span_re = re.compile(r"\*\*([^*\n]+?)\*\*")
         total_line_re = re.compile(
-            r"\b(?:totals?(?!\s+kinematics\b)|subtotals?|all-in|cash-out|checkout)\b",
+            r"\b(?:totals?(?!\s+kinematics\b)|totall?ing|subtotals?|all-in|cash-out|checkout)\b",
             re.IGNORECASE,
         )
         compare_ref_line_re = re.compile(
-            r"\b(?:WowRobo|Neufangled\s+listed\s+benchmark|"
+            r"\b(?:WowRobo|Neufangled\s+(?:listed|BOM)\s+benchmark|"
             r"official(?:\s+SO-101)?(?:\s+pair)?(?:\s+Alibaba)?\s+(?:\$[0-9,]+\.\d{2}\s+)?BOM(?!\s+link\b)|"
             r"official\s+SO-101\s+`?\$|"
             r"Seeed(?:\s+Studio)?(?:\s+`?\$[0-9,]+(?:\.\d{2})?`?)?(?:\s+complete)?(?:\s+right-hand)?\s+kit|"
@@ -3204,11 +3291,19 @@ class Validator:
         )
 
         pct_of_usd_span_re = re.compile(
-            r"(?:\*\*|`){0,2}(?<![0-9~≈])\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}\s*\(([^)\n]+)\)"
+            r"(?<![0-9~≈*`])(?:\*\*|`){0,2}\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}\s*\(([^)\n]+)\)"
         )
         pct_of_clause_re = re.compile(
-            r"(?:\*\*|`){0,2}(\d+(?:\.\d+)?)%(?:`|\*\*){0,2}\s+of\s+(?:(?:the|our|full|total)\s+)?"
-            r"(?:\*\*|`){0,2}(?<![0-9~≈])\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}(?!\s*=)",
+            r"(?:\*\*|`){0,2}(\d+(?:\.\d+)?)%(?:`|\*\*){0,2}\s+of\s+"
+            r"(?:(?:the|our|its|a|an|full|total|whole|entire)\s+){0,3}"
+            r"(?:\*\*|`){0,2}\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}(?!\s*=)",
+            re.IGNORECASE,
+        )
+        pct_of_eq_re = re.compile(
+            r"(?:\*\*|`){0,2}(\d+(?:\.\d+)?)%(?:`|\*\*){0,2}\s+of\s+"
+            r"(?:(?:the|our|its|a|an|full|total|whole|entire)\s+){0,3}"
+            r"(?:\*\*|`){0,2}\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}\s*=\s*"
+            r"(?:\*\*|`){0,2}\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}",
             re.IGNORECASE,
         )
 
@@ -3248,6 +3343,33 @@ class Validator:
                                 f"derived share states {raw_pct}% of ${den_raw} for "
                                 f"${num_raw}, but arithmetic implies {implied}%",
                             )
+                for eq_m in pct_of_eq_re.finditer(line):
+                    raw_pct = eq_m.group(1)
+                    den_raw = eq_m.group(2)
+                    res_raw = eq_m.group(3)
+                    pct_dec = bs.parse_decimal(raw_pct)
+                    den_dec = bs.parse_decimal(den_raw.replace(",", ""))
+                    res_dec = bs.parse_decimal(res_raw.replace(",", ""))
+                    if (
+                        pct_dec is None
+                        or den_dec is None
+                        or res_dec is None
+                        or den_dec <= bs.ZERO
+                    ):
+                        continue
+                    decimals = len(res_raw.split(".", 1)[1]) if "." in res_raw else 0
+                    quant = Decimal(1).scaleb(-decimals)
+                    expected_res = ((pct_dec * den_dec) / Decimal(100)).quantize(
+                        quant, rounding=ROUND_HALF_UP
+                    )
+                    if res_dec != expected_res:
+                        self.error(
+                            "sync",
+                            rel,
+                            line_no,
+                            f"derived equation states {raw_pct}% of ${den_raw} = ${res_raw}, "
+                            f"but arithmetic implies ${expected_res}",
+                        )
                 for span_m in bold_span_re.finditer(line):
                     for m in exact_usd_re.finditer(span_m.group(1)):
                         if m.group(1) not in suspects:

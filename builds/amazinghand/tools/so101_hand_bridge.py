@@ -882,7 +882,11 @@ def _load_bom_remediation_costs() -> tuple[Decimal, Decimal, Decimal] | None:
         seen_so101_ids: set[str] = set()
         with so101_bom.open("r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
-            if reader.fieldnames is None or not {"id", "unit_usd"}.issubset(reader.fieldnames):
+            if (
+                reader.fieldnames is None
+                or len(reader.fieldnames) != len(set(reader.fieldnames))
+                or not {"id", "unit_usd"}.issubset(reader.fieldnames)
+            ):
                 return None
             for row in reader:
                 if None in row or any(v is None for v in row.values()):
@@ -906,7 +910,11 @@ def _load_bom_remediation_costs() -> tuple[Decimal, Decimal, Decimal] | None:
         seen_pair_ids: set[str] = set()
         with pair_bom.open("r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
-            if reader.fieldnames is None or not {"id", "line_usd"}.issubset(reader.fieldnames):
+            if (
+                reader.fieldnames is None
+                or len(reader.fieldnames) != len(set(reader.fieldnames))
+                or not {"id", "line_usd"}.issubset(reader.fieldnames)
+            ):
                 return None
             for row in reader:
                 if None in row or any(v is None for v in row.values()):

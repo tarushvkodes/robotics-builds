@@ -31,7 +31,6 @@ import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from fractions import Fraction
-from types import MappingProxyType
 from typing import Any
 
 DEFAULT_WHEEL_AZIMUTHS_DEG: tuple[float, float, float] = (0.0, 120.0, 240.0)
@@ -46,9 +45,13 @@ _MAX_DIMENSIONLESS_COND: float = 100.0
 _PLAUSIBLE_WHEEL_RADIUS_M: tuple[float, float] = (0.02, 0.20)
 _PLAUSIBLE_BASE_RADIUS_M: tuple[float, float] = (0.05, 1.00)
 _MAX_SUPPORTED_RADIUS_M: float = 1000.0
+_MIN_SUPPORTED_WHEEL_RAD_S: float = 1e-6
 _MAX_SUPPORTED_WHEEL_RAD_S: float = 1e6
+_MAX_ANGLE_DEG: float = 1e8
+_MAX_ANGLE_RAD: float = 1e6
 _MIN_RAIL_VOLTAGE_V: float = 1.0
 _MAX_BATTERY_VOLTAGE_V: float = 100.0
+_MIN_BATTERY_CAPACITY_AH: float = 1e-3
 _MAX_BATTERY_CAPACITY_AH: float = 1000.0
 _MAX_CURRENT_RATING_A: float = 1000.0
 _MAX_BUCK_COUNT: int = 32
@@ -297,6 +300,26 @@ class SaturationResult:
     saturated: bool
     achieved_twist: ChassisTwist
 
+    def __post_init__(self) -> None:
+        for field_name in ("wheel_rad_s", "raw_wheel_rad_s"):
+            raw_seq = getattr(self, field_name)
+            if isinstance(raw_seq, (str, bytes)) or not isinstance(raw_seq, Sequence):
+                raise TypeError(f"{field_name} must be a 3-element sequence of finite speeds.")
+            if len(raw_seq) != 3:
+                raise ValueError(f"{field_name} must contain exactly 3 wheel speeds.")
+            frozen = tuple(
+                _require_finite(f"{field_name}[{idx}]", val) for idx, val in enumerate(raw_seq)
+            )
+            object.__setattr__(self, field_name, frozen)
+        scale_f = _require_finite_positive("scale", self.scale)
+        object.__setattr__(self, "scale", scale_f)
+        if not isinstance(self.saturated, bool):
+            raise TypeError(f"saturated must be a bool (got {_safe_repr(self.saturated)}).")
+        if not isinstance(self.achieved_twist, ChassisTwist):
+            raise TypeError(
+                f"achieved_twist must be a ChassisTwist (got {_safe_repr(self.achieved_twist)})."
+            )
+
 
 @dataclass(frozen=True, slots=True)
 class Pose2D:
@@ -353,6 +376,11 @@ class OmniBaseGeometry:
                 f"scale {_MAX_SUPPORTED_RADIUS_M:.1f} m (check meters vs millimeters)."
             )
         max_w = _require_finite_positive("max_wheel_rad_s", self.max_wheel_rad_s)
+        if max_w < _MIN_SUPPORTED_WHEEL_RAD_S:
+            raise ValueError(
+                f"max_wheel_rad_s={_safe_repr(self.max_wheel_rad_s)} rad/s is below minimum "
+                f"supported physical limit {_MIN_SUPPORTED_WHEEL_RAD_S:.1e} rad/s."
+            )
         if max_w > _MAX_SUPPORTED_WHEEL_RAD_S:
             raise ValueError(
                 f"max_wheel_rad_s={_safe_repr(self.max_wheel_rad_s)} rad/s exceeds maximum supported "
@@ -364,10 +392,16 @@ class OmniBaseGeometry:
             raise TypeError("wheel_azimuths_rad must be a 3-element sequence of finite angles.")
         if len(self.wheel_azimuths_rad) != 3:
             raise ValueError("wheel_azimuths_rad must contain exactly 3 angles.")
-        azimuths = tuple(
-            _require_finite(f"wheel_azimuths_rad[{idx}]", angle)
-            for idx, angle in enumerate(self.wheel_azimuths_rad)
-        )
+        azimuths_list: list[float] = []
+        for idx, angle in enumerate(self.wheel_azimuths_rad):
+            rad_val = _require_finite(f"wheel_azimuths_rad[{idx}]", angle)
+            if abs(rad_val) > _MAX_ANGLE_RAD:
+                raise ValueError(
+                    f"wheel_azimuths_rad[{idx}]={_safe_repr(angle)} rad exceeds maximum supported "
+                    f"magnitude {_MAX_ANGLE_RAD:.1e} rad."
+                )
+            azimuths_list.append(rad_val)
+        azimuths = (azimuths_list[0], azimuths_list[1], azimuths_list[2])
         object.__setattr__(self, "wheel_radius_m", wheel_r)
         object.__setattr__(self, "base_radius_m", base_r)
         object.__setattr__(self, "max_wheel_rad_s", max_w)
@@ -413,16 +447,26 @@ class OmniBaseGeometry:
             for idx, deg in enumerate(wheel_azimuths_deg)
         )
         rpm_val = _require_finite_positive("max_wheel_rpm", max_wheel_rpm)
-        return cls(
+        # Reduce exact degree multiples modulo 360.0 BEFORE deg -> rad so exact multiples such as
+        # 360.0 * (2**51) reduce bit-exact to 0.0 and fail singularity checking without pi drift.
+        reduced_deg = tuple(0.0 if (rem := deg % 360.0) == 0.0 else rem for deg in deg_vals)
+        geom = cls(
             wheel_radius_m=wheel_radius_m,
             base_radius_m=base_radius_m,
             wheel_azimuths_rad=(
-                math.radians(deg_vals[0]),
-                math.radians(deg_vals[1]),
-                math.radians(deg_vals[2]),
+                math.radians(reduced_deg[0]),
+                math.radians(reduced_deg[1]),
+                math.radians(reduced_deg[2]),
             ),
             max_wheel_rad_s=rpm_to_rad_s(rpm_val),
         )
+        for idx, deg in enumerate(deg_vals):
+            if abs(deg) > _MAX_ANGLE_DEG:
+                raise ValueError(
+                    f"wheel_azimuths_deg[{idx}]={_safe_repr(deg)} deg exceeds maximum supported "
+                    f"magnitude {_MAX_ANGLE_DEG:.1e} deg."
+                )
+        return geom
 
     def _wrapped_azimuths_rad(self) -> tuple[float, float, float]:
         return (
@@ -544,7 +588,11 @@ def inverse_kinematics(
     geometry: OmniBaseGeometry | None = None,
 ) -> tuple[float, float, float]:
     """Compute unconstrained wheel angular velocities (rad/s) for a chassis twist."""
-    geom = geometry or OmniBaseGeometry()
+    if not isinstance(twist, ChassisTwist):
+        raise TypeError(f"twist must be a ChassisTwist (got {_safe_repr(twist)}).")
+    if geometry is not None and not isinstance(geometry, OmniBaseGeometry):
+        raise TypeError(f"geometry must be an OmniBaseGeometry or None (got {_safe_repr(geometry)}).")
+    geom = OmniBaseGeometry() if geometry is None else geometry
     j_mat = geom.jacobian()
     wheels = (
         j_mat[0][0] * twist.vx_m_s + j_mat[0][1] * twist.vy_m_s + j_mat[0][2] * twist.omega_rad_s,
@@ -568,7 +616,9 @@ def forward_kinematics(
     w0 = _require_finite("wheel_rad_s[0]", wheel_rad_s[0])
     w1 = _require_finite("wheel_rad_s[1]", wheel_rad_s[1])
     w2 = _require_finite("wheel_rad_s[2]", wheel_rad_s[2])
-    geom = geometry or OmniBaseGeometry()
+    if geometry is not None and not isinstance(geometry, OmniBaseGeometry):
+        raise TypeError(f"geometry must be an OmniBaseGeometry or None (got {_safe_repr(geometry)}).")
+    geom = OmniBaseGeometry() if geometry is None else geometry
     j_inv = geom.inverse_jacobian()
     return ChassisTwist(
         vx_m_s=j_inv[0][0] * w0 + j_inv[0][1] * w1 + j_inv[0][2] * w2,
@@ -588,7 +638,11 @@ def saturate_wheel_speeds(
     kinematic Jacobian is linear, this preserves exact translation heading and path
     curvature (omega / ||v||) instead of veering off course like per-wheel clamping.
     """
-    geom = geometry or OmniBaseGeometry()
+    if not isinstance(twist, ChassisTwist):
+        raise TypeError(f"twist must be a ChassisTwist (got {_safe_repr(twist)}).")
+    if geometry is not None and not isinstance(geometry, OmniBaseGeometry):
+        raise TypeError(f"geometry must be an OmniBaseGeometry or None (got {_safe_repr(geometry)}).")
+    geom = OmniBaseGeometry() if geometry is None else geometry
     raw = inverse_kinematics(twist, geom)
     if not all(math.isfinite(w) for w in raw):
         raise ValueError("Non-finite wheel command; refusing to saturate.")
@@ -598,6 +652,8 @@ def saturate_wheel_speeds(
 
     if peak > geom.max_wheel_rad_s:
         scale = geom.max_wheel_rad_s / peak
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError("Saturation scale underflowed; refusing to zero out heading.")
         max_w = geom.max_wheel_rad_s
         scaled = (
             0.0 if raw[0] == 0.0 else math.copysign(min(abs(raw[0] * scale), max_w), raw[0]),
@@ -628,11 +684,21 @@ class OmniOdometry:
         geometry: OmniBaseGeometry | None = None,
         initial_pose: Pose2D | None = None,
     ) -> None:
-        self.geometry = geometry or OmniBaseGeometry()
-        self.pose = initial_pose or Pose2D()
+        if geometry is not None and not isinstance(geometry, OmniBaseGeometry):
+            raise TypeError(
+                f"geometry must be an OmniBaseGeometry or None (got {_safe_repr(geometry)})."
+            )
+        if initial_pose is not None and not isinstance(initial_pose, Pose2D):
+            raise TypeError(
+                f"initial_pose must be a Pose2D or None (got {_safe_repr(initial_pose)})."
+            )
+        self.geometry = OmniBaseGeometry() if geometry is None else geometry
+        self.pose = Pose2D() if initial_pose is None else initial_pose
 
     def step_twist(self, twist: ChassisTwist, dt_s: float) -> Pose2D:
         """Integrate one timestep using exact SE(2) constant-twist kinematics."""
+        if not isinstance(twist, ChassisTwist):
+            raise TypeError(f"twist must be a ChassisTwist (got {_safe_repr(twist)}).")
         dt = _require_finite_non_negative("dt_s", dt_s)
         vx = _require_finite("twist.vx_m_s", twist.vx_m_s)
         vy = _require_finite("twist.vy_m_s", twist.vy_m_s)
@@ -728,40 +794,34 @@ class PowerProfile:
             )
 
 
-class _FrozenMapping(Mapping[Any, Any]):
-    """Immutable, picklable, deepcopy-compatible mapping backed by MappingProxyType."""
+class _FrozenMapping(dict[Any, Any]):
+    """Immutable, picklable, deepcopy-compatible, JSON-serializable mapping."""
 
-    __slots__ = ("_data",)
+    __slots__ = ("_frozen",)
 
     def __init__(self, items: Any = (), /, **kwargs: Any) -> None:
-        if hasattr(self, "_data"):
+        if getattr(self, "_frozen", False):
             raise AttributeError("_FrozenMapping is immutable")
-        object.__setattr__(self, "_data", MappingProxyType(dict(items, **kwargs)))
+        dict.__init__(self, items, **kwargs)
+        object.__setattr__(self, "_frozen", True)
 
-    def __getitem__(self, key: Any) -> Any:
-        return self._data[key]
+    def _immutable(self, *args: Any, **kwargs: Any) -> Any:
+        raise TypeError("_FrozenMapping is immutable")
 
-    def __iter__(self) -> Any:
-        return iter(self._data)
+    __setitem__ = _immutable
+    __delitem__ = _immutable
+    pop = _immutable  # type: ignore[assignment]
+    popitem = _immutable  # type: ignore[assignment]
+    clear = _immutable
+    update = _immutable  # type: ignore[assignment]
+    setdefault = _immutable  # type: ignore[assignment]
+    __ior__ = _immutable  # type: ignore[assignment]
 
-    def __len__(self) -> int:
-        return len(self._data)
-
-    def __contains__(self, key: object) -> bool:
-        return key in self._data
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, _FrozenMapping):
-            return self._data == other._data
-        if isinstance(other, Mapping):
-            return dict(self._data) == dict(other)
-        return NotImplemented
-
-    def __hash__(self) -> int:
-        return hash(frozenset(self._data.items()))
+    def __hash__(self) -> int:  # type: ignore[override]
+        return hash(frozenset(dict.items(self)))
 
     def __repr__(self) -> str:
-        return f"_FrozenMapping({dict(self._data)!r})"
+        return f"_FrozenMapping({dict.__repr__(self)})"
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("_FrozenMapping is immutable")
@@ -770,17 +830,17 @@ class _FrozenMapping(Mapping[Any, Any]):
         raise AttributeError("_FrozenMapping is immutable")
 
     def __reduce_ex__(self, protocol: Any) -> tuple[Any, ...]:
-        return (_FrozenMapping, (tuple(self._data.items()),))
+        return (_FrozenMapping, (tuple(dict.items(self)),))
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (_FrozenMapping, (tuple(self._data.items()),))
+        return (_FrozenMapping, (tuple(dict.items(self)),))
 
     def __copy__(self) -> _FrozenMapping:
-        return _FrozenMapping(self._data)
+        return _FrozenMapping(dict.items(self))
 
     def __deepcopy__(self, memo: dict[int, Any]) -> _FrozenMapping:
         dup = _FrozenMapping(
-            (copy.deepcopy(k, memo), copy.deepcopy(v, memo)) for k, v in self._data.items()
+            (copy.deepcopy(k, memo), copy.deepcopy(v, memo)) for k, v in dict.items(self)
         )
         memo[id(self)] = dup
         return dup
@@ -853,6 +913,11 @@ class BatterySpec:
             )
         object.__setattr__(self, "nominal_voltage_v", v_nom)
         cap_ah = _require_finite_positive("capacity_ah", self.capacity_ah)
+        if cap_ah < _MIN_BATTERY_CAPACITY_AH:
+            raise ValueError(
+                f"capacity_ah={_safe_repr(self.capacity_ah)} Ah is below minimum supported "
+                f"capacity {_MIN_BATTERY_CAPACITY_AH:.3f} Ah."
+            )
         if cap_ah > _MAX_BATTERY_CAPACITY_AH:
             raise ValueError(
                 f"capacity_ah={_safe_repr(self.capacity_ah)} Ah exceeds supported limit "
@@ -959,6 +1024,13 @@ class PowerBudgetReport:
             for k, v in self.subsystem_load_w.items()
         )
         object.__setattr__(self, "subsystem_load_w", frozen_loads)
+        if isinstance(self.warnings, (str, bytes)) or not isinstance(self.warnings, Sequence):
+            raise TypeError(f"warnings must be a sequence of strings (got {_safe_repr(self.warnings)}).")
+        object.__setattr__(
+            self,
+            "warnings",
+            tuple(_plain_str("warnings entry", w) for w in self.warnings),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-safe plain dict (converting immutable mapping views cleanly)."""
@@ -1031,7 +1103,7 @@ def estimate_power_budget(
         )
     if battery is not None and not isinstance(battery, BatterySpec):
         raise TypeError(f"battery must be a BatterySpec or None (got {_safe_repr(battery)}).")
-    bat = battery or BatterySpec()
+    bat = BatterySpec() if battery is None else battery
     use_sbc = prof.include_onboard_sbc if include_onboard_sbc is None else include_onboard_sbc
 
     v_servo = bat.servo_rail_v
@@ -1105,6 +1177,7 @@ def estimate_power_budget(
 
     logic_rail_avg_a = logic_5v_avg_w / bat.logic_rail_v
     logic_rail_peak_a = logic_5v_peak_w / bat.logic_rail_v
+    hub_rail_avg_a = hub_5v_avg_w / bat.logic_rail_v
     hub_rail_peak_a = hub_5v_peak_w / bat.logic_rail_v
 
     runtime_hours = bat.usable_wh / battery_avg_power_w
@@ -1118,6 +1191,7 @@ def estimate_power_budget(
         ("servo_rail_peak_current_a", servo_rail_peak_a),
         ("logic_rail_avg_current_a", logic_rail_avg_a),
         ("logic_rail_peak_current_a", logic_rail_peak_a),
+        ("hub_rail_avg_current_a", hub_rail_avg_a),
         ("hub_rail_peak_current_a", hub_rail_peak_a),
         ("servo_branch_peak_current_a", servo_branch_peak_a),
         ("logic_branch_peak_current_a", logic_branch_peak_a),
@@ -1132,10 +1206,18 @@ def estimate_power_budget(
 
     warnings: list[str] = []
     total_servo_buck_a = bat.servo_buck_count * bat.servo_buck_max_a
+    base_head_avg_a = base_avg_a + head_avg_a
     if servo_rail_avg_a > total_servo_buck_a:
         warnings.append(
             f"Average servo rail current ({servo_rail_avg_a:.2f} A) exceeds combined "
             f"{bat.servo_buck_count}x {bat.servo_buck_max_a:.1f} A buck rating."
+        )
+    elif bat.servo_buck_count > 1 and max(arms_avg_a, base_head_avg_a) > bat.servo_buck_max_a:
+        branch_avg_a = max(arms_avg_a, base_head_avg_a)
+        branch_label = "Buck #1A (arms)" if arms_avg_a >= base_head_avg_a else "Buck #1B (base + head)"
+        warnings.append(
+            f"Single-branch average servo current on {branch_label} ({branch_avg_a:.2f} A) exceeds "
+            f"per-buck {bat.servo_buck_max_a:.1f} A continuous rating."
         )
     if bat.servo_buck_count == 1:
         if servo_rail_peak_a > bat.servo_buck_max_a:
@@ -1164,6 +1246,11 @@ def estimate_power_budget(
         warnings.append(
             f"Peak 5V logic rail current ({logic_rail_peak_a:.2f} A) exceeds "
             f"{bat.logic_buck_max_a:.1f} A buck rating; power USB hub from dedicated Buck #3."
+        )
+    if hub_rail_avg_a > bat.hub_buck_max_a:
+        warnings.append(
+            f"Average 5V USB hub rail current ({hub_rail_avg_a:.2f} A) exceeds "
+            f"{bat.hub_buck_max_a:.1f} A Buck #3 continuous rating."
         )
     if hub_rail_peak_a > bat.hub_buck_max_a:
         warnings.append(
@@ -1221,6 +1308,10 @@ def run_demo_payload(
     battery: BatterySpec,
 ) -> dict[str, object]:
     """Build structured demonstration output for IK/FK, saturation, odometry, and power."""
+    if not isinstance(geometry, OmniBaseGeometry):
+        raise TypeError(f"geometry must be an OmniBaseGeometry (got {_safe_repr(geometry)}).")
+    if not isinstance(battery, BatterySpec):
+        raise TypeError(f"battery must be a BatterySpec (got {_safe_repr(battery)}).")
     sample_twists = {
         "forward": ChassisTwist(0.20, 0.00, 0.00),
         "strafe_left": ChassisTwist(0.00, 0.20, 0.00),
@@ -1268,7 +1359,10 @@ def run_demo_payload(
         "geometry": {
             "wheel_radius_m": geometry.wheel_radius_m,
             "base_radius_m": geometry.base_radius_m,
-            "wheel_azimuths_deg": [round(math.degrees(a), 3) for a in geometry.wheel_azimuths_rad],
+            "wheel_azimuths_deg": [
+                0.0 if (deg := round(math.degrees(a) % 360.0, 3)) == 360.0 else deg
+                for a in geometry._wrapped_azimuths_rad()
+            ],
             "max_wheel_rad_s": round(geometry.max_wheel_rad_s, 6),
             "max_wheel_rpm": round(rad_s_to_rpm(geometry.max_wheel_rad_s), 3),
             "dimensionless_det": round(geometry.dimensionless_determinant(), 6),
