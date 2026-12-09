@@ -2308,8 +2308,8 @@ def test_r15_order_planner_boundary_dates_dashboard_arg_groups_and_doc_cost_tota
         assert json.loads(res.stdout) == ["--vx -.5", "--vy -1.5", "--omega -0.25", "--flag"]
 
     # OPUS-R14-4, OPUS-R15-3, CARBON-R15-4, CARBON-R15-6: validate_repo catches hand-written doc
-    # cost drift across ALL build guides, ORDER_SCHEDULE.md, ROADMAP.md, and
-    # study/TOTAL_KINEMATICS_PORTFOLIO.md (every anchor, non-anchor repetition, and reworded label)
+    # cost drift across build guides, ORDER_SCHEDULE.md, ROADMAP.md, and
+    # study/TOTAL_KINEMATICS_PORTFOLIO.md (anchors and reworded labels)
     # and works cleanly even when ROOT is mounted read-only (chmod -R a-w).
     assert vr.validate(ROOT, strict=True).ok
 
@@ -2374,6 +2374,235 @@ def test_r15_order_planner_boundary_dates_dashboard_arg_groups_and_doc_cost_tota
             target.write_text(orig, encoding="utf-8")
 
 
+def test_r17_dynamic_bom_doc_costs_all_docs_partial_checkout_and_mutant_pins(
+    tmp_path: Path,
+) -> None:
+    import os
+    import shutil
 
+    def _copy_writable(src: Path, dst: Path) -> Path:
+        shutil.copytree(
+            src,
+            dst,
+            ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"
+            ),
+            copy_function=shutil.copy,
+        )
+        for dirpath, dirnames, filenames in os.walk(dst):
+            dp = Path(dirpath)
+            dp.chmod(dp.stat().st_mode | 0o700)
+            for fname in filenames:
+                fp = dp / fname
+                fp.chmod(fp.stat().st_mode | 0o200)
+            for dname in dirnames:
+                sub = dp / dname
+                sub.chmod(sub.stat().st_mode | 0o700)
+        return dst
 
+    # CARBON-R16-4: --allow-empty-builds passes cleanly on single-build partial checkouts.
+    for slug in ("so-101", "rocky-desk", "amazinghand"):
+        partial = tmp_path / f"partial_{slug}"
+        _copy_writable(ROOT / "builds" / slug, partial / "builds" / slug)
+        rep_part = vr.validate(partial, allow_empty_builds=True)
+        assert rep_part.errors == [], (slug, rep_part.errors)
+
+    clone = _copy_writable(ROOT, tmp_path / "r17_doc_mut_clone")
+
+    # OPUS-R16-3, NEON-R16-6, CARBON-R16-4: every previously uncovered BOM-derived figure across
+    # all 10+ docs fails strict validation individually AND when mutated simultaneously.
+    single_muts = (
+        (
+            "builds/stringman/ORDER_SCHEDULE.md",
+            "| Wave 0 | SM-01, SM-02, SM-06, SM-07, SM-09, SM-10, SM-11, SM-14 | $411.66 |",
+            "| Wave 0 | SM-01, SM-02, SM-06, SM-07, SM-09, SM-10, SM-11, SM-14 | $499.66 |",
+        ),
+        (
+            "builds/stringman/ORDER_SCHEDULE.md",
+            "| Wave 1 | SM-03, SM-04, SM-05, SM-08, SM-12, SM-13 | $219.39 |",
+            "| Wave 1 | SM-03, SM-04, SM-05, SM-08, SM-12, SM-13 | $119.39 |",
+        ),
+        (
+            "builds/stringman/STRINGMAN-BUILD.md",
+            "Rejected: $333.95 more than self-sourcing at repo BOM prices",
+            "Rejected: $3.95 more than self-sourcing at repo BOM prices",
+        ),
+        (
+            "builds/stringman/STRINGMAN-BUILD.md",
+            "| SM-09 to SM-14 | $58.25 |",
+            "| SM-09 to SM-14 | $68.25 |",
+        ),
+        (
+            "builds/stringman/STRINGMAN-BUILD.md",
+            "replace the $58.25 allocation",
+            "replace the $68.25 allocation",
+        ),
+        ("builds/rocky-desk/ROCKY-BUILD.md", "$11.98 |", "$41.98 |"),
+        ("builds/rocky-desk/ROCKY-BUILD.md", "$13.99 |", "$23.99 |"),
+        ("builds/rocky-desk/ROCKY-BUILD.md", "$16.98 |", "$26.98 |"),
+        ("builds/xlerobot/XLEROBOT-BUILD.md", "(saves $127.50: skips XLE-06 & 10B)", "(saves $27.50: skips XLE-06 & 10B)"),
+        ("builds/xlerobot/XLEROBOT-BUILD.md", "(`+$127.50`: `XLE-06` + `XLE-10B`)", "(`+$27.50`: `XLE-06` + `XLE-10B`)"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "= $16.54`", "= $61.54`"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "= $6.96`", "= $16.96`"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "(`+$20.60` standalone = `$192.42`)", "(`+$2.60` standalone = `$192.42`)"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "not in `$317.36` PSU+board tally", "not in `$318.36` PSU+board tally"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "saving `$13.89`", "saving `$23.89`"),
+        ("builds/amazinghand/BUILD_GUIDE.md", "dedicated 5 V / 5 A PSU, +$20.60)", "dedicated 5 V / 5 A PSU, +$2.60)"),
+        ("builds/so-101/SO101-BUILD.md", "`+$10.00` = `+$20.60`", "`+$10.00` = `+$2.60`"),
+        ("builds/so-101/PRINTING.md", "Buy 2× 1 kg PLA+ spools up front (+$15)", "Buy 2× 1 kg PLA+ spools up front (+$19)"),
+        ("builds/hexapods/HEXAPOD-GUIDE.md", "| actuators | 3 | $153.98 |", "| actuators | 3 | $154.98 |"),
+        ("builds/hexapods/HEXAPOD-GUIDE.md", "| power | 6 | $150.93 |", "| power | 6 | $151.93 |"),
+        ("ROADMAP.md", "Self-sourcing costs $89.18 more", "Self-sourcing costs $9.18 more"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", "`$133.49` parts basis)", "`$313.49` parts basis)"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", "`$133.49` parts basis;", "`$313.49` parts basis;"),
+        ("study/ARCHITECTURES_AND_LIGHTWEIGHTING.md", "vs `$348.18` US-retail", "vs `$384.18` US-retail"),
+        ("study/ARCHITECTURES_AND_LIGHTWEIGHTING.md", "(`$348.18` all-in)", "(`$384.18` all-in)"),
+        ("study/ARCHITECTURES_AND_LIGHTWEIGHTING.md", "(`$348.18` US retail", "(`$384.18` US retail"),
+    )
+    for rel_file, old_str, new_str in single_muts:
+        target = clone / rel_file
+        orig = target.read_text(encoding="utf-8")
+        assert old_str in orig, (rel_file, old_str)
+        try:
+            target.write_text(orig.replace(old_str, new_str, 1), encoding="utf-8")
+            rep = vr.validate(clone, strict=True)
+            assert not rep.ok, (rel_file, old_str, new_str)
+            assert any(
+                i.check == "sync" and i.path == rel_file and i.level == "error" for i in rep.issues
+            ), (rel_file, old_str, rep.issues)
+        finally:
+            target.write_text(orig, encoding="utf-8")
+
+    # Combined 10-doc simultaneous mutant (OPUS-R16-3): must report >= 10 sync errors.
+    combo_originals: dict[Path, str] = {}
+    combo_edits = (
+        ("builds/stringman/ORDER_SCHEDULE.md", "| Wave 0 | SM-01, SM-02, SM-06, SM-07, SM-09, SM-10, SM-11, SM-14 | $411.66 |", "| Wave 0 | SM-01, SM-02, SM-06, SM-07, SM-09, SM-10, SM-11, SM-14 | $499.66 |"),
+        ("builds/stringman/ORDER_SCHEDULE.md", "| Wave 1 | SM-03, SM-04, SM-05, SM-08, SM-12, SM-13 | $219.39 |", "| Wave 1 | SM-03, SM-04, SM-05, SM-08, SM-12, SM-13 | $119.39 |"),
+        ("builds/stringman/STRINGMAN-BUILD.md", "Rejected: $333.95 more", "Rejected: $3.95 more"),
+        ("builds/rocky-desk/ROCKY-BUILD.md", "$11.98 |", "$41.98 |"),
+        ("builds/xlerobot/XLEROBOT-BUILD.md", "saves $127.50:", "saves $27.50:"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "= $16.54`", "= $61.54`"),
+        ("builds/amazinghand/BUILD_GUIDE.md", "PSU, +$20.60)", "PSU, +$2.60)"),
+        ("ROADMAP.md", "costs $89.18 more", "costs $9.18 more"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", "`$133.49` parts basis)", "`$313.49` parts basis)"),
+        ("study/ARCHITECTURES_AND_LIGHTWEIGHTING.md", "vs `$348.18` US-retail", "vs `$384.18` US-retail"),
+    )
+    try:
+        for rel_file, old_str, new_str in combo_edits:
+            p = clone / rel_file
+            if p not in combo_originals:
+                combo_originals[p] = p.read_text(encoding="utf-8")
+            p.write_text(p.read_text(encoding="utf-8").replace(old_str, new_str, 1), encoding="utf-8")
+        rep_combo = vr.validate(clone, strict=True)
+        sync_errs = [i for i in rep_combo.errors if i.check == "sync"]
+        assert len(sync_errs) >= 10, sync_errs
+    finally:
+        for p, orig_txt in combo_originals.items():
+            p.write_text(orig_txt, encoding="utf-8")
+
+    # OPUS-R16-4 mutant kills: T2 (min_matches), T3 (Layer 2 bold), T4 (Layer 2 plain total line),
+    # PLUS CARBON-R16-4 /mo-line and top-level/study Layer 2 prose drift.
+    sm_path = clone / "builds/stringman/STRINGMAN-BUILD.md"
+    orig_sm = sm_path.read_text(encoding="utf-8")
+    try:
+        sm_path.write_text(
+            orig_sm.replace("outside the $631.05 repo BOM", "outside the $640.00 BOM", 1),
+            encoding="utf-8",
+        )
+        rep_t2 = vr.validate(clone, strict=True)
+        assert any("found 2, expected >= 3" in i.message for i in rep_t2.errors), rep_t2.errors
+    finally:
+        sm_path.write_text(orig_sm, encoding="utf-8")
+
+    for rel_file, appended in (
+        ("builds/rocky-desk/ROCKY-BUILD.md", "\nGrand total with spares: **$999.99**\n"),
+        ("builds/rocky-desk/ROCKY-BUILD.md", "\nGrand total with spares: $999.99\n"),
+        ("builds/rocky-desk/ROCKY-BUILD.md", "\nAll-in Rocky build total is **$999.99** (+$2.25/mo API).\n"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", "\nSummary: SO-101 all-in total is **$999.99**.\n"),
+        ("ROADMAP.md", "\nSummary: SO-101 all-in total is **$999.99**.\n"),
+    ):
+        p = clone / rel_file
+        orig = p.read_text(encoding="utf-8")
+        try:
+            p.write_text(orig + appended, encoding="utf-8")
+            rep_l2 = vr.validate(clone, strict=True)
+            assert any(
+                i.check == "sync" and i.path == rel_file and "unreconciled" in i.message
+                for i in rep_l2.errors
+            ), (rel_file, appended, rep_l2.errors)
+        finally:
+            p.write_text(orig, encoding="utf-8")
+
+    # NEON-R16-6: live dynamic BOM price update (SO101-PWR-01 $10.00 -> $12.00) with synced docs
+    # MUST pass validate_repo --strict with zero hardcoded +$30.60 / +$20.60 failures.
+    psu_clone = _copy_writable(ROOT, tmp_path / "r17_psu_reprice_clone")
+    so_bom = psu_clone / "builds/so-101/bom.csv"
+    so_bom.write_text(
+        so_bom.read_text(encoding="utf-8").replace(",2,10.00,20.00,", ",2,12.00,24.00,", 1),
+        encoding="utf-8",
+    )
+    for rel_file, pairs in (
+        (
+            "builds/so-101/SO101-BUILD.md",
+            (
+                ("`+$10.00` = `+$20.60`", "`+$12.00` = `+$22.60`"),
+                ("`power` ($20.00)", "`power` ($24.00)"),
+                ("**$303.18**", "**$307.18**"),
+                ("**$348.18**", "**$352.18**"),
+                ("($348.18 US Retail", "($352.18 US Retail"),
+            ),
+        ),
+        (
+            "builds/amazinghand/AMAZINGHAND-BOM.md",
+            (
+                ("+$30.60", "+$34.60"),
+                ("$317.36", "$321.36"),
+                ("+$20.60", "+$22.60"),
+                ("$307.36", "$309.36"),
+                ("$192.42", "$194.42"),
+                ("+$20.00", "+$24.00"),
+                ("$20.00", "$24.00"),
+                ("$10.00", "$12.00"),
+            ),
+        ),
+        (
+            "builds/amazinghand/BUILD_GUIDE.md",
+            (
+                ("+$30.60", "+$34.60"),
+                ("$317.36", "$321.36"),
+                ("+$20.60", "+$22.60"),
+                ("$307.36", "$309.36"),
+                ("$192.42", "$194.42"),
+                ("$10.00", "$12.00"),
+            ),
+        ),
+        (
+            "builds/xlerobot/XLEROBOT-BUILD.md",
+            (
+                ("$348.18", "$352.18"),
+                ("$889.23", "$893.23"),
+                ("$761.73", "$765.73"),
+            ),
+        ),
+        ("builds/rocky-desk/ROCKY-BUILD.md", (("$348.18", "$352.18"),)),
+        ("ROADMAP.md", (("$89.18", "$93.18"), ("$348.18", "$352.18"))),
+        (
+            "study/TOTAL_KINEMATICS_PORTFOLIO.md",
+            (
+                ("$303.18", "$307.18"),
+                ("$348.18", "$352.18"),
+                ("$317.36", "$321.36"),
+                ("$307.36", "$309.36"),
+            ),
+        ),
+        ("study/ARCHITECTURES_AND_LIGHTWEIGHTING.md", (("$348.18", "$352.18"),)),
+    ):
+        p = psu_clone / rel_file
+        txt = p.read_text(encoding="utf-8")
+        for a, b in pairs:
+            txt = txt.replace(a, b)
+        p.write_text(txt, encoding="utf-8")
+    assert sync_docs.main(["--root", str(psu_clone)]) == 0
+    rep_psu = vr.validate(psu_clone, strict=True)
+    assert rep_psu.ok, rep_psu.render()
 

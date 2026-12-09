@@ -2597,11 +2597,147 @@ def test_r15_preflight_decimal_ties_frozen_reports_hull_collinearity_and_real_sc
     assert none_margins > 0
 
 
+def test_r17_uniform_numbers_real_overflow_safety_and_require_finite_pin() -> None:
+    import numbers
 
+    class _CustomReal(numbers.Real):
+        def __init__(self, v: float) -> None:
+            self._v = float(v)
 
+        def __float__(self) -> float:
+            return self._v
 
+        def __trunc__(self) -> int:
+            return int(self._v)
 
+        def __floor__(self) -> int:
+            return math.floor(self._v)
 
+        def __ceil__(self) -> int:
+            return math.ceil(self._v)
 
+        def __round__(self, ndigits: int | None = None) -> Any:
+            return round(self._v, ndigits)
 
+        def __add__(self, o: Any) -> Any:
+            return self._v + float(o)
+
+        def __radd__(self, o: Any) -> Any:
+            return float(o) + self._v
+
+        def __neg__(self) -> Any:
+            return -self._v
+
+        def __pos__(self) -> Any:
+            return +self._v
+
+        def __mul__(self, o: Any) -> Any:
+            return self._v * float(o)
+
+        def __rmul__(self, o: Any) -> Any:
+            return float(o) * self._v
+
+        def __truediv__(self, o: Any) -> Any:
+            return self._v / float(o)
+
+        def __rtruediv__(self, o: Any) -> Any:
+            return float(o) / self._v
+
+        def __floordiv__(self, o: Any) -> Any:
+            return self._v // float(o)
+
+        def __rfloordiv__(self, o: Any) -> Any:
+            return float(o) // self._v
+
+        def __mod__(self, o: Any) -> Any:
+            return self._v % float(o)
+
+        def __rmod__(self, o: Any) -> Any:
+            return float(o) % self._v
+
+        def __pow__(self, o: Any) -> Any:
+            return self._v ** float(o)
+
+        def __rpow__(self, o: Any) -> Any:
+            return float(o) ** self._v
+
+        def __abs__(self) -> Any:
+            return abs(self._v)
+
+        def __eq__(self, o: object) -> bool:
+            return self._v == o
+
+        def __lt__(self, o: Any) -> bool:
+            return self._v < float(o)
+
+        def __le__(self, o: Any) -> bool:
+            return self._v <= float(o)
+
+    class _OverflowReal(_CustomReal):
+        def __init__(self, *, negative: bool = False) -> None:
+            self._neg = negative
+
+        def __float__(self) -> float:
+            raise OverflowError("int too large to convert to float")
+
+        def __lt__(self, o: Any) -> bool:
+            return self._neg
+
+    hp = hs.default_hexapod()
+    leg_lf = hp.legs[0]
+    neutral_lf = hp.neutral_foot(leg_lf)
+    b2l_ref = hs.body_to_leg(leg_lf, neutral_lf)
+
+    # OPUS-R16-4 H5 mutant kill: exercise _require_finite's numbers.Real branch directly via
+    # _CustomReal (and np.float32 when numpy is installed) through body_to_leg.
+    b2l_real = hs.body_to_leg(leg_lf, tuple(_CustomReal(v) for v in neutral_lf))  # type: ignore[arg-type]
+    assert b2l_real.x == pytest.approx(b2l_ref.x, abs=1e-9)
+    assert b2l_real.y == pytest.approx(b2l_ref.y, abs=1e-9)
+    assert b2l_real.z == pytest.approx(b2l_ref.z, abs=1e-9)
+    assert hs._require_finite("x", _CustomReal(12.5)) == 12.5
+    with pytest.raises(ValueError, match="overflows IEEE-754 float"):
+        hs._require_finite("x", _OverflowReal())
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except ImportError:
+        np = None
+    if np is not None:
+        b2l_f32 = hs.body_to_leg(
+            leg_lf,
+            (np.float32(neutral_lf.x), np.float32(neutral_lf.y), np.float32(neutral_lf.z)),
+        )
+        assert b2l_f32.x == pytest.approx(b2l_ref.x, abs=1e-3)
+
+    # NEON-R16-7, CARBON-R16-6, OPUS-R16-2: uniform Fraction / numbers.Real / OverflowError safety.
+    rep = hs.simulate_gait(hp, "tripod", steps=4, stride_mm=Fraction(60, 1))
+    assert rep.stability_ok(Fraction(10, 1)) == rep.stability_ok(10.0)
+    assert rep.stability_ok(_CustomReal(10.0)) == rep.stability_ok(10.0)
+    assert rep.passed(Fraction(10, 1)) == rep.passed(10.0)
+    assert rep.passed(_CustomReal(10.0)) == rep.passed(10.0)
+    assert rep.stability_ok(_OverflowReal()) is False
+    assert rep.passed(_OverflowReal()) is False
+    for margin_arg in (Fraction(10, 1), _CustomReal(10.0), _OverflowReal()):
+        payload = rep.to_dict(margin_arg)  # type: ignore[arg-type]
+        json.dumps(payload, allow_nan=False)
+    with pytest.raises(TypeError, match="required_margin_mm"):
+        rep.stability_ok(True)
+
+    gait_real = hs.Gait("custom", _CustomReal(0.5), dict.fromkeys(hs.LEG_ORDER, Fraction(0)), "real")  # type: ignore[arg-type]
+    assert gait_real.duty_factor == 0.5
+    assert hs.leg_phase(hs.GAITS["tripod"], "LF", _CustomReal(0.25)) == hs.leg_phase(  # type: ignore[arg-type]
+        hs.GAITS["tripod"], "LF", 0.25
+    )
+    assert hs.foot_targets(hp, hs.GAITS["tripod"], _CustomReal(0.25)) == hs.foot_targets(  # type: ignore[arg-type]
+        hp, hs.GAITS["tripod"], 0.25
+    )
+    with pytest.raises(ValueError, match="overflows IEEE-754 float"):
+        hs.Gait("bad", _OverflowReal(), dict.fromkeys(hs.LEG_ORDER, Fraction(0)), "overflow")  # type: ignore[arg-type]
+
+    assert hs._to_float_or_inf(_OverflowReal(negative=False)) == math.inf
+    assert hs._to_float_or_inf(_OverflowReal(negative=True)) == -math.inf
+    with pytest.raises(hs.UnreachableError):
+        hs.inverse_kinematics(leg_lf, (_OverflowReal(), 0.0, 0.0))  # type: ignore[arg-type]
+    assert hs.is_reachable(leg_lf, (_OverflowReal(), 0.0, 0.0)) is False  # type: ignore[arg-type]
+    assert math.isnan(hs.stability_margin([(_OverflowReal(), 0.0), (4.0, 0.0), (0.0, 4.0)]))  # type: ignore[list-item]
+    assert math.isnan(hs.stability_margin([(0.0, 0.0), (4.0, 0.0), (0.0, 4.0)], (_OverflowReal(), 0.0)))  # type: ignore[arg-type]
 

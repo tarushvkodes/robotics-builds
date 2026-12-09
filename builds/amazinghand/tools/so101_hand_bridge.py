@@ -242,6 +242,44 @@ class _FrozenMapping(Mapping[Any, Any]):
         )
 
 
+class _BusRegistryView(Mapping[str, Any]):
+    """Read-only, explicitly unhashable view over mutable SCSBusAdapter instances."""
+
+    __slots__ = ("_data",)
+    __hash__ = None  # type: ignore[assignment]
+
+    def __init__(self, buses: Mapping[str, Any]) -> None:
+        object.__setattr__(self, "_data", MappingProxyType(dict(buses)))
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[key]
+
+    def __iter__(self) -> Any:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._data
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _BusRegistryView):
+            return self._data == other._data
+        if isinstance(other, Mapping):
+            return dict(self._data) == dict(other)
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"_BusRegistryView({dict(self._data)!r})"
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("_BusRegistryView is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("_BusRegistryView is immutable")
+
+
 def _require_finite_float(
     name: str,
     value: object,
@@ -895,6 +933,17 @@ def validate_bus_topology(
                     f"control requires a {psu_remediation}."
                 )
 
+    for eff_bus, owners in bus_id_owners.items():
+        if len(owners) > 8 and eff_bus not in warned_buses:
+            rated_a = len(owners) * 0.4
+            warnings.append(
+                f"Power budget warning on bus '{eff_bus}': {len(owners)}x SCS0009 servos "
+                f"(~{rated_a:.1f} A rated draw) exceed a single 5 V / 5 A PSU (PSU-5V-5A-5521, "
+                "4.0 A 80% continuous budget). Use 2x dedicated 5 V / 5 A PSUs (one per hand "
+                "on separate split V+ rails with shared common GND — never tied in parallel / "
+                "no back-feed) or a regulated 5 V / 10 A+ rail with bench-verified board input current."
+            )
+
     return BusValidationReport(
         valid=True,
         allocations=allocations,
@@ -1280,7 +1329,7 @@ class SO101HandBridge:
                 hand_buses[hand.side] = bus
 
         self.hands: dict[HandSide, HandConfig] = {h.side: h for h in hand_list}
-        self.buses: Mapping[str, SCSBusAdapter] = _FrozenMapping(bound_buses)
+        self.buses: Mapping[str, SCSBusAdapter] = _BusRegistryView(bound_buses)
         self._hand_buses: dict[HandSide, SCSBusAdapter] = hand_buses
         self.bus: SCSBusAdapter | None = (
             next(iter(bound_buses.values())) if len(bound_buses) == 1 else None
@@ -1294,6 +1343,20 @@ class SO101HandBridge:
                 f"(configured: {sorted(self.report.allocations)})."
             )
         return self.report.allocations[hand_side]
+
+    def _validated_hand_bus(self, hand_side: HandSide) -> SCSBusAdapter:
+        """Re-validate adapter and hand rail voltage invariants at every runtime bus I/O."""
+        adapter = self._hand_buses[hand_side]
+        hand = self.hands[hand_side]
+        bus_v = validate_supply_voltage(adapter.supply_voltage_v)
+        hand_v = validate_supply_voltage(hand.supply_voltage_v)
+        if not math.isclose(hand_v, bus_v, abs_tol=1e-6):
+            raise RailVoltageError(
+                f"Supply voltage mismatch for '{hand_side}' hand: HandConfig specifies "
+                f"{_format_voltage_precise(hand_v)} V, but attached bus "
+                f"supplies {_format_voltage_precise(bus_v)} V."
+            )
+        return adapter
 
     def command_finger_targets(
         self,
@@ -1346,7 +1409,8 @@ class SO101HandBridge:
             servo_ticks[id_a] = tick_a
             servo_ticks[id_b] = tick_b
 
-        packets = self._hand_buses[hand_side].write_goal_positions(
+        adapter = self._validated_hand_bus(hand_side)
+        packets = adapter.write_goal_positions(
             servo_ticks, time_ms=time_ms, speed=speed
         )
         return BridgeCommandResult(
@@ -1429,7 +1493,8 @@ class SO101HandBridge:
         """Read current servo ticks from the bus and reconstruct 2-DOF finger poses via FK."""
         alloc = self._require_hand(hand_side)
         servo_ids = [sid for pair in alloc.values() for sid in pair]
-        present = self._hand_buses[hand_side].read_present_positions(servo_ids)
+        adapter = self._validated_hand_bus(hand_side)
+        present = adapter.read_present_positions(servo_ids)
         poses: dict[FingerName, FingerPose] = {}
         for finger, (id_a, id_b) in alloc.items():
             deg_a = scs_ticks_to_deg(present[id_a])

@@ -808,6 +808,12 @@ def _to_float_or_inf(value: Any, *, name: str = "value") -> float:
             fval = float(value)
         except (TypeError, ValueError) as exc:
             raise TypeError(f"{name} must be a number, got {_safe_repr(value)}") from exc
+        except OverflowError:
+            try:
+                is_neg = bool(value < 0)
+            except Exception:  # noqa: BLE001
+                is_neg = False
+            return -math.inf if is_neg else math.inf
         if type(fval) is not float:
             raise TypeError(f"{name} must be a number, got {_safe_repr(value)}")
         return fval
@@ -1015,7 +1021,7 @@ def ground_workspace(
 
 
 def _require_gait_fraction(name: str, value: Any) -> Fraction:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or type(value).__name__ == "bool_":
         raise TypeError(f"{name} must be a finite number or Fraction, got {_safe_repr(value)}")
     if isinstance(value, Fraction):
         return Fraction(value.numerator, value.denominator)
@@ -1026,6 +1032,27 @@ def _require_gait_fraction(name: str, value: Any) -> Fraction:
             raise TypeError(
                 f"{name} must be a finite number or Fraction, got {_safe_repr(value)}"
             ) from exc
+    if isinstance(value, numbers.Integral):
+        try:
+            ival = operator.index(value)
+        except TypeError as exc:
+            raise TypeError(
+                f"{name} must be a finite number or Fraction, got {_safe_repr(value)}"
+            ) from exc
+        if type(ival) is not int:
+            raise TypeError(f"{name} must be a finite number or Fraction, got {_safe_repr(value)}")
+        return Fraction(ival)
+    if isinstance(value, numbers.Rational):
+        try:
+            num = operator.index(value.numerator)
+            den = operator.index(value.denominator)
+        except (AttributeError, TypeError) as exc:
+            raise TypeError(
+                f"{name} must be a finite number or Fraction, got {_safe_repr(value)}"
+            ) from exc
+        if type(num) is not int or type(den) is not int or den == 0:
+            raise TypeError(f"{name} must be a finite number or Fraction, got {_safe_repr(value)}")
+        return Fraction(num, den)
     if isinstance(value, float):
         try:
             fval = float.__float__(value)
@@ -1033,13 +1060,25 @@ def _require_gait_fraction(name: str, value: Any) -> Fraction:
             raise TypeError(
                 f"{name} must be a finite number or Fraction, got {_safe_repr(value)}"
             ) from exc
-        if not math.isfinite(fval):
-            raise ValueError(f"{name} must be finite, got {_safe_repr(value)}")
-        # Recover exact small-denominator rationals (e.g. 2/3, 1/3, 0.7, 0.3) ONLY when
-        # their float64 rounding is bit-for-bit identical to fval; otherwise keep exact Fraction(fval).
-        cand = Fraction(fval).limit_denominator(1_000_000_000)
-        return cand if float(cand) == fval else Fraction(fval)
-    raise TypeError(f"{name} must be a finite number or Fraction, got {_safe_repr(value)}")
+    elif isinstance(value, numbers.Real):
+        try:
+            fval = float(value)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(
+                f"{name} must be a finite number or Fraction, got {_safe_repr(value)}"
+            ) from exc
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows IEEE-754 float: {_safe_repr(value)}") from exc
+        if type(fval) is not float:
+            raise TypeError(f"{name} must be a finite number or Fraction, got {_safe_repr(value)}")
+    else:
+        raise TypeError(f"{name} must be a finite number or Fraction, got {_safe_repr(value)}")
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {_safe_repr(value)}")
+    # Recover exact small-denominator rationals (e.g. 2/3, 1/3, 0.7, 0.3) ONLY when
+    # their float64 rounding is bit-for-bit identical to fval; otherwise keep exact Fraction(fval).
+    cand = Fraction(fval).limit_denominator(1_000_000_000)
+    return cand if float(cand) == fval else Fraction(fval)
 
 
 class _FrozenMapping(Mapping[Any, Any]):
@@ -1998,16 +2037,7 @@ class GaitReport:
         return {joint: (lo[joint], hi[joint]) for joint in JOINTS}
 
     def stability_ok(self, required_margin_mm: float = 0.0) -> bool:
-        if isinstance(required_margin_mm, bool) or not isinstance(
-            required_margin_mm, (int, float)
-        ):
-            raise TypeError(
-                f"required_margin_mm must be a number, got {_safe_repr(required_margin_mm)}"
-            )
-        try:
-            req = float(required_margin_mm)
-        except OverflowError:
-            return False
+        req = _to_float_or_inf(required_margin_mm, name="required_margin_mm")
         return (
             math.isfinite(self.min_margin_mm)
             and math.isfinite(req)
@@ -2019,6 +2049,7 @@ class GaitReport:
         return self.stability_ok(required_margin_mm) and self.torque_status() not in ("FAIL", "n/a")
 
     def to_dict(self, required_margin_mm: float = 0.0) -> dict[str, Any]:
+        req = _to_float_or_inf(required_margin_mm, name="required_margin_mm")
         best = self.min_sample
         femur = self.peak_torque("femur")
         tibia = self.peak_torque("tibia")
@@ -2044,8 +2075,8 @@ class GaitReport:
             "min_margin_phase": best.phase,
             "min_margin_contacts": list(best.contacts),
             "mean_margin_mm": _finite_or_none(self.mean_margin_mm),
-            "required_margin_mm": _finite_or_none(required_margin_mm),
-            "stability_ok": self.stability_ok(required_margin_mm),
+            "required_margin_mm": _finite_or_none(req),
+            "stability_ok": self.stability_ok(req),
             "peak_femur_torque_nm": _finite_or_none(femur[0]),
             "peak_femur_torque_where": femur[1],
             "peak_femur_stall_fraction": _finite_or_none(femur[2]),
@@ -2053,7 +2084,7 @@ class GaitReport:
             "peak_tibia_torque_where": tibia[1],
             "peak_tibia_stall_fraction": _finite_or_none(tibia[2]),
             "torque_status": self.torque_status(),
-            "passed": self.passed(required_margin_mm),
+            "passed": self.passed(req),
             "samples": [
                 {
                     "phase": s.phase,

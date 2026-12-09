@@ -246,7 +246,7 @@ def test_dual_hand_id_allocation_and_collision_rejection() -> None:
     assert right_ids == {"index": (1, 2), "middle": (3, 4), "ring": (5, 6), "thumb": (7, 8)}
     assert left_ids == {"index": (9, 10), "middle": (11, 12), "ring": (13, 14), "thumb": (15, 16)}
 
-    # Valid dual-hand on one SCS bus
+    # Valid dual-hand on one SCS bus emits the non-blocking 16-servo ~6.4 A split-V+ PSU warning
     report = validate_bus_topology(
         [
             HandConfig(side="right", start_id=DEFAULT_RIGHT_START_ID),
@@ -255,7 +255,14 @@ def test_dual_hand_id_allocation_and_collision_rejection() -> None:
     )
     assert report.valid is True
     assert report.servo_count == 16
-    assert report.warnings == ()
+    assert len(report.warnings) == 1
+    assert "6.4 A" in report.warnings[0] and "split V+" in report.warnings[0]
+
+    # Single-hand (8x SCS0009) on one dedicated bus stays within 5 V / 5 A budget with no warnings
+    single_report = validate_bus_topology([HandConfig(side="right", start_id=DEFAULT_RIGHT_START_ID)])
+    assert single_report.valid is True
+    assert single_report.servo_count == 8
+    assert single_report.warnings == ()
 
     # Dual-hand collision on same bus must fail
     with pytest.raises(BusCollisionError, match="ID 1"):
@@ -1606,6 +1613,23 @@ def test_r16_multibus_isolation_hashable_frozen_to_dict_hybrid_psu_and_dual_psu_
     assert bridge.buses["/dev/tty.usbmodem_right"] is bus_right
     assert bridge.buses["/dev/tty.usbmodem_left"] is bus_left
 
+    # OPUS-R16-4 A7 mutant kill: verify exact per-bus read routing (not merely left != right,
+    # which passes even when left reads hit bus_right because left FK mirrors right FK).
+    read_log: list[str] = []
+    orig_read_right = bus_right.read_present_positions
+    orig_read_left = bus_left.read_present_positions
+
+    def _spy_right(ids: list[int]) -> dict[int, int]:
+        read_log.append("right")
+        return orig_read_right(ids)
+
+    def _spy_left(ids: list[int]) -> dict[int, int]:
+        read_log.append("left")
+        return orig_read_left(ids)
+
+    bus_right.read_present_positions = _spy_right  # type: ignore[method-assign]
+    bus_left.read_present_positions = _spy_left  # type: ignore[method-assign]
+
     bridge.command_preset("pinch", hand_side="right")
     right_before = bridge.read_hand_state(hand_side="right")["index"]
     bridge.command_preset("power_grasp", hand_side="left")
@@ -1613,6 +1637,11 @@ def test_r16_multibus_isolation_hashable_frozen_to_dict_hybrid_psu_and_dual_psu_
     left_after = bridge.read_hand_state(hand_side="left")["index"]
     assert right_before == right_after
     assert left_after != right_after
+    assert right_after.flex_deg == pytest.approx(58.0, abs=0.5)
+    assert right_after.abd_deg == pytest.approx(-10.0, abs=0.5)
+    assert left_after.flex_deg == pytest.approx(78.0, abs=0.5)
+    assert left_after.abd_deg == pytest.approx(-3.0, abs=0.5)
+    assert read_log == ["right", "right", "left"]
 
     # CARBON-R15-5: hybrid topology (1 hand on arm_bus_name, 1 hand on dedicated bus) quotes
     # 1-PSU remediation (+$20.60), NOT 2-PSU (+$30.60 / $317.36).
@@ -1670,9 +1699,71 @@ def test_r16_multibus_isolation_hashable_frozen_to_dict_hybrid_psu_and_dual_psu_
     assert "mermaid" in guide_md
 
 
+def test_r17_runtime_voltage_guard_unhashable_bus_registry_and_16_servo_warning() -> None:
+    from collections.abc import Hashable, Mapping
 
+    # NEON-R16-5 & CARBON-R16-5: post-init voltage mutation on custom SCSBusAdapter AND
+    # SimulatedSCSBus fails closed on BOTH write and read before touching the bus.
+    class _CustomBus:
+        def __init__(self, v: float = 5.0) -> None:
+            self.supply_voltage_v = v
+            self.writes = 0
+            self.reads = 0
 
+        def write_goal_positions(
+            self,
+            targets: Mapping[int, int],
+            *,
+            time_ms: int = 0,
+            speed: int = 0,
+        ) -> dict[int, bytes]:
+            self.writes += 1
+            return {
+                s: encode_scs_write_goal_position(s, t, time_ms=time_ms, speed=speed)
+                for s, t in targets.items()
+            }
 
+        def read_present_positions(self, servo_ids: list[int]) -> dict[int, int]:
+            self.reads += 1
+            return dict.fromkeys(servo_ids, 512)
 
+    custom_bus = _CustomBus(5.0)
+    custom_bridge = SO101HandBridge([HandConfig(side="right", start_id=1)], bus=custom_bus)
+    custom_bus.supply_voltage_v = 12.0
+    with pytest.raises(RailVoltageError):
+        custom_bridge.command_preset("pinch", hand_side="right")
+    with pytest.raises(RailVoltageError):
+        custom_bridge.command_lerobot_gripper(50.0, hand_side="right")
+    with pytest.raises(RailVoltageError):
+        custom_bridge.read_hand_state(hand_side="right")
+    assert custom_bus.writes == 0 and custom_bus.reads == 0
 
+    sim_bus = SimulatedSCSBus(supply_voltage_v=5.0)
+    sim_bridge = SO101HandBridge(
+        [HandConfig(side="right", start_id=1, supply_voltage_v=5.0)], bus=sim_bus
+    )
+    sim_bus.supply_voltage_v = 6.0
+    with pytest.raises(RailVoltageError, match="mismatch"):
+        sim_bridge.command_preset("pinch", hand_side="right")
+    with pytest.raises(RailVoltageError, match="mismatch"):
+        sim_bridge.read_hand_state(hand_side="right")
+    assert len(sim_bus.packet_log) == 0
+
+    # CARBON-R16-5: bridge.buses is a read-only Mapping that truthfully reports not Hashable
+    # across all Python versions (3.11-3.14) while report/result dataclasses remain hashable.
+    assert isinstance(sim_bridge.buses, Mapping)
+    assert not isinstance(sim_bridge.buses, Hashable)
+    with pytest.raises(TypeError):
+        sim_bridge.buses["other"] = sim_bus  # type: ignore[index]
+    with pytest.raises(TypeError):
+        hash(sim_bridge.buses)
+    assert sim_bridge.buses["scs_hand_bus"] is sim_bus
+
+    # CARBON-R16-5: 16-servo single-bus validation surfaces the ~6.4 A split-V+ PSU warning.
+    rep16 = validate_bus_topology(
+        [HandConfig(side="right", start_id=1), HandConfig(side="left", start_id=9)]
+    )
+    assert rep16.valid and rep16.servo_count == 16
+    assert len(rep16.warnings) == 1
+    assert "6.4 A" in rep16.warnings[0] and "split V+" in rep16.warnings[0]
 

@@ -872,12 +872,19 @@ _POST_DIR_ANGLE = (
     r"(?:\s*(?:deg|degs|degree|degrees|times?))?"
 )
 _POST_DIR_TARGET = (
-    r"(?:hand\s+side|side|corner|monitor|monitors|screen|screens|window|door|wall|shelf|desk|floor|ceiling|sky)"
+    r"(?:(?:desk\s+)?(?:monitor|monitors|screen|screens|corner|side|shelf)|"
+    r"hand\s+side|window|door|wall|desk|floor|ceiling|sky)"
 )
+_POST_DIR_DESK_LOCATIVE = r"(?:on|above|over|by|near|beside)\s+(?:the|my|your|our)\s+desk"
 _POST_DIR_PREP_TARGET = (
     r"(?:at|toward|towards|to)\s+(?:the|my|your|our)\s+"
     r"(?:\d+\s+)?(?:(?:left|right|upper|lower|top|bottom)\s+)?"
-    rf"{_POST_DIR_TARGET}"
+    rf"{_POST_DIR_TARGET}(?:\s+{_POST_DIR_DESK_LOCATIVE})?"
+)
+_NON_PRIMARY_DESK_MOD_RE = re.compile(
+    r"\bdesk(?=\s+(?:monitor|monitors|screen|screens|corner|side|shelf)\b)"
+    r"|\b(?:on|above|over|by|near|beside)\s+(?:the|my|your|our)\s+desk\b",
+    re.IGNORECASE,
 )
 _POST_DIR_DEGREE_MOD = r"(?:a\s+(?:bit|little)|slightly)"
 _POST_DIR_HOLD = (
@@ -917,6 +924,18 @@ def _spatial_cue_conflicts(tok_dir: str, cue_group: str) -> bool:
     if cue_group == "desk":
         return tok_dir == "up"
     return cue_group != tok_dir
+
+
+def _has_conflicting_spatial_cue(tok_dir: str, *spans: str) -> bool:
+    """Check spans for any un-negated spatial cue contradicting ``tok_dir``."""
+    for span in spans:
+        cleaned_span = _NON_PRIMARY_DESK_MOD_RE.sub(" ", span)
+        for cue in _SPATIAL_CUE_RE.finditer(cleaned_span):
+            if cue.lastgroup is not None and _spatial_cue_conflicts(tok_dir, cue.lastgroup):
+                return True
+    return False
+
+
 _SELF_CORRECTION_SEP_RE = re.compile(
     r"(?:\s*[\u2013\u2014\u2015]\s*|[,;:]\s*|\s+-\s+|\s+(?=no\b|i\s+mean\b))"
     r"\b(?:no\s*,?\s*wait|no|wait|i\s+mean|actually)\b"
@@ -938,20 +957,23 @@ _BARE_SIGNAL_PREFIX = (
 _BARE_SIGNAL_SUFFIX = rf"(?:\s+(?:please|{_COMMAND_VOCATIVE}))+{_COMMAND_SUFFIX_NORM}"
 
 
+_POST_PREP_TARGET_OPT = rf"(?:\s+{_POST_DIR_PREP_TARGET})?"
+
+
 def _bare_dir_patterns(dir_body: str) -> tuple[str, ...]:
     return (
-        rf"^{_BARE_SIGNAL_PREFIX}{_PRE_ANGLE_DEG_OPT}{dir_body}{_POST_ANGLE_OPT}{_COMMAND_SUFFIX_NORM}$",
-        rf"^{_COMMAND_PREFIX_NORM}{_PRE_ANGLE_DEG_OPT}{dir_body}{_POST_ANGLE_OPT}{_BARE_SIGNAL_SUFFIX}$",
-        rf"^{_COMMAND_PREFIX_NORM}{_PRE_ANGLE_DEG_REQ}{dir_body}{_COMMAND_SUFFIX_NORM}$",
-        rf"^{_COMMAND_PREFIX_NORM}{dir_body}{_POST_ANGLE_REQ}{_COMMAND_SUFFIX_NORM}$",
+        rf"^{_BARE_SIGNAL_PREFIX}{_PRE_ANGLE_DEG_OPT}{dir_body}{_POST_ANGLE_OPT}{_POST_PREP_TARGET_OPT}{_COMMAND_SUFFIX_NORM}$",
+        rf"^{_COMMAND_PREFIX_NORM}{_PRE_ANGLE_DEG_OPT}{dir_body}{_POST_ANGLE_OPT}{_POST_PREP_TARGET_OPT}{_BARE_SIGNAL_SUFFIX}$",
+        rf"^{_COMMAND_PREFIX_NORM}{_PRE_ANGLE_DEG_REQ}{dir_body}{_POST_PREP_TARGET_OPT}{_COMMAND_SUFFIX_NORM}$",
+        rf"^{_COMMAND_PREFIX_NORM}{dir_body}{_POST_ANGLE_REQ}{_POST_PREP_TARGET_OPT}{_COMMAND_SUFFIX_NORM}$",
     )
 
 
-_BARE_DIRECTION_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
-    (Intent.LOOK_LEFT, _bare_dir_patterns(r"left(?:wards?|\s+side)?")),
-    (Intent.LOOK_RIGHT, _bare_dir_patterns(r"right(?:wards?|\s+side)?")),
-    (Intent.LOOK_UP, _bare_dir_patterns(r"up(?:wards?)?")),
-    (Intent.LOOK_DOWN, _bare_dir_patterns(r"down(?:wards?)?")),
+_BARE_DIRECTION_PATTERNS: tuple[tuple[Intent, str, tuple[str, ...]], ...] = (
+    (Intent.LOOK_LEFT, "left", _bare_dir_patterns(r"left(?:wards?|\s+side)?")),
+    (Intent.LOOK_RIGHT, "right", _bare_dir_patterns(r"right(?:wards?|\s+side)?")),
+    (Intent.LOOK_UP, "up", _bare_dir_patterns(r"up(?:wards?)?")),
+    (Intent.LOOK_DOWN, "down", _bare_dir_patterns(r"down(?:wards?)?")),
 )
 
 
@@ -1006,10 +1028,8 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
             # direction (e.g. "look left at the right monitor", "look up at the floor",
             # "look up at the desk", "look left at the top shelf"), while allowing neutral
             # desk horizontal targets ("look left at the desk") and explicit negated contrasts.
-            if tok.lastgroup is not None and any(
-                cue.lastgroup is not None and _spatial_cue_conflicts(tok.lastgroup, cue.lastgroup)
-                for span in (clean_prefix, clean_after)
-                for cue in _SPATIAL_CUE_RE.finditer(span)
+            if tok.lastgroup is not None and _has_conflicting_spatial_cue(
+                tok.lastgroup, clean_prefix, clean_after
             ):
                 continue
             if tok.lastgroup == "left" and verb in _PAN_VERBS:
@@ -1021,10 +1041,12 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
             if tok.lastgroup == "down" and verb in _TILT_VERBS:
                 return Intent.LOOK_DOWN, 1.0
 
-    for intent, patterns in _BARE_DIRECTION_PATTERNS:
+    for intent, tok_dir, patterns in _BARE_DIRECTION_PATTERNS:
         for pattern in patterns:
             m = re.search(pattern, dir_norm)
             if m and not _PRE_TOKEN_CONTRAST_RE.search(dir_norm[: m.start()]):
+                if _has_conflicting_spatial_cue(tok_dir, dir_norm):
+                    continue
                 return intent, 0.9
     return None
 
@@ -1189,12 +1211,20 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
 
 
 def _format_spoken_deg(deg: float) -> str:
-    """Format a signed head angle for spoken_reply without '-0 deg' or dropped fractions."""
+    """Format a signed head angle for spoken_reply without '-0 deg' or misleading '+0 deg'."""
     rounded = _normalize_zero(round(deg, 2))
     if rounded == 0.0:
-        return "+0 deg"
+        return "0 deg"
     formatted = f"{rounded:+.2f}".rstrip("0").rstrip(".")
     return f"{formatted} deg"
+
+
+def _format_ascii_deg(deg: float) -> str:
+    """Format a 0.1-deg head angle for ASCII preview without '-0.0 deg' or signed '+0.0 deg'."""
+    rounded = round(deg, 1) + 0.0
+    if rounded == 0.0:
+        return "0.0 deg"
+    return f"{rounded:+.1f} deg"
 
 
 class RockyBrain:
@@ -1417,7 +1447,8 @@ def render_ascii_face(frame: HeadFrame) -> str:
         brow = " / \\ " if frame.state == EyeState.CURIOUS.value else "     "
 
     pose_row = (
-        f"| [{eye}] [{eye}] |  pan={frame.pan_deg:+.1f} deg  tilt={frame.tilt_deg:+.1f} deg"
+        f"| [{eye}] [{eye}] |  pan={_format_ascii_deg(frame.pan_deg)}"
+        f"  tilt={_format_ascii_deg(frame.tilt_deg)}"
         f"  lids={frame.eyelid_openness:.2f}"
     )
     lines = [

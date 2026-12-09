@@ -1826,7 +1826,7 @@ def test_r15_eu_decimal_angles_and_contradictory_spatial_targets(
         # CARBON-R15-3: fractional & tiny negative angles never emit "-0 deg" in spoken_reply
         ("look left 0,125°", rocky_brain.Intent.LOOK_LEFT, -0.12, 0.0, "(-0.12 deg)"),
         ("look down 0.2 degrees", rocky_brain.Intent.LOOK_DOWN, 0.0, -0.2, "(-0.2 deg)"),
-        ("look left 0,001°", rocky_brain.Intent.LOOK_LEFT, 0.0, 0.0, "(+0 deg)"),
+        ("look left 0,001°", rocky_brain.Intent.LOOK_LEFT, 0.0, 0.0, "(0 deg)"),
         ("look right 0,050°", rocky_brain.Intent.LOOK_RIGHT, 0.05, 0.0, "(+0.05 deg)"),
         ("look up 0,125 degrees", rocky_brain.Intent.LOOK_UP, 0.0, 0.12, "(+0.12 deg)"),
     ],
@@ -1845,9 +1845,55 @@ def test_r16_horizontal_desk_targets_and_spoken_fractional_degrees(
     assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (cmd, frame)
     assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
     assert "-0 deg" not in frame.spoken_reply, (cmd, frame.spoken_reply)
+    assert "+0 deg" not in frame.spoken_reply, (cmd, frame.spoken_reply)
     assert expected_reply_part in frame.spoken_reply, (cmd, frame.spoken_reply)
 
 
+@pytest.mark.parametrize(
+    ("cmd", "expected_intent", "expected_pan", "expected_tilt"),
+    [
+        # CARBON-R16-7: compound desk targets and vocative bare directions with desk targets
+        ("look left at my desk monitor", rocky_brain.Intent.LOOK_LEFT, -45.0, 0.0),
+        ("look right at my desk screen", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
+        ("look up at the monitor on my desk", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("look up at the shelf above my desk", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("Rocky, left at the desk", rocky_brain.Intent.LOOK_LEFT, -45.0, 0.0),
+        ("Rocky, right at my desk monitor", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
+        ("Rocky, up at the monitor on my desk", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        # Contradictions & non-vocative bare phrases stay UNKNOWN
+        ("look up at the desk", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("Rocky, up at the desk", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("Rocky, left at the right monitor", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("look up at the bottom shelf on my desk", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("Right at the desk.", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+    ],
+)
+def test_r17_compound_desk_phrases_and_ascii_zero_normalization(
+    cmd: str,
+    expected_intent: Any,
+    expected_pan: float,
+    expected_tilt: float,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(cmd)
+    assert parsed.intent == expected_intent, (cmd, parsed)
+    frame = rocky_brain.RockyBrain().handle_command(cmd)
+    assert frame.intent == expected_intent.value, (cmd, frame)
+    assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (cmd, frame)
+    assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
 
 
+def test_r17_render_ascii_face_never_prints_negative_zero_and_sub_005_speech() -> None:
+    # NEON-R16-8: tiny negative pan/tilt rounding to 0.0 renders unsigned 0.0 deg (never -0.0 deg)
+    fr_pan = rocky_brain.RockyBrain().handle_command("look left 0.01 degrees")
+    ascii_pan = rocky_brain.render_ascii_face(fr_pan)
+    assert "pan=0.0 deg" in ascii_pan and "-0.0 deg" not in ascii_pan, ascii_pan
+
+    fr_tilt = rocky_brain.RockyBrain().handle_command("look down 0.01 degrees")
+    ascii_tilt = rocky_brain.render_ascii_face(fr_tilt)
+    assert "tilt=0.0 deg" in ascii_tilt and "-0.0 deg" not in ascii_tilt, ascii_tilt
+
+    # CARBON-R16-7: sub-0.005 deg moves speak "(0 deg)", never "(-0 deg)" or "(+0 deg)"
+    fr_tiny = rocky_brain.RockyBrain().handle_command("look left 0.004 degrees")
+    assert fr_tiny.spoken_reply == "Looking left (0 deg).", fr_tiny.spoken_reply
+    assert "-0 deg" not in fr_tiny.spoken_reply and "+0 deg" not in fr_tiny.spoken_reply
 
