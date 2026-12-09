@@ -1238,6 +1238,19 @@ class Validator:
             if stringman is not None and stringman.info is not None
             else Decimal("965.00")
         )
+        sm_diy_ref = (
+            next(
+                (
+                    d
+                    for lbl, raw in stringman.info.compare
+                    if "diy" in lbl.lower() and (d := bs.parse_decimal(raw)) is not None
+                ),
+                Decimal("655.00"),
+            )
+            if stringman is not None and stringman.info is not None
+            else Decimal("655.00")
+        )
+        sm_upstream_ref = Decimal("634.05")
         sm_vs_assembled_delta = (
             sm_assembled_ref - stringman.total if stringman is not None else None
         )
@@ -1291,7 +1304,14 @@ class Validator:
             if amazinghand is not None and amazinghand.info is not None
             else Decimal("99.00")
         )
+        ah_servos_usd: Decimal | None = None
         if amazinghand is not None:
+            ah_servo_row = _row_by_id(amazinghand, "ah-servo-scs0009")
+            ah_servos_usd = (
+                ah_servo_row.line_usd
+                if ah_servo_row is not None
+                else sum((r.line_usd for r in amazinghand.rows if r.category == "actuators"), bs.ZERO)
+            )
             ah_fil = sum((r.line_usd for r in amazinghand.rows if r.category == "filament"), bs.ZERO)
             ah_pla_row = _row_by_id(amazinghand, "ah-filament-pla")
             ah_tpe_row = _row_by_id(amazinghand, "ah-filament-tpe")
@@ -1363,6 +1383,18 @@ class Validator:
                         bs.ZERO,
                     )
                 )
+        xle_upstream_ref = (
+            next(
+                (
+                    d
+                    for lbl, raw in xlerobot.info.compare
+                    if "upstream" in lbl.lower() and (d := bs.parse_decimal(raw)) is not None
+                ),
+                Decimal("660.00"),
+            )
+            if xlerobot is not None and xlerobot.info is not None
+            else Decimal("660.00")
+        )
         xle_laptop_skip = (
             sum((r.line_usd for r in xlerobot.rows if r.id in {"XLE-06", "XLE-10B"}), bs.ZERO)
             if xlerobot is not None
@@ -1419,7 +1451,7 @@ class Validator:
         # Each anchor specifies (rel_path, regex, expected_per_capture_group, label, min_matches).
         # Every capture group in EVERY match (not just the first match) is checked unconditionally.
         anchors: list[tuple[str, str, tuple[Decimal, ...], str, int]] = []
-        pct_anchors: list[tuple[str, str, Decimal, str, int]] = []
+        pct_anchors: list[tuple[str, str, tuple[Decimal, ...], bool, str, int]] = []
         registered_cost_docs: list[str] = []
 
         def _register_doc(rel: str) -> None:
@@ -1594,15 +1626,41 @@ class Validator:
                         "Stringman repo BOM reference",
                         3,
                     ),
+                    (
+                        rel,
+                        r"vs\s+`\$([0-9,]+\.\d{2})`\s+upstream Neufangled BOM benchmark",
+                        (sm_upstream_ref,),
+                        "Stringman intro upstream Neufangled benchmark",
+                        1,
+                    ),
+                    (
+                        rel,
+                        r"^\|\s*DIY hardware kit\s*\|\s*\$([0-9,]+(?:\.\d{2})?)\s*\|",
+                        (sm_diy_ref,),
+                        "Stringman route table DIY hardware kit benchmark",
+                        1,
+                    ),
+                    (
+                        rel,
+                        r"\$([0-9,]+\.\d{2})\s+repo BOM\s*\(\$([0-9,]+\.\d{2})\s+upstream listed prices\)",
+                        (stringman.total, sm_upstream_ref),
+                        "Stringman route table repo BOM & upstream listed benchmark",
+                        1,
+                    ),
                 )
             )
             if sm_vs_assembled_delta is not None and sm_vs_assembled_delta > bs.ZERO:
                 anchors.append(
                     (
                         rel,
-                        r"Rejected:\s*\$([0-9,]+\.\d{2})\s+more than self-sourcing at repo BOM prices",
-                        (sm_vs_assembled_delta,),
-                        "Stringman assembled vs repo BOM savings delta",
+                        r"^\|\s*Assembled unit\s*\|\s*\$([0-9,]+(?:\.\d{2})?)\b[^\n]*Rejected:\s*\$([0-9,]+\.\d{2})\s+more than self-sourcing at repo BOM prices\s*\(\$([0-9,]+\.\d{2})\s+vs\s+\$([0-9,]+\.\d{2})\s+upstream\)",
+                        (
+                            sm_assembled_ref,
+                            sm_vs_assembled_delta,
+                            sm_assembled_ref - sm_upstream_ref,
+                            sm_upstream_ref,
+                        ),
+                        "Stringman assembled benchmark, savings delta & upstream reference",
                         1,
                     )
                 )
@@ -1769,6 +1827,33 @@ class Validator:
                     ),
                 )
             )
+            if (
+                ah_servos_usd is not None
+                and ah_servos_usd > bs.ZERO
+                and amazinghand.total > bs.ZERO
+                and ah_parts_1h is not None
+                and ah_parts_1h > bs.ZERO
+            ):
+                ah_servo_checkout_pct = (
+                    (ah_servos_usd * Decimal(100)) / amazinghand.total
+                ).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+                ah_servo_parts_pct = (
+                    (ah_servos_usd * Decimal(100)) / ah_parts_1h
+                ).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+                pct_anchors.append(
+                    (
+                        bom_rel,
+                        (
+                            r"\*\*Servos:\*\*\s*`\$[0-9,]+\.\d{2}`\s*"
+                            r"\(`(\d+\.\d)%`\s+of\s+`\$[0-9,]+\.\d{2}`\s+checkout;\s*"
+                            r"`(\d+\.\d)%`\s+of\s+`\$[0-9,]+\.\d{2}`\s+parts basis\)"
+                        ),
+                        (ah_servo_checkout_pct, ah_servo_parts_pct),
+                        False,
+                        "AmazingHand servo share percentages (checkout & parts basis)",
+                        1,
+                    )
+                )
             if pair_total is not None:
                 anchors.extend(
                     (
@@ -2059,6 +2144,13 @@ class Validator:
                 (
                     (
                         rel,
+                        r"\*\*`~\$([0-9,]+(?:\.\d{2})?)`\*\*\s*\(`Vector-Wangel/XLeRobot`\s+headline\s+\"starts from \$([0-9,]+(?:\.\d{2})?)\"\)",
+                        (xle_upstream_ref, xle_upstream_ref),
+                        "XLeRobot upstream Alibaba headline benchmark",
+                        1,
+                    ),
+                    (
+                        rel,
                         r"Phase-2 XLeRobot incremental BOM [^\n]+?:\*\*\s*\*\*`\$([0-9,]+\.\d{2})`\*\*",
                         (xlerobot.total,),
                         "XLeRobot intro incremental BOM total",
@@ -2326,7 +2418,8 @@ class Validator:
                                 r"Self-sourcing costs\s+\$[0-9,]+\.\d{2}\s+more at US-retail BOM prices\s*"
                                 r"\(\$[0-9,]+\.\d{2}\s+vs\s+\$[0-9,]+(?:\.\d{2})?,\s*([+-]\d+\.\d)%\)"
                             ),
-                            expected_wowrobo_pct,
+                            (expected_wowrobo_pct,),
+                            True,
                             "ROADMAP SO-101 WowRobo delta percentage",
                             1,
                         )
@@ -2417,9 +2510,9 @@ class Validator:
                     ),
                     (
                         portfolio_rel,
-                        r"^\|\s*\*\*2\.\s*Stringman\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\*\*`\$([0-9,]+\.\d{2})`\s+repo BOM\*\*",
-                        (stringman.total,),
-                        "Portfolio Stringman repo BOM total",
+                        r"^\|\s*\*\*2\.\s*Stringman\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\*\*`\$([0-9,]+\.\d{2})`\s+repo BOM\*\*\s*\(`\$([0-9,]+\.\d{2})`\s+upstream Neufangled benchmark[^|\n]*vs\s+`\$([0-9,]+(?:\.\d{2})?)`\s+assembled\s*/\s*`\$([0-9,]+(?:\.\d{2})?)`\s+out-of-stock DIY kit",
+                        (stringman.total, sm_upstream_ref, sm_assembled_ref, sm_diy_ref),
+                        "Portfolio Stringman repo BOM, upstream, assembled & DIY kit benchmarks",
                         1,
                     ),
                 )
@@ -2429,9 +2522,9 @@ class Validator:
                 (
                     (
                         portfolio_rel,
-                        r'AH\["AmazingHand \(\$([0-9,]+\.\d{2})\s+DIY',
-                        (amazinghand.total,),
-                        "Portfolio mermaid AmazingHand total",
+                        r'AH\["AmazingHand \(\$([0-9,]+\.\d{2})\s+DIY\s*/\s*\$([0-9,]+(?:\.\d{2})?)\s+Seeed',
+                        (amazinghand.total, ah_seeed_ref),
+                        "Portfolio mermaid AmazingHand DIY & Seeed totals",
                         1,
                     ),
                     (
@@ -2563,32 +2656,40 @@ class Validator:
                             f"{label} states ${raw_amt}, but BOM totals {bs.usd(expected)}",
                         )
 
-        for rel, pattern, expected_pct, label, min_matches in pct_anchors:
+        for rel, pattern, expected_pct_tuple, require_sign, label, min_matches in pct_anchors:
             text = doc_texts.get(rel)
             if text is None:
                 continue
             matches = list(re.finditer(pattern, text, flags=re.MULTILINE))
             if len(matches) < min_matches:
+                exp_str = ", ".join(
+                    f"{p:+.1f}%" if require_sign else f"{p:.1f}%" for p in expected_pct_tuple
+                )
                 self.error(
                     "sync",
                     rel,
                     None,
-                    f"missing expected {label} ({expected_pct:+.1f}%; "
+                    f"missing expected {label} ({exp_str}; "
                     f"found {len(matches)}, expected >= {min_matches})",
                 )
                 continue
             for match in matches:
                 line_no = text.count("\n", 0, match.start()) + 1
-                raw_pct = match.group(1)
-                found_pct = bs.parse_decimal(raw_pct)
-                expected_sign = "+" if expected_pct >= bs.ZERO else "-"
-                if found_pct is None or found_pct != expected_pct or not raw_pct.startswith(expected_sign):
-                    self.error(
-                        "sync",
-                        rel,
-                        line_no,
-                        f"{label} states {raw_pct}%, but BOM implies {expected_pct:+.1f}%",
-                    )
+                for idx, expected_pct in enumerate(expected_pct_tuple, start=1):
+                    raw_pct = match.group(idx)
+                    found_pct = bs.parse_decimal(raw_pct)
+                    sign_ok = True
+                    if require_sign:
+                        expected_sign = "+" if expected_pct >= bs.ZERO else "-"
+                        sign_ok = raw_pct.startswith(expected_sign)
+                    if found_pct is None or found_pct != expected_pct or not sign_ok:
+                        fmt_exp = f"{expected_pct:+.1f}%" if require_sign else f"{expected_pct:.1f}%"
+                        self.error(
+                            "sync",
+                            rel,
+                            line_no,
+                            f"{label} states {raw_pct}%, but BOM implies {fmt_exp}",
+                        )
 
         # Validate live cost figures embedded in BOM CSV `item` and `trap_warning` prose
         # (propagated into docs/dashboard.html #bom-data.traps by sync_docs.py).
@@ -3016,6 +3117,12 @@ class Validator:
             re.IGNORECASE,
         )
 
+        pct_of_usd_span_re = re.compile(r"`?\$([0-9,]+\.\d{2})`?\s*\(([^)\n]+)\)")
+        pct_of_clause_re = re.compile(
+            r"`?(\d+(?:\.\d+)?)%`?\s+of\s+`?\$([0-9,]+(?:\.\d{2})?)`?(?!\s*=)",
+            re.IGNORECASE,
+        )
+
         present_slugs = frozenset(by_slug)
         for rel in sorted(doc_texts):
             req_slugs, allowed_for_doc = doc_scope_map.get(rel, (all_catalog_slugs, global_allowed))
@@ -3023,6 +3130,29 @@ class Validator:
                 continue
             text = doc_texts[rel]
             for line_no, line in enumerate(text.splitlines(), start=1):
+                for span_m in pct_of_usd_span_re.finditer(line):
+                    num_dec = bs.parse_decimal(span_m.group(1).replace(",", ""))
+                    if num_dec is None or num_dec <= bs.ZERO:
+                        continue
+                    for pct_m in pct_of_clause_re.finditer(span_m.group(2)):
+                        raw_pct = pct_m.group(1)
+                        pct_dec = bs.parse_decimal(raw_pct)
+                        den_dec = bs.parse_decimal(pct_m.group(2).replace(",", ""))
+                        if pct_dec is None or den_dec is None or den_dec <= bs.ZERO:
+                            continue
+                        decimals = len(raw_pct.split(".", 1)[1]) if "." in raw_pct else 0
+                        quant = Decimal(1).scaleb(-decimals)
+                        implied = ((num_dec * Decimal(100)) / den_dec).quantize(
+                            quant, rounding=ROUND_HALF_UP
+                        )
+                        if pct_dec != implied:
+                            self.error(
+                                "sync",
+                                rel,
+                                line_no,
+                                f"derived share states {raw_pct}% of ${pct_m.group(2)} for "
+                                f"${span_m.group(1)}, but arithmetic implies {implied}%",
+                            )
                 suspects: list[str] = []
                 for span_m in bold_span_re.finditer(line):
                     for m in exact_usd_re.finditer(span_m.group(1)):

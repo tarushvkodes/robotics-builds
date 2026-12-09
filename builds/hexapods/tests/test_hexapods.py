@@ -1599,7 +1599,7 @@ def test_r5_svg_boundary_samples_verdict_text_and_worst_contact_state(tmp_path: 
     svg_out = tmp_path / "margin_999.svg"
     assert hs.main(["--gait", "tripod", "--min-margin", "999", "--svg", str(svg_out)]) == 1
     margin_svg = svg_out.read_text(encoding="utf-8")
-    assert "below the required" in margin_svg
+    assert "does not exceed required" in margin_svg
     assert "leaves the support polygon" not in margin_svg
 
     torque_hex = hs.default_hexapod(com_offset=(0.0, 135.0))
@@ -2894,6 +2894,40 @@ def test_r19_format_gait_report_consistency_and_c2_render_svg_mutant_kill() -> N
             nf_val,
             svg_nf,
         )
+
+
+def test_r20_to_dict_clamped_req_and_render_svg_nonfinite_and_ties() -> None:
+    import dataclasses
+
+    hp = hs.default_hexapod()
+    rep_ok = hs.simulate_gait(hp, "tripod", steps=6)
+    hp_bad = dataclasses.replace(hp, com_offset=(79.0, 0.0))
+    rep_bad = hs.simulate_gait(hp_bad, "tripod", steps=6)
+    assert rep_bad.min_margin_mm < 0.0
+
+    # NEON-R19-6 & CARBON-R19-9: GaitReport.to_dict clamps negative & -0.0 required_margin_mm to +0.0.
+    for neg_req in (-5.0, -0.0):
+        d_bad = rep_bad.to_dict(neg_req)
+        assert d_bad["required_margin_mm"] == 0.0
+        assert math.copysign(1.0, d_bad["required_margin_mm"]) == 1.0
+        assert d_bad["stability_ok"] is False and d_bad["passed"] is False
+        d_ok = rep_ok.to_dict(neg_req)
+        assert d_ok["required_margin_mm"] == 0.0
+        assert math.copysign(1.0, d_ok["required_margin_mm"]) == 1.0
+        assert d_ok["stability_ok"] is True
+
+    # NEON-R19-6: render_svg reports BOTH unstable CoM AND non-finite threshold independently.
+    for nf_val, nf_label in ((math.nan, "nan"), (-math.inf, "-inf")):
+        svg_both = hs.render_svg(hp_bad, rep_bad, required_margin_mm=nf_val)
+        assert "CoM leaves the support polygon: not statically stable" in svg_both
+        assert f"required stability margin ({nf_label} mm) is not finite" in svg_both
+
+    # CARBON-R19-9: exact margin equality uses "does not exceed" with full :g precision on ties.
+    tie_req = rep_ok.min_margin_mm
+    assert not rep_ok.stability_ok(tie_req)
+    svg_tie = hs.render_svg(hp, rep_ok, required_margin_mm=tie_req)
+    assert "is below" not in svg_tie
+    assert f"margin {tie_req:g} mm does not exceed required {tie_req:g} mm" in svg_tie
 
 
 

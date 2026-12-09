@@ -27,6 +27,7 @@ from ..tools.omni_kinematics import (
     inverse_kinematics,
     rad_s_to_rpm,
     rpm_to_rad_s,
+    run_demo_payload,
     saturate_wheel_speeds,
     wrap_angle,
 )
@@ -1192,6 +1193,51 @@ def test_r19_power_profiles_registry_is_immutable() -> None:
         POWER_PROFILES["idle_standby"] = PowerProfile("x", "y", 0.5, 0.5, 0.5, 5.0)  # type: ignore[index]
     with pytest.raises(TypeError):
         POWER_PROFILES["custom"] = PowerProfile("x", "y", 0.5, 0.5, 0.5, 5.0)  # type: ignore[index]
+
+
+def test_r20_frozen_mapping_copy_deepcopy_pickle_and_report_immutability() -> None:
+    import copy
+    import dataclasses
+    import pickle
+    from collections.abc import Mapping
+
+    # NEON-R19-5 & CARBON-R19-7: POWER_PROFILES supports copy/deepcopy/pickle while remaining immutable.
+    assert copy.copy(POWER_PROFILES) == POWER_PROFILES
+    assert copy.deepcopy(POWER_PROFILES) == POWER_PROFILES
+    unpickled_profiles = pickle.loads(pickle.dumps(POWER_PROFILES))
+    assert unpickled_profiles == POWER_PROFILES
+    with pytest.raises(AttributeError):
+        POWER_PROFILES.__init__({})  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        POWER_PROFILES.extra = 1  # type: ignore[attr-defined]
+
+    # PowerBudgetReport.subsystem_load_w is immutable, copy/deepcopy/pickle/asdict/JSON-safe.
+    rep = estimate_power_budget("chore_teleop")
+    assert isinstance(rep.subsystem_load_w, Mapping)
+    with pytest.raises(TypeError):
+        rep.subsystem_load_w["__inject__"] = 999.0  # type: ignore[index]
+    assert "__inject__" not in rep.subsystem_load_w
+    assert copy.copy(rep) == rep
+    assert copy.deepcopy(rep) == rep
+    assert pickle.loads(pickle.dumps(rep)) == rep
+    assert dataclasses.asdict(rep)["subsystem_load_w"] == dict(rep.subsystem_load_w)
+    as_json = json.loads(json.dumps(rep.to_dict(), allow_nan=False))
+    assert as_json["subsystem_load_w"] == dict(rep.subsystem_load_w)
+
+    # Direct PowerBudgetReport instantiation rejects non-Mapping subsystem_load_w and freezes plain dicts.
+    raw_loads = {"a": 1.5}
+    manual = dataclasses.replace(rep, subsystem_load_w=raw_loads)
+    raw_loads["a"] = 99.0
+    assert manual.subsystem_load_w["a"] == 1.5
+    with pytest.raises(TypeError):
+        manual.subsystem_load_w["a"] = 2.0  # type: ignore[index]
+    with pytest.raises(TypeError, match="subsystem_load_w must be a mapping"):
+        dataclasses.replace(rep, subsystem_load_w=[("a", 1.5)])  # type: ignore[arg-type]
+
+    # Demo payload and CLI --json remain JSON-serializable without dataclasses.asdict TypeError.
+    payload = run_demo_payload(OmniBaseGeometry(), BatterySpec())
+    parsed = json.loads(json.dumps(payload, allow_nan=False))
+    assert set(parsed["power_budgets"]) == set(POWER_PROFILES)
 
 
 

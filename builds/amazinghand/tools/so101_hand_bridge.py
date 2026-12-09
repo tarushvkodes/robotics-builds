@@ -29,7 +29,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -847,14 +847,32 @@ def allocate_hand_ids(
     return allocation
 
 
+_MAX_REMEDIATION_COST_USD = Decimal(1000000)
+_MIN_NONZERO_COST_USD = Decimal("0.01")
+
+
 def _parse_finite_cost(raw: str, *, allow_zero: bool = False) -> Decimal | None:
-    """Parse a finite non-negative (or strictly positive) Decimal cost cell safely."""
+    """Parse a finite bounded Decimal cost cell safely (rejecting sub-cent non-zero or huge values)."""
     val = Decimal(raw)
-    if not val.is_finite():
+    if not val.is_finite() or val > _MAX_REMEDIATION_COST_USD:
         return None
     if allow_zero:
-        return val if val >= 0 else None
-    return val if val > 0 else None
+        if val < 0:
+            return None
+        if val == 0:
+            return val
+        return (
+            val
+            if val.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_UP) >= _MIN_NONZERO_COST_USD
+            else None
+        )
+    if val <= 0:
+        return None
+    return (
+        val
+        if val.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_UP) >= _MIN_NONZERO_COST_USD
+        else None
+    )
 
 
 def _load_bom_remediation_costs() -> tuple[Decimal, Decimal, Decimal] | None:
@@ -867,14 +885,26 @@ def _load_bom_remediation_costs() -> tuple[Decimal, Decimal, Decimal] | None:
             return None
         ws_unit: Decimal | None = None
         psu_unit: Decimal | None = None
+        seen_ws = False
+        seen_psu = False
         with so101_bom.open("r", encoding="utf-8-sig", newline="") as handle:
             for row in csv.DictReader(handle):
                 rid = (row.get("id") or "").strip()
                 raw_unit = (row.get("unit_usd") or "").strip()
                 if rid == "SO101-ELC-01":
+                    if seen_ws:
+                        return None
+                    seen_ws = True
                     ws_unit = _parse_finite_cost(raw_unit)
+                    if ws_unit is None:
+                        return None
                 elif rid == "SO101-PWR-01":
+                    if seen_psu:
+                        return None
+                    seen_psu = True
                     psu_unit = _parse_finite_cost(raw_unit)
+                    if psu_unit is None:
+                        return None
         if ws_unit is None or psu_unit is None:
             return None
         pair_total = Decimal("0.00")
@@ -884,7 +914,12 @@ def _load_bom_remediation_costs() -> tuple[Decimal, Decimal, Decimal] | None:
                 if line_val is None:
                     return None
                 pair_total += line_val
-        if not (pair_total.is_finite() and pair_total > 0):
+        if not (
+            pair_total.is_finite()
+            and pair_total <= _MAX_REMEDIATION_COST_USD
+            and pair_total.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_UP)
+            >= _MIN_NONZERO_COST_USD
+        ):
             return None
         return ws_unit, psu_unit, pair_total
     except (OSError, ValueError, ArithmeticError, csv.Error, IndexError, KeyError):
@@ -1322,14 +1357,24 @@ class SimulatedSCSBus:
         speed: int = 0,
     ) -> dict[int, bytes]:
         self.supply_voltage_v = validate_supply_voltage(self.supply_voltage_v)
-        frames: dict[int, bytes] = {}
-        for servo_id, ticks in sorted(targets.items()):
+        if not isinstance(targets, Mapping):
+            raise TypeError(f"targets must be a Mapping[int, int], got {_safe_repr(targets)}.")
+        validated_targets = [
+            (_require_scs_servo_id(servo_id, allow_broadcast=False), ticks)
+            for servo_id, ticks in targets.items()
+        ]
+        validated_targets.sort(key=lambda pair: pair[0])
+        pending: list[tuple[int, int, bytes]] = []
+        for servo_id, ticks in validated_targets:
             frame = encode_scs_write_goal_position(
                 servo_id,
                 ticks,
                 time_ms=time_ms,
                 speed=speed,
             )
+            pending.append((servo_id, ticks, frame))
+        frames: dict[int, bytes] = {}
+        for servo_id, ticks, frame in pending:
             self.positions[servo_id] = ticks
             self.packet_log.append((servo_id, frame))
             frames[servo_id] = frame

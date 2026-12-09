@@ -24,6 +24,7 @@ and tip-over dynamics are not modelled.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import sys
@@ -31,6 +32,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from types import MappingProxyType
+from typing import Any
 
 DEFAULT_WHEEL_AZIMUTHS_DEG: tuple[float, float, float] = (0.0, 120.0, 240.0)
 DEFAULT_WHEEL_RADIUS_M: float = 0.050  # 100 mm (4-inch) omni wheel
@@ -726,7 +728,65 @@ class PowerProfile:
             )
 
 
-POWER_PROFILES: Mapping[str, PowerProfile] = MappingProxyType(
+class _FrozenMapping(Mapping[Any, Any]):
+    """Immutable, picklable, deepcopy-compatible mapping backed by MappingProxyType."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, items: Any = (), /, **kwargs: Any) -> None:
+        if hasattr(self, "_data"):
+            raise AttributeError("_FrozenMapping is immutable")
+        object.__setattr__(self, "_data", MappingProxyType(dict(items, **kwargs)))
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._data[key]
+
+    def __iter__(self) -> Any:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._data
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _FrozenMapping):
+            return self._data == other._data
+        if isinstance(other, Mapping):
+            return dict(self._data) == dict(other)
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(frozenset(self._data.items()))
+
+    def __repr__(self) -> str:
+        return f"_FrozenMapping({dict(self._data)!r})"
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("_FrozenMapping is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("_FrozenMapping is immutable")
+
+    def __reduce_ex__(self, protocol: Any) -> tuple[Any, ...]:
+        return (_FrozenMapping, (tuple(self._data.items()),))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_FrozenMapping, (tuple(self._data.items()),))
+
+    def __copy__(self) -> _FrozenMapping:
+        return _FrozenMapping(self._data)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _FrozenMapping:
+        dup = _FrozenMapping(
+            (copy.deepcopy(k, memo), copy.deepcopy(v, memo)) for k, v in self._data.items()
+        )
+        memo[id(self)] = dup
+        return dup
+
+
+POWER_PROFILES: Mapping[str, PowerProfile] = _FrozenMapping(
     {
         "idle_standby": PowerProfile(
             name="idle_standby",
@@ -871,7 +931,7 @@ class PowerBudgetReport:
     """Analytical power consumption, runtime, and safety margin report."""
 
     profile_name: str
-    subsystem_load_w: dict[str, float]
+    subsystem_load_w: Mapping[str, float]
     total_load_w: float
     battery_avg_power_w: float
     battery_avg_current_a: float
@@ -888,6 +948,40 @@ class PowerBudgetReport:
     estimated_runtime_hours: float
     estimated_runtime_minutes: float
     warnings: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.subsystem_load_w, Mapping):
+            raise TypeError(
+                f"subsystem_load_w must be a mapping (got {_safe_repr(self.subsystem_load_w)})."
+            )
+        frozen_loads = _FrozenMapping(
+            (_plain_str("subsystem_load_w key", k), _require_finite("subsystem_load_w value", v))
+            for k, v in self.subsystem_load_w.items()
+        )
+        object.__setattr__(self, "subsystem_load_w", frozen_loads)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-safe plain dict (converting immutable mapping views cleanly)."""
+        return {
+            "profile_name": self.profile_name,
+            "subsystem_load_w": dict(self.subsystem_load_w),
+            "total_load_w": self.total_load_w,
+            "battery_avg_power_w": self.battery_avg_power_w,
+            "battery_avg_current_a": self.battery_avg_current_a,
+            "servo_rail_avg_current_a": self.servo_rail_avg_current_a,
+            "servo_rail_peak_current_a": self.servo_rail_peak_current_a,
+            "logic_rail_avg_current_a": self.logic_rail_avg_current_a,
+            "logic_rail_peak_current_a": self.logic_rail_peak_current_a,
+            "servo_branch_peak_current_a": self.servo_branch_peak_current_a,
+            "logic_branch_peak_current_a": self.logic_branch_peak_current_a,
+            "battery_peak_current_a": self.battery_peak_current_a,
+            "stall_servo_current_a": self.stall_servo_current_a,
+            "stall_battery_current_a": self.stall_battery_current_a,
+            "usable_energy_wh": self.usable_energy_wh,
+            "estimated_runtime_hours": self.estimated_runtime_hours,
+            "estimated_runtime_minutes": self.estimated_runtime_minutes,
+            "warnings": list(self.warnings),
+        }
 
 
 def estimate_power_budget(
@@ -1168,7 +1262,7 @@ def run_demo_payload(
         wheels = inverse_kinematics(seg_twist, geometry)
         odom.step_wheels(wheels, duration_s)
 
-    power_budgets = {name: asdict(estimate_power_budget(name, battery)) for name in POWER_PROFILES}
+    power_budgets = {name: estimate_power_budget(name, battery).to_dict() for name in POWER_PROFILES}
 
     return {
         "geometry": {
@@ -1408,7 +1502,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "command_twist": asdict(twist),
             "saturation": asdict(sat),
             "wheel_rpm": [round(rad_s_to_rpm(w), 3) for w in sat.wheel_rad_s],
-            "power_budget": asdict(power),
+            "power_budget": power.to_dict(),
         }
         if args.json:
             rendered_json = json.dumps(output, indent=2, allow_nan=False)

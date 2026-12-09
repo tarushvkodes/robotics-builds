@@ -2945,4 +2945,148 @@ def test_r19_official_benchmark_sync_and_e3_key_part_mutant_kill(
             target.write_text(synced_txt, encoding="utf-8")
 
 
+def test_r20_benchmark_sync_and_percentage_anchors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dataclasses
+    import os
+    import shutil
+
+    def _copy_writable(src: Path, dst: Path) -> Path:
+        shutil.copytree(
+            src,
+            dst,
+            ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"
+            ),
+            copy_function=shutil.copy,
+        )
+        for dirpath, dirnames, filenames in os.walk(dst):
+            dp = Path(dirpath)
+            dp.chmod(dp.stat().st_mode | 0o700)
+            for fname in filenames:
+                fp = dp / fname
+                fp.chmod(fp.stat().st_mode | 0o200)
+            for dname in dirnames:
+                sub = dp / dname
+                sub.chmod(sub.stat().st_mode | 0o700)
+        return dst
+
+    clone = _copy_writable(ROOT, tmp_path / "r20_bench_pct_clone")
+
+    # NEON-R19-7, CARBON-R19-8 & OPUS-R19-4: drifting ANY Stringman ($655/$965/$634.05),
+    # AmazingHand Mermaid ($99 Seeed), XLeRobot (`~$660` / "starts from $660"), or AmazingHand
+    # servo share percentage (41.9% / 53.9%) MUST fail validate(strict=True) at that exact line.
+    drift_cases = (
+        ("builds/stringman/STRINGMAN-BUILD.md", 7, "$634.05", "$644.05"),
+        ("builds/stringman/STRINGMAN-BUILD.md", 33, "$965", "$975"),
+        ("builds/stringman/STRINGMAN-BUILD.md", 33, "$634.05", "$644.05"),
+        ("builds/stringman/STRINGMAN-BUILD.md", 34, "$655", "$665"),
+        ("builds/stringman/STRINGMAN-BUILD.md", 35, "$634.05", "$644.05"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 102, "$634.05", "$635.05"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 102, "$965", "$966"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 102, "$655", "$656"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 23, "$99 Seeed", "$98 Seeed"),
+        ("builds/xlerobot/XLEROBOT-BUILD.md", 17, "`~$660`", "`~$661`"),
+        ("builds/xlerobot/XLEROBOT-BUILD.md", 17, "starts from $660", "starts from $670"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", 63, "41.9%", "44.4%"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", 63, "53.9%", "12.3%"),
+    )
+    for rel_file, line_no, old_tok, new_tok in drift_cases:
+        target = clone / rel_file
+        orig = target.read_text(encoding="utf-8")
+        lines = orig.splitlines(keepends=True)
+        assert old_tok in lines[line_no - 1], (rel_file, line_no, lines[line_no - 1])
+        lines[line_no - 1] = lines[line_no - 1].replace(old_tok, new_tok, 1)
+        try:
+            target.write_text("".join(lines), encoding="utf-8")
+            rep = vr.validate(clone, strict=True)
+            assert not rep.ok, (rel_file, line_no, old_tok, new_tok)
+            assert any(
+                i.check == "sync" and i.path == rel_file and i.line == line_no
+                for i in rep.errors
+            ), (rel_file, line_no, rep.errors)
+        finally:
+            target.write_text(orig, encoding="utf-8")
+
+    # Layer-1 pct_anchors kill: dropping the percentage parenthetical on AMAZINGHAND-BOM.md:63
+    # still fails with a missing pct anchor error (cannot be bypassed by omitting percentages).
+    ah_bom_md = clone / "builds/amazinghand/AMAZINGHAND-BOM.md"
+    orig_ah_md = ah_bom_md.read_text(encoding="utf-8")
+    try:
+        ah_lines = orig_ah_md.splitlines(keepends=True)
+        ah_lines[62] = "- **Servos:** `$72.00` (of `$171.82` checkout; `$133.49` parts basis)\n"
+        ah_bom_md.write_text("".join(ah_lines), encoding="utf-8")
+        rep_omit = vr.validate(clone, strict=True)
+        assert not rep_omit.ok and any(
+            i.check == "sync" and i.path == "builds/amazinghand/AMAZINGHAND-BOM.md"
+            for i in rep_omit.errors
+        ), rep_omit.errors
+    finally:
+        ah_bom_md.write_text(orig_ah_md, encoding="utf-8")
+
+    # Generalized Layer-2 "N% of $X" check: catches wrong derived share on ANY registered cost doc
+    # while allowing an arithmetically exact derived share.
+    xle_md = clone / "builds/xlerobot/XLEROBOT-BUILD.md"
+    orig_xle_md = xle_md.read_text(encoding="utf-8")
+    try:
+        xle_md.write_text(
+            orig_xle_md + "\n- **Sample share:** `$50.00` (`99.9%` of `$541.05` total)\n",
+            encoding="utf-8",
+        )
+        rep_bad_share = vr.validate(clone, strict=True)
+        assert not rep_bad_share.ok and any(
+            i.check == "sync" and i.path == "builds/xlerobot/XLEROBOT-BUILD.md" and "derived share" in i.message
+            for i in rep_bad_share.errors
+        ), rep_bad_share.errors
+
+        xle_md.write_text(
+            orig_xle_md + "\n- **Sample share:** `$127.50` (`23.6%` of `$541.05` total)\n",
+            encoding="utf-8",
+        )
+        rep_ok_share = vr.validate(clone, strict=True)
+        assert rep_ok_share.ok, rep_ok_share.render()
+    finally:
+        xle_md.write_text(orig_xle_md, encoding="utf-8")
+
+    # Dynamic CATALOG repricing of Stringman ($655 -> $675, $965 -> $985) and XLeRobot ($660 -> $680)
+    # passes validate(strict=True) cleanly once docs and generated views sync.
+    new_catalog = tuple(
+        dataclasses.replace(
+            info,
+            compare=(("DIY kit (out of stock)", "675.00"), ("Assembled", "985.00")),
+        )
+        if info.slug == "stringman"
+        else dataclasses.replace(info, compare=(("Upstream headline", "680.00"),))
+        if info.slug == "xlerobot"
+        else info
+        for info in bs.CATALOG
+    )
+    monkeypatch.setattr(bs, "CATALOG", new_catalog)
+    monkeypatch.setattr(bs, "CATALOG_BY_SLUG", {i.slug: i for i in new_catalog})
+    sm_md = clone / "builds/stringman/STRINGMAN-BUILD.md"
+    pf_md = clone / "study/TOTAL_KINEMATICS_PORTFOLIO.md"
+    orig_sm = sm_md.read_text(encoding="utf-8")
+    orig_pf = pf_md.read_text(encoding="utf-8")
+    try:
+        sm_md.write_text(
+            orig_sm.replace("$965", "$985")
+            .replace("$655", "$675")
+            .replace("$333.95", "$353.95")
+            .replace("$330.95", "$350.95"),
+            encoding="utf-8",
+        )
+        pf_md.write_text(orig_pf.replace("$965", "$985").replace("$655", "$675"), encoding="utf-8")
+        xle_md.write_text(orig_xle_md.replace("$660", "$680"), encoding="utf-8")
+        assert sync_docs.main(["--root", str(clone)]) == 0
+        rep_dyn = vr.validate(clone, strict=True)
+        assert rep_dyn.ok, rep_dyn.render()
+    finally:
+        sm_md.write_text(orig_sm, encoding="utf-8")
+        pf_md.write_text(orig_pf, encoding="utf-8")
+        xle_md.write_text(orig_xle_md, encoding="utf-8")
+        monkeypatch.undo()
+        assert sync_docs.main(["--root", str(clone)]) == 0
+
+
 

@@ -1951,8 +1951,7 @@ def test_r19_preset_immutability_readonly_props_malformed_csv_servo_id_and_b3_ki
     for case_name, mutator in malformed_cases:
         iso = _load_isolated_bridge(case_name, mutator)
         try:
-            if case_name != "psu_overflow":
-                assert iso._load_bom_remediation_costs() is None, case_name
+            assert iso._load_bom_remediation_costs() is None, case_name
             iso_bridge = iso.SO101HandBridge(
                 [iso.HandConfig(side="right", start_id=1)],
                 bus=iso.SimulatedSCSBus(supply_voltage_v=5.0),
@@ -1971,6 +1970,92 @@ def test_r19_preset_immutability_readonly_props_malformed_csv_servo_id_and_b3_ki
                 )
         finally:
             sys.modules.pop(f"_r19_bridge_{case_name}", None)
+
+
+def test_r20_write_goal_positions_broadcast_and_bom_cost_bounds(tmp_path: Path) -> None:
+    import importlib.util
+    from typing import Any
+
+    # CARBON-R19-5: SimulatedSCSBus.write_goal_positions rejects broadcast ID 254, non-Mapping
+    # targets, bool/out-of-range IDs, and leaves state untouched atomically on rejection.
+    bus = SimulatedSCSBus(positions={1: 512, 2: 512})
+    with pytest.raises(ValueError, match="Invalid SCS servo ID 254"):
+        bus.write_goal_positions({254: 700})
+    with pytest.raises(ValueError, match="Invalid SCS servo ID 254"):
+        bus.write_goal_positions({1: 700, 254: 700})
+    assert bus.positions == {1: 512, 2: 512}
+    assert bus.packet_log == []
+
+    for bad_targets in ([(1, 512)], [1, 2], None, 42):
+        with pytest.raises(TypeError, match="Mapping"):
+            bus.write_goal_positions(bad_targets)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="servo_id"):
+        bus.write_goal_positions({True: 512})
+    for bad_id in (0, -1, 255):
+        with pytest.raises(ValueError, match="Invalid SCS servo ID"):
+            bus.write_goal_positions({bad_id: 512})
+    assert bus.positions == {1: 512, 2: 512}
+
+    # NEON-R19-8 & CARBON-R19-6: _load_bom_remediation_costs rejects duplicate SO101-ELC-01 /
+    # SO101-PWR-01 rows, sub-cent positive costs (0.001 -> would format $0.00), and >$1,000,000 costs.
+    builds_root = Path(__file__).resolve().parents[2]
+
+    def _run_isolated(case_name: str, mutate_fn: Any) -> None:
+        dst_builds = tmp_path / f"r20_csv_{case_name}" / "builds"
+        (dst_builds / "so-101").mkdir(parents=True)
+        (dst_builds / "amazinghand" / "tools").mkdir(parents=True)
+        (dst_builds / "so-101" / "bom.csv").write_bytes(
+            (builds_root / "so-101" / "bom.csv").read_bytes()
+        )
+        (dst_builds / "amazinghand" / "bom_pair.csv").write_bytes(
+            (builds_root / "amazinghand" / "bom_pair.csv").read_bytes()
+        )
+        mod_path = dst_builds / "amazinghand" / "tools" / "so101_hand_bridge.py"
+        mod_path.write_bytes(
+            (builds_root / "amazinghand" / "tools" / "so101_hand_bridge.py").read_bytes()
+        )
+        mutate_fn(dst_builds)
+        spec = importlib.util.spec_from_file_location(f"_r20_bridge_{case_name}", mod_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+            assert mod._load_bom_remediation_costs() is None, case_name
+            for dual in (False, True):
+                rem = mod._format_psu_remediation(dual_hand=dual)
+                assert "$" not in rem and "WS-25514" in rem, (case_name, dual, rem)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+    def _replace_cell(path: Path, old: str, new: str) -> None:
+        txt = path.read_text(encoding="utf-8")
+        assert old in txt, (path, old)
+        path.write_text(txt.replace(old, new, 1), encoding="utf-8")
+
+    def _append_line(path: Path, line: str) -> None:
+        path.write_text(path.read_text(encoding="utf-8").rstrip("\n") + "\n" + line + "\n", encoding="utf-8")
+
+    dup_elc_line = 'SO101-ELC-01,electronics,"Dup Board",WS-25514,1,99.99,99.99,Shop,https://example.com,3,not_ordered,,'
+    dup_pwr_line = 'SO101-PWR-01,power,"Dup PSU",PSU-5V-5A-5521,1,99.99,99.99,Shop,https://example.com,3,not_ordered,,'
+
+    for name, fn in (
+        ("dup_elc_valid", lambda d: _append_line(d / "so-101" / "bom.csv", dup_elc_line)),
+        (
+            "dup_elc_bad_first",
+            lambda d: (
+                _replace_cell(d / "so-101" / "bom.csv", ",2,10.60,21.20,", ",2,-99,21.20,"),
+                _append_line(d / "so-101" / "bom.csv", dup_elc_line),
+            ),
+        ),
+        ("dup_pwr_valid", lambda d: _append_line(d / "so-101" / "bom.csv", dup_pwr_line)),
+        ("subcent_elc", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.60,21.20,", ",2,0.001,21.20,")),
+        ("subcent_pwr", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.00,20.00,", ",2,0.001,20.00,")),
+        ("subcent_pair", lambda d: _replace_cell(d / "amazinghand" / "bom_pair.csv", ",16,9.00,144.00,", ",16,9.00,0.001,")),
+        ("huge_exp", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.60,21.20,", ",2,1e2000,21.20,")),
+        ("over_cap", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.00,20.00,", ",2,1000001,20.00,")),
+    ):
+        _run_isolated(name, fn)
 
 
 

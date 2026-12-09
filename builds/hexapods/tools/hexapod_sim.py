@@ -2050,6 +2050,7 @@ class GaitReport:
 
     def to_dict(self, required_margin_mm: float = 0.0) -> dict[str, Any]:
         req = _to_float_or_inf(required_margin_mm, name="required_margin_mm")
+        eff_req = max(0.0, req) if math.isfinite(req) else req
         best = self.min_sample
         femur = self.peak_torque("femur")
         tibia = self.peak_torque("tibia")
@@ -2075,7 +2076,7 @@ class GaitReport:
             "min_margin_phase": best.phase,
             "min_margin_contacts": list(best.contacts),
             "mean_margin_mm": _finite_or_none(self.mean_margin_mm),
-            "required_margin_mm": _finite_or_none(req),
+            "required_margin_mm": _finite_or_none(eff_req),
             "stability_ok": self.stability_ok(req),
             "peak_femur_torque_nm": _finite_or_none(femur[0]),
             "peak_femur_torque_where": femur[1],
@@ -4070,14 +4071,18 @@ def render_svg(hexapod: Hexapod, report: GaitReport, required_margin_mm: float =
             first_fail = report.failures[0]
             phi_part = first_fail.split(":", 1)[0] if first_fail.startswith("phi=") else "cycle"
             reasons.append(f"IK fails at {phi_part} ({len(report.failures)} target failure(s))")
-        if not math.isfinite(report.min_margin_mm) or report.min_margin_mm <= 0.0:
+        unstable_com = not math.isfinite(report.min_margin_mm) or report.min_margin_mm <= 0.0
+        if unstable_com:
             reasons.append("CoM leaves the support polygon: not statically stable")
-        elif not math.isfinite(req):
+        if not math.isfinite(req):
             reasons.append(f"required stability margin ({req:g} mm) is not finite")
-        elif req > 0.0 and report.min_margin_mm <= req:
-            reasons.append(
-                f"margin {report.min_margin_mm:.1f} mm is below the required {req:g} mm"
+        elif not unstable_com and req > 0.0 and report.min_margin_mm <= req:
+            margin_str = (
+                f"{report.min_margin_mm:g}"
+                if round(report.min_margin_mm, 1) == round(req, 1)
+                else f"{report.min_margin_mm:.1f}"
             )
+            reasons.append(f"margin {margin_str} mm does not exceed required {req:g} mm")
         if report.torque_status() == "FAIL":
             femur_frac = report.peak_torque("femur")[2]
             tibia_frac = report.peak_torque("tibia")[2]
