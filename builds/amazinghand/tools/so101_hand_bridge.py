@@ -29,7 +29,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_EVEN, Decimal
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -852,7 +852,7 @@ _MIN_NONZERO_COST_USD = Decimal("0.01")
 
 
 def _parse_finite_cost(raw: str, *, allow_zero: bool = False) -> Decimal | None:
-    """Parse a finite bounded Decimal cost cell safely (rejecting sub-cent non-zero or huge values)."""
+    """Parse and quantize a finite bounded Decimal cost cell to $0.01 (ROUND_HALF_EVEN)."""
     val = Decimal(raw)
     if not val.is_finite() or val > _MAX_REMEDIATION_COST_USD:
         return None
@@ -860,19 +860,13 @@ def _parse_finite_cost(raw: str, *, allow_zero: bool = False) -> Decimal | None:
         if val < 0:
             return None
         if val == 0:
-            return val
-        return (
-            val
-            if val.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_UP) >= _MIN_NONZERO_COST_USD
-            else None
-        )
+            return Decimal("0.00")
+        quantized = val.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_EVEN)
+        return quantized if quantized >= _MIN_NONZERO_COST_USD else None
     if val <= 0:
         return None
-    return (
-        val
-        if val.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_UP) >= _MIN_NONZERO_COST_USD
-        else None
-    )
+    quantized = val.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_EVEN)
+    return quantized if quantized >= _MIN_NONZERO_COST_USD else None
 
 
 def _load_bom_remediation_costs() -> tuple[Decimal, Decimal, Decimal] | None:
@@ -885,40 +879,50 @@ def _load_bom_remediation_costs() -> tuple[Decimal, Decimal, Decimal] | None:
             return None
         ws_unit: Decimal | None = None
         psu_unit: Decimal | None = None
-        seen_ws = False
-        seen_psu = False
+        seen_so101_ids: set[str] = set()
         with so101_bom.open("r", encoding="utf-8-sig", newline="") as handle:
-            for row in csv.DictReader(handle):
-                rid = (row.get("id") or "").strip()
-                raw_unit = (row.get("unit_usd") or "").strip()
+            reader = csv.DictReader(handle)
+            if reader.fieldnames is None or not {"id", "unit_usd"}.issubset(reader.fieldnames):
+                return None
+            for row in reader:
+                if None in row or any(v is None for v in row.values()):
+                    return None
+                rid = row["id"].strip()
+                if not rid or rid in seen_so101_ids:
+                    return None
+                seen_so101_ids.add(rid)
+                raw_unit = row["unit_usd"].strip()
                 if rid == "SO101-ELC-01":
-                    if seen_ws:
-                        return None
-                    seen_ws = True
                     ws_unit = _parse_finite_cost(raw_unit)
                     if ws_unit is None:
                         return None
                 elif rid == "SO101-PWR-01":
-                    if seen_psu:
-                        return None
-                    seen_psu = True
                     psu_unit = _parse_finite_cost(raw_unit)
                     if psu_unit is None:
                         return None
         if ws_unit is None or psu_unit is None:
             return None
         pair_total = Decimal("0.00")
+        seen_pair_ids: set[str] = set()
         with pair_bom.open("r", encoding="utf-8-sig", newline="") as handle:
-            for row in csv.DictReader(handle):
-                line_val = _parse_finite_cost((row.get("line_usd") or "").strip(), allow_zero=True)
+            reader = csv.DictReader(handle)
+            if reader.fieldnames is None or not {"id", "line_usd"}.issubset(reader.fieldnames):
+                return None
+            for row in reader:
+                if None in row or any(v is None for v in row.values()):
+                    return None
+                rid = row["id"].strip()
+                if not rid or rid in seen_pair_ids:
+                    return None
+                seen_pair_ids.add(rid)
+                line_val = _parse_finite_cost(row["line_usd"].strip(), allow_zero=True)
                 if line_val is None:
                     return None
                 pair_total += line_val
         if not (
             pair_total.is_finite()
             and pair_total <= _MAX_REMEDIATION_COST_USD
-            and pair_total.quantize(_MIN_NONZERO_COST_USD, rounding=ROUND_HALF_UP)
-            >= _MIN_NONZERO_COST_USD
+            and pair_total >= _MIN_NONZERO_COST_USD
         ):
             return None
         return ws_unit, psu_unit, pair_total

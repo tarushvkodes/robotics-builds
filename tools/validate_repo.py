@@ -59,6 +59,7 @@ CHECKS: dict[str, str] = {
     "sync": "README matrix and dashboard data match the BOMs",
 }
 ROW_CHECKS = frozenset({"schema", "price"})
+_STRINGMAN_UPSTREAM_BENCHMARK = Decimal("634.05")
 
 # Built by concatenation so that this file does not trip its own scan.
 LEAK_NEEDLES: tuple[str, ...] = (
@@ -1250,7 +1251,17 @@ class Validator:
             if stringman is not None and stringman.info is not None
             else Decimal("655.00")
         )
-        sm_upstream_ref = Decimal("634.05")
+        sm_upstream_ref = _STRINGMAN_UPSTREAM_BENCHMARK
+        sm_servo_unit = (
+            row.unit_usd
+            if stringman is not None and (row := _row_by_id(stringman, "SM-06")) is not None
+            else None
+        )
+        sm_petg_unit = (
+            row.unit_usd
+            if stringman is not None and (row := _row_by_id(stringman, "SM-13")) is not None
+            else None
+        )
         sm_vs_assembled_delta = (
             sm_assembled_ref - stringman.total if stringman is not None else None
         )
@@ -1713,6 +1724,13 @@ class Validator:
                     ),
                     (
                         sched_rel,
+                        r"upstream Neufangled listed benchmark is `\$([0-9,]+\.\d{2})`",
+                        (sm_upstream_ref,),
+                        "Stringman order schedule upstream Neufangled benchmark",
+                        1,
+                    ),
+                    (
+                        sched_rel,
                         r"^\|\s*\*\*Total at BOM listed prices\*\*\s*\|[^|\n]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
                         (stringman.total,),
                         "Stringman order schedule summary total",
@@ -1720,6 +1738,16 @@ class Validator:
                     ),
                 )
             )
+            if sm_servo_unit is not None and sm_petg_unit is not None:
+                anchors.append(
+                    (
+                        sched_rel,
+                        r"unified `\$([0-9,]+\.\d{2})` `STS3215-C001` and `\$([0-9,]+\.\d{2})` `PETG-1KG` pricing",
+                        (sm_servo_unit, sm_petg_unit),
+                        "Stringman order schedule unified servo & PETG pricing",
+                        1,
+                    )
+                )
             if sm_wave0 is not None and sm_wave0 > bs.ZERO:
                 anchors.extend(
                     (
@@ -1824,6 +1852,60 @@ class Validator:
                         (amazinghand.total,),
                         "AmazingHand takeaway 1-hand total",
                         1,
+                    ),
+                    (
+                        bom_rel,
+                        r"^\|\s*\*\*Alternative Benchmark\*\*\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s+Seeed Studio",
+                        (ah_seeed_ref,),
+                        "AmazingHand summary table Seeed kit benchmark",
+                        1,
+                    ),
+                    (
+                        bom_rel,
+                        r"vs\.\s+Seeed\s+`?\$([0-9,]+(?:\.\d{2})?)`?\s+Complete Kit",
+                        (ah_seeed_ref,),
+                        "AmazingHand section 5 Seeed kit heading benchmark",
+                        1,
+                    ),
+                    (
+                        bom_rel,
+                        r"`\$([0-9,]+(?:\.\d{2})?)`\s+kit is right-hand",
+                        (ah_seeed_ref,),
+                        "AmazingHand comparison table Seeed kit right-hand note",
+                        1,
+                    ),
+                    (
+                        bom_rel,
+                        r"Seeed's\s+\*\*\$([0-9,]+(?:\.\d{2})?)\s+complete kit\b",
+                        (ah_seeed_ref,),
+                        "AmazingHand takeaway Seeed kit benchmark",
+                        1,
+                    ),
+                    (
+                        bom_rel,
+                        r"`\$([0-9,]+(?:\.\d{2})?)`\s+Seeed(?:\s+right-hand)?\s+kit\b",
+                        (ah_seeed_ref,),
+                        "AmazingHand prose Seeed kit benchmark",
+                        2,
+                    ),
+                )
+            )
+            _register_doc("ROADMAP.md")
+            anchors.extend(
+                (
+                    (
+                        sync_docs.README,
+                        r"\[AMAZINGHAND-BOM\.md\]\(builds/amazinghand/AMAZINGHAND-BOM\.md\):\s*sourcing and the \$([0-9,]+(?:\.\d{2})?) kit comparison",
+                        (ah_seeed_ref,),
+                        "README guides table AmazingHand Seeed kit benchmark",
+                        1,
+                    ),
+                    (
+                        "ROADMAP.md",
+                        r"the\s+\$([0-9,]+(?:\.\d{2})?)\s+Seeed(?:\s+right-hand)?\s+kit\b",
+                        (ah_seeed_ref,),
+                        "ROADMAP AmazingHand Seeed kit benchmark",
+                        2,
                     ),
                 )
             )
@@ -2339,9 +2421,9 @@ class Validator:
                 anchors.append(
                     (
                         rel,
-                        r"`AmazingHand`\s+`\$([0-9,]+\.\d{2})`\s+whole-spool",
-                        (amazinghand.total,),
-                        "Rocky cross-ref AmazingHand total",
+                        r"`AmazingHand`\s+`\$([0-9,]+\.\d{2})`\s+whole-spool\s*/\s*`\$([0-9,]+(?:\.\d{2})?)`\s+Seeed kit",
+                        (amazinghand.total, ah_seeed_ref),
+                        "Rocky cross-ref AmazingHand & Seeed kit totals",
                         1,
                     )
                 )
@@ -2943,7 +3025,7 @@ class Validator:
             sm_vs_assembled_delta,
         )
         if stringman is not None:
-            sm_allowed.add(Decimal("634.05"))  # documented upstream Neufangled benchmark
+            sm_allowed.add(bs.to_money(sm_upstream_ref))  # documented upstream Neufangled benchmark
 
         ah_allowed = _own_build_amounts(amazinghand)
         _add_non_none(
@@ -3099,12 +3181,16 @@ class Validator:
 
         bold_span_re = re.compile(r"\*\*([^*\n]+?)\*\*")
         total_line_re = re.compile(
-            r"\b(?:total(?!\s+kinematics\b)|subtotal|all-in|cash-out|checkout)\b",
+            r"\b(?:totals?(?!\s+kinematics\b)|subtotals?|all-in|cash-out|checkout)\b",
             re.IGNORECASE,
         )
         compare_ref_line_re = re.compile(
-            r"\b(?:WowRobo|official(?:\s+SO-101)?(?:\s+pair)?(?:\s+Alibaba)?\s+(?:\$[0-9,]+\.\d{2}\s+)?BOM(?!\s+link\b)|"
-            r"official\s+SO-101\s+`?\$|Seeed(?:\s+Studio)?(?:\s+complete)?(?:\s+right-hand)?\s+kit)\b",
+            r"\b(?:WowRobo|Neufangled\s+listed\s+benchmark|"
+            r"official(?:\s+SO-101)?(?:\s+pair)?(?:\s+Alibaba)?\s+(?:\$[0-9,]+\.\d{2}\s+)?BOM(?!\s+link\b)|"
+            r"official\s+SO-101\s+`?\$|"
+            r"Seeed(?:\s+Studio)?(?:\s+`?\$[0-9,]+(?:\.\d{2})?`?)?(?:\s+complete)?(?:\s+right-hand)?\s+kit|"
+            r"kit\s+comparison)\b"
+            r"|`?\$[0-9,]+(?:\.\d{2})?`?\s+kit\b",
             re.IGNORECASE,
         )
         key_part_line_re = re.compile(r"\b(?:PSU-5V-5A-5521|WS-25514)\b")
@@ -3117,9 +3203,12 @@ class Validator:
             re.IGNORECASE,
         )
 
-        pct_of_usd_span_re = re.compile(r"`?\$([0-9,]+\.\d{2})`?\s*\(([^)\n]+)\)")
+        pct_of_usd_span_re = re.compile(
+            r"(?:\*\*|`){0,2}(?<![0-9~≈])\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}\s*\(([^)\n]+)\)"
+        )
         pct_of_clause_re = re.compile(
-            r"`?(\d+(?:\.\d+)?)%`?\s+of\s+`?\$([0-9,]+(?:\.\d{2})?)`?(?!\s*=)",
+            r"(?:\*\*|`){0,2}(\d+(?:\.\d+)?)%(?:`|\*\*){0,2}\s+of\s+(?:(?:the|our|full|total)\s+)?"
+            r"(?:\*\*|`){0,2}(?<![0-9~≈])\$([0-9,]+(?:\.\d{2})?)(?:`|\*\*){0,2}(?!\s*=)",
             re.IGNORECASE,
         )
 
@@ -3130,16 +3219,22 @@ class Validator:
                 continue
             text = doc_texts[rel]
             for line_no, line in enumerate(text.splitlines(), start=1):
+                suspects: list[str] = []
                 for span_m in pct_of_usd_span_re.finditer(line):
-                    num_dec = bs.parse_decimal(span_m.group(1).replace(",", ""))
+                    num_raw = span_m.group(1)
+                    num_dec = bs.parse_decimal(num_raw.replace(",", ""))
                     if num_dec is None or num_dec <= bs.ZERO:
                         continue
                     for pct_m in pct_of_clause_re.finditer(span_m.group(2)):
                         raw_pct = pct_m.group(1)
+                        den_raw = pct_m.group(2)
                         pct_dec = bs.parse_decimal(raw_pct)
-                        den_dec = bs.parse_decimal(pct_m.group(2).replace(",", ""))
+                        den_dec = bs.parse_decimal(den_raw.replace(",", ""))
                         if pct_dec is None or den_dec is None or den_dec <= bs.ZERO:
                             continue
+                        for amt_tok in (num_raw, den_raw):
+                            if amt_tok not in suspects:
+                                suspects.append(amt_tok)
                         decimals = len(raw_pct.split(".", 1)[1]) if "." in raw_pct else 0
                         quant = Decimal(1).scaleb(-decimals)
                         implied = ((num_dec * Decimal(100)) / den_dec).quantize(
@@ -3150,10 +3245,9 @@ class Validator:
                                 "sync",
                                 rel,
                                 line_no,
-                                f"derived share states {raw_pct}% of ${pct_m.group(2)} for "
-                                f"${span_m.group(1)}, but arithmetic implies {implied}%",
+                                f"derived share states {raw_pct}% of ${den_raw} for "
+                                f"${num_raw}, but arithmetic implies {implied}%",
                             )
-                suspects: list[str] = []
                 for span_m in bold_span_re.finditer(line):
                     for m in exact_usd_re.finditer(span_m.group(1)):
                         if m.group(1) not in suspects:

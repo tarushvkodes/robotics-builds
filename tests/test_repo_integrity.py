@@ -3089,4 +3089,137 @@ def test_r20_benchmark_sync_and_percentage_anchors(
         assert sync_docs.main(["--root", str(clone)]) == 0
 
 
+def test_r21_remaining_benchmark_anchors_and_layer2_share_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NEON-R20-7, CARBON-R20-5 & OPUS-R20-4: remaining $99/$634.05 anchors, plural totals, bold/whole-dollar shares."""
+    import dataclasses
+    import os
+    import shutil
+
+    def _copy_writable(src: Path, dst: Path) -> Path:
+        shutil.copytree(
+            src,
+            dst,
+            ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"
+            ),
+            copy_function=shutil.copy,
+        )
+        for dirpath, dirnames, filenames in os.walk(dst):
+            dp = Path(dirpath)
+            dp.chmod(dp.stat().st_mode | 0o700)
+            for fname in filenames:
+                fp = dp / fname
+                fp.chmod(fp.stat().st_mode | 0o200)
+            for dname in dirnames:
+                sub = dp / dname
+                sub.chmod(sub.stat().st_mode | 0o700)
+        return dst
+
+    clone = _copy_writable(ROOT, tmp_path / "r21_bench_share_clone")
+
+    # 1. All remaining benchmark & unified-price copies fail validate(strict=True) at exact line,
+    # including cross-BOM collision values like $97 (SM-05) on ROADMAP.md / README.md.
+    for rel_file, line_no, old_tok, new_tok in (
+        ("builds/stringman/ORDER_SCHEDULE.md", 6, "$634.05", "$635.05"),
+        ("builds/stringman/ORDER_SCHEDULE.md", 6, "$634.05", "$631.05"),
+        ("builds/stringman/ORDER_SCHEDULE.md", 6, "$634.05", "$9,876.54"),
+        ("builds/stringman/ORDER_SCHEDULE.md", 6, "$20.00", "$21.00"),
+        ("builds/stringman/ORDER_SCHEDULE.md", 6, "$20.00", "$15.00"),
+        ("builds/stringman/ORDER_SCHEDULE.md", 6, "$15.00", "$16.00"),
+        ("builds/stringman/ORDER_SCHEDULE.md", 6, "$15.00", "$20.00"),
+        ("README.md", 36, "$99", "$98"),
+        ("README.md", 36, "$99", "$97"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", 99, "$99", "$98"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", 99, "$99", "$15"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", 111, "$99", "$98"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", 111, "$99", "$15"),
+        ("ROADMAP.md", 20, "$99", "$97"),
+        ("ROADMAP.md", 72, "$99", "$97"),
+    ):
+        target = clone / rel_file
+        orig = target.read_text(encoding="utf-8")
+        lines = orig.splitlines(keepends=True)
+        assert old_tok in lines[line_no - 1], (rel_file, line_no, lines[line_no - 1])
+        lines[line_no - 1] = lines[line_no - 1].replace(old_tok, new_tok, 1)
+        try:
+            target.write_text("".join(lines), encoding="utf-8")
+            rep = vr.validate(clone, strict=True)
+            assert not rep.ok, (rel_file, line_no, old_tok, new_tok)
+            assert any(
+                i.check == "sync" and i.path == rel_file and i.line == line_no
+                for i in rep.errors
+            ), (rel_file, line_no, rep.errors)
+        finally:
+            target.write_text(orig, encoding="utf-8")
+
+    # 2. Layer-2 "N% of $X" share arithmetic: bold spans, whole-dollar numerators, "of the",
+    # fabricated dollar operands, and plural "totals" all fail closed, while exact bold share passes.
+    ah_md = clone / "builds/amazinghand/AMAZINGHAND-BOM.md"
+    orig_ah = ah_md.read_text(encoding="utf-8")
+    try:
+        for bad_line, exp_needle in (
+            ("- **Share:** **$72.00** (10.0% of $171.82)", "derived share"),
+            ("- **Share:** **$72.00** (**10.0%** of $171.82)", "derived share"),
+            ("- **Share:** **$72.00** (`10.0%` of `$171.82`)", "derived share"),
+            ("- **Share:** $72.00 (**10.0%** of $171.82)", "derived share"),
+            ("- **Share:** $72 (10.0% of $171.82)", "derived share"),
+            ("- **Share:** **`$72.00`** (`10.0%` of the `$171.82` total)", "derived share"),
+            ("- **Fabricated share:** `$50.00` (`50.0%` of `$100.00` parts basis)", "unreconciled cost figure"),
+            ("- Package totals $9,999.99 before tax", "unreconciled cost figure"),
+        ):
+            ah_md.write_text(orig_ah + "\n" + bad_line + "\n", encoding="utf-8")
+            rep = vr.validate(clone, strict=True)
+            assert not rep.ok and any(
+                i.check == "sync"
+                and i.path == "builds/amazinghand/AMAZINGHAND-BOM.md"
+                and exp_needle in i.message
+                for i in rep.errors
+            ), (bad_line, rep.errors)
+
+        ah_md.write_text(
+            orig_ah + "\n- **Share:** **$72.00** (**41.9%** of the `$171.82` checkout)\n",
+            encoding="utf-8",
+        )
+        rep_ok = vr.validate(clone, strict=True)
+        assert rep_ok.ok, rep_ok.render()
+    finally:
+        ah_md.write_text(orig_ah, encoding="utf-8")
+
+    # 3. Dynamic CATALOG repricing of AmazingHand Seeed kit ($99 -> $109) stays green when all
+    # anchored docs sync.
+    new_catalog = tuple(
+        dataclasses.replace(info, compare=(("Seeed right-hand kit", "109.00"),))
+        if info.slug == "amazinghand"
+        else info
+        for info in bs.CATALOG
+    )
+    monkeypatch.setattr(bs, "CATALOG", new_catalog)
+    monkeypatch.setattr(bs, "CATALOG_BY_SLUG", {i.slug: i for i in new_catalog})
+    seeed_files = (
+        "README.md",
+        "ROADMAP.md",
+        "builds/amazinghand/AMAZINGHAND-BOM.md",
+        "builds/rocky-desk/ROCKY-BUILD.md",
+        "study/TOTAL_KINEMATICS_PORTFOLIO.md",
+    )
+    saved = {rel: (clone / rel).read_text(encoding="utf-8") for rel in seeed_files}
+    try:
+        for rel in seeed_files:
+            txt = saved[rel].replace("$99.00", "$109.00").replace("$99", "$109")
+            if rel == "builds/amazinghand/AMAZINGHAND-BOM.md":
+                txt = txt.replace("$72.82", "$62.82").replace("$34.49", "$24.49")
+            (clone / rel).write_text(txt, encoding="utf-8")
+        assert sync_docs.main(["--root", str(clone)]) == 0
+        rep_seeed = vr.validate(clone, strict=True)
+        assert rep_seeed.ok, rep_seeed.render()
+    finally:
+        for rel, txt in saved.items():
+            (clone / rel).write_text(txt, encoding="utf-8")
+        monkeypatch.undo()
+        assert sync_docs.main(["--root", str(clone)]) == 0
+
+
+
 

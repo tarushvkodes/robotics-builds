@@ -2058,4 +2058,119 @@ def test_r20_write_goal_positions_broadcast_and_bom_cost_bounds(tmp_path: Path) 
         _run_isolated(name, fn)
 
 
+def test_r21_cost_rounding_ragged_csv_and_duplicate_pair_id_guards(tmp_path: Path) -> None:
+    """NEON-R20-6 & CARBON-R20-4: unified cent quantization, ragged-CSV rejection, duplicate ID guards."""
+    import importlib.util
+    from typing import Any
+
+    from ..tools import so101_hand_bridge as bridge
+
+    assert bridge._parse_finite_cost("0.005") is None
+    assert bridge._parse_finite_cost("0.005", allow_zero=True) is None
+    assert bridge._parse_finite_cost("0.0051") == Decimal("0.01")
+    assert bridge._parse_finite_cost("10.004") == Decimal("10.00")
+    assert bridge._parse_finite_cost("0.00", allow_zero=True) == Decimal("0.00")
+
+    builds_root = Path(__file__).resolve().parents[2]
+
+    def _run_isolated(case_name: str, mutate_fn: Any) -> Any:
+        dst_builds = tmp_path / f"r21_csv_{case_name}" / "builds"
+        (dst_builds / "so-101").mkdir(parents=True)
+        (dst_builds / "amazinghand" / "tools").mkdir(parents=True)
+        (dst_builds / "so-101" / "bom.csv").write_bytes(
+            (builds_root / "so-101" / "bom.csv").read_bytes()
+        )
+        (dst_builds / "amazinghand" / "bom_pair.csv").write_bytes(
+            (builds_root / "amazinghand" / "bom_pair.csv").read_bytes()
+        )
+        mod_path = dst_builds / "amazinghand" / "tools" / "so101_hand_bridge.py"
+        mod_path.write_bytes(
+            (builds_root / "amazinghand" / "tools" / "so101_hand_bridge.py").read_bytes()
+        )
+        mutate_fn(dst_builds)
+        spec = importlib.util.spec_from_file_location(f"_r21_bridge_{case_name}", mod_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+            return (
+                mod._load_bom_remediation_costs(),
+                mod._format_psu_remediation(dual_hand=False),
+                mod._format_psu_remediation(dual_hand=True),
+            )
+        finally:
+            sys.modules.pop(spec.name, None)
+
+    def _replace_cell(path: Path, old: str, new: str) -> None:
+        txt = path.read_text(encoding="utf-8")
+        assert old in txt, (path, old)
+        path.write_text(txt.replace(old, new, 1), encoding="utf-8")
+
+    def _append_line(path: Path, line: str) -> None:
+        path.write_text(path.read_text(encoding="utf-8").rstrip("\n") + "\n" + line + "\n", encoding="utf-8")
+
+    def _drop_last_col(path: Path, prefix: str) -> None:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        out = [
+            ln.rsplit(",", 1)[0] if ln.startswith(prefix) else ln
+            for ln in lines
+        ]
+        path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+    dup_pair_line = (
+        'ah-servo-scs0009,actuators,"Dup Servo",SCS0009-C001,1,9.00,9.00,'
+        'Seeed,https://example.com,10,not_ordered,,'
+    )
+    dup_so101_other = (
+        'SO101-ACT-01,actuators,"Dup Actuator",STS3215-C001,1,20.00,20.00,'
+        'Seeed,https://example.com,10,not_ordered,,'
+    )
+
+    for name, fn in (
+        ("half_cent_elc", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.60,21.20,", ",2,0.005,21.20,")),
+        ("half_cent_pwr", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",2,10.00,20.00,", ",2,0.005,20.00,")),
+        ("half_cent_pair", lambda d: _replace_cell(d / "amazinghand" / "bom_pair.csv", ",16,9.00,144.00,", ",16,9.00,0.005,")),
+        (
+            "ragged_extra_so101",
+            lambda d: _replace_cell(
+                d / "so-101" / "bom.csv",
+                '"Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter A)"',
+                "Waveshare Board, unquoted",
+            ),
+        ),
+        (
+            "ragged_extra_pair",
+            lambda d: _replace_cell(
+                d / "amazinghand" / "bom_pair.csv",
+                '"Feetech SCS0009 Micro Serial Bus Servo (single-axis, 8 per hand x 2 hands)"',
+                "Feetech Servo, unquoted, extra",
+            ),
+        ),
+        ("ragged_short_so101", lambda d: _drop_last_col(d / "so-101" / "bom.csv", "SO101-ELC-01,")),
+        ("ragged_short_pair", lambda d: _drop_last_col(d / "amazinghand" / "bom_pair.csv", "ah-servo-scs0009,")),
+        ("dup_pair_id", lambda d: _append_line(d / "amazinghand" / "bom_pair.csv", dup_pair_line)),
+        ("dup_so101_other_id", lambda d: _append_line(d / "so-101" / "bom.csv", dup_so101_other)),
+        ("missing_so101_header", lambda d: _replace_cell(d / "so-101" / "bom.csv", ",unit_usd,", ",cost_usd,")),
+        ("missing_pair_header", lambda d: _replace_cell(d / "amazinghand" / "bom_pair.csv", ",line_usd,", ",ext_usd,")),
+    ):
+        costs, rem_1, rem_2 = _run_isolated(name, fn)
+        assert costs is None, (name, costs)
+        assert "$" not in rem_1 and "WS-25514" in rem_1, (name, rem_1)
+        assert "$" not in rem_2 and "WS-25514" in rem_2, (name, rem_2)
+
+    # Quantized arithmetic consistency: 10.004 + 10.004 quantizes to $10.00 + $10.00 = +$20.00.
+    costs_q, rem_q1, rem_q2 = _run_isolated(
+        "quantized_sum",
+        lambda d: (
+            _replace_cell(d / "so-101" / "bom.csv", ",2,10.60,21.20,", ",2,10.004,21.20,"),
+            _replace_cell(d / "so-101" / "bom.csv", ",2,10.00,20.00,", ",2,10.004,20.00,"),
+        ),
+    )
+    assert costs_q == (Decimal("10.00"), Decimal("10.00"), Decimal("286.76"))
+    assert "($10.00, WS-25514)" in rem_q1 and "+$20.00 total" in rem_q1, rem_q1
+    assert "($20.00, 2x PSU-5V-5A-5521" in rem_q2 and "+$30.00 total" in rem_q2, rem_q2
+
+
+
 
