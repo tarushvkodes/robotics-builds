@@ -401,12 +401,16 @@ def relpath(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
-def _decimal(raw: str) -> Decimal | None:
+def parse_decimal(raw: str) -> Decimal | None:
+    """Parse a finite Decimal string, returning None on invalid or non-finite input."""
     try:
         value = Decimal(raw)
     except InvalidOperation:
         return None
     return value if value.is_finite() else None
+
+
+_decimal = parse_decimal
 
 
 def _header_problem(cells: list[str]) -> str:

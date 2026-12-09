@@ -1546,6 +1546,131 @@ def test_r15_bus_name_validation_dual_hand_psu_advice_and_frozen_reports() -> No
     assert pickle.loads(pickle.dumps(cmd_res)) == cmd_res
 
 
+def test_r16_multibus_isolation_hashable_frozen_to_dict_hybrid_psu_and_dual_psu_wiring_docs() -> None:
+    import copy
+
+    # CARBON-R15-1: binding a single SCSBusAdapter to multiple hands with distinct bus_name values
+    # MUST fail closed so IDs 1..8 can never silently collide on one physical UART bus.
+    dual_distinct_hands = [
+        HandConfig(side="right", start_id=1, bus_name="/dev/tty.usbmodem_right"),
+        HandConfig(side="left", start_id=1, bus_name="/dev/tty.usbmodem_left"),
+    ]
+    shared_adapter = SimulatedSCSBus(supply_voltage_v=5.0)
+    with pytest.raises(BusCollisionError, match="multiple distinct buses"):
+        SO101HandBridge(dual_distinct_hands, bus=shared_adapter)
+
+    # Binding the SAME adapter instance under two distinct bus_name keys MUST also fail closed.
+    with pytest.raises(BusCollisionError, match="same SCSBusAdapter instance"):
+        SO101HandBridge(
+            dual_distinct_hands,
+            bus={
+                "/dev/tty.usbmodem_right": shared_adapter,
+                "/dev/tty.usbmodem_left": shared_adapter,
+            },
+        )
+
+    # Missing bus key or duplicate whitespace-normalized bus keys fail closed with ValueError.
+    with pytest.raises(ValueError, match="Missing SCSBusAdapter"):
+        SO101HandBridge(
+            dual_distinct_hands,
+            bus={"/dev/tty.usbmodem_right": SimulatedSCSBus(supply_voltage_v=5.0)},
+        )
+    with pytest.raises(ValueError, match="Duplicate bus name"):
+        SO101HandBridge(
+            [HandConfig(side="right", start_id=1, bus_name="bus_r")],
+            bus={"bus_r": SimulatedSCSBus(), "bus_r ": SimulatedSCSBus()},
+        )
+
+    # Per-bus voltage mismatch fails closed with RailVoltageError.
+    with pytest.raises(RailVoltageError, match="mismatch"):
+        SO101HandBridge(
+            dual_distinct_hands,
+            bus={
+                "/dev/tty.usbmodem_right": SimulatedSCSBus(supply_voltage_v=5.0),
+                "/dev/tty.usbmodem_left": SimulatedSCSBus(supply_voltage_v=7.4),
+            },
+        )
+
+    # Distinct SCSBusAdapter per bus_name isolates right/left IDs 1..8 cleanly.
+    bus_right = SimulatedSCSBus(supply_voltage_v=5.0)
+    bus_left = SimulatedSCSBus(supply_voltage_v=5.0)
+    bridge = SO101HandBridge(
+        dual_distinct_hands,
+        bus={
+            "/dev/tty.usbmodem_right": bus_right,
+            "/dev/tty.usbmodem_left": bus_left,
+        },
+    )
+    assert bridge.report.valid
+    assert bridge.bus is None
+    assert bridge.buses["/dev/tty.usbmodem_right"] is bus_right
+    assert bridge.buses["/dev/tty.usbmodem_left"] is bus_left
+
+    bridge.command_preset("pinch", hand_side="right")
+    right_before = bridge.read_hand_state(hand_side="right")["index"]
+    bridge.command_preset("power_grasp", hand_side="left")
+    right_after = bridge.read_hand_state(hand_side="right")["index"]
+    left_after = bridge.read_hand_state(hand_side="left")["index"]
+    assert right_before == right_after
+    assert left_after != right_after
+
+    # CARBON-R15-5: hybrid topology (1 hand on arm_bus_name, 1 hand on dedicated bus) quotes
+    # 1-PSU remediation (+$20.60), NOT 2-PSU (+$30.60 / $317.36).
+    with pytest.raises(BusCollisionError) as exc_hybrid:
+        validate_bus_topology(
+            [
+                HandConfig(side="right", start_id=7, bus_name="arm_shared"),
+                HandConfig(side="left", start_id=1, bus_name="left_dedicated"),
+            ],
+            arm_bus_name="arm_shared",
+            shared_physical_bus=False,
+            allow_mixed_protocol=False,
+        )
+    msg_hybrid = str(exc_hybrid.value)
+    assert "+$20.60 total" in msg_hybrid
+    assert "+$30.60" not in msg_hybrid and "$317.36" not in msg_hybrid
+
+    # CARBON-R15-5: _FrozenMapping is hashable -> BusValidationReport & BridgeCommandResult are
+    # hashable and provide strict JSON-serializable .to_dict() helpers.
+    cmd_res = bridge.command_preset("pinch", hand_side="right")
+    assert isinstance(hash(bridge.report), int)
+    assert isinstance(hash(cmd_res), int)
+    assert hash(bridge.report) == hash(copy.deepcopy(bridge.report))
+    assert hash(cmd_res) == hash(copy.deepcopy(cmd_res))
+    assert {bridge.report: 1}[bridge.report] == 1
+    assert {cmd_res: 2}[cmd_res] == 2
+
+    rep_json = json.loads(json.dumps(bridge.report.to_dict(), allow_nan=False))
+    assert rep_json["valid"] is True and rep_json["servo_count"] == 16
+    assert rep_json["allocations"]["right"]["index"] == [1, 2]
+    assert rep_json["allocations"]["left"]["index"] == [1, 2]
+
+    cmd_json = json.loads(json.dumps(cmd_res.to_dict(), allow_nan=False))
+    assert cmd_json["hand_side"] == "right"
+    assert isinstance(cmd_json["packets"]["1"], str) and cmd_json["packets"]["1"]
+    assert "flex_deg" in cmd_json["finger_poses"]["index"]
+
+    # OPUS-R15-2: dual-hand 2-PSU wiring topology explicitly documents split V+ rails,
+    # shared common GND, never paralleling bricks / no back-feed, pre-power isolation/0 V check,
+    # and the unmeasured single-board 10 A+ current bench-verify item.
+    guide_md = (BUILD_DIR / "BUILD_GUIDE.md").read_text(encoding="utf-8")
+    bom_md = (BUILD_DIR / "AMAZINGHAND-BOM.md").read_text(encoding="utf-8")
+    pair_csv = BOM_PAIR_PATH.read_text(encoding="utf-8")
+    for doc_name, doc_text in (
+        ("BUILD_GUIDE.md", guide_md),
+        ("AMAZINGHAND-BOM.md", bom_md),
+        ("bom_pair.csv", pair_csv),
+    ):
+        low = doc_text.lower()
+        assert "split" in low and "v+" in low, doc_name
+        assert "common" in low and "gnd" in low, doc_name
+        assert "back-feed" in low or "never parallel" in low or "never tie" in low, doc_name
+        assert "unmeasured" in low, doc_name
+    assert "0.0 V" in guide_md and "continuity" in guide_md.lower()
+    assert "mermaid" in guide_md
+
+
+
 
 
 

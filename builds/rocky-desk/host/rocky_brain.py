@@ -898,17 +898,25 @@ _POST_DIR_WINDOW_RE = re.compile(
     r")$",
     re.IGNORECASE,
 )
-_POST_DIR_HOLD_LEAVE_RE = re.compile(
-    r"\b(?:and|then)\s+leave\s+(?:the\s+|your\s+)?(?:left|right|up|down)\s+alone\b",
-    re.IGNORECASE,
-)
 _SPATIAL_CUE_RE = re.compile(
     r"\b(?P<left>left(?:wards?)?)\b"
     r"|\b(?P<right>right(?:wards?)?)\b"
     r"|\b(?P<up>up(?:wards?)?|upper|top|ceiling|sky)\b"
-    r"|\b(?P<down>down(?:wards?)?|lower|bottom|desk|floor)\b",
+    r"|\b(?P<down>down(?:wards?)?|lower|bottom|floor)\b"
+    r"|\b(?P<desk>desk)\b",
     re.IGNORECASE,
 )
+
+
+def _spatial_cue_conflicts(tok_dir: str, cue_group: str) -> bool:
+    """Return True when a secondary spatial cue contradicts the resolved direction.
+
+    ``desk`` contradicts upward tilt ("look up at the desk") but is compatible with
+    horizontal pan ("look left at the desk", "look right at my desk") and downward tilt.
+    """
+    if cue_group == "desk":
+        return tok_dir == "up"
+    return cue_group != tok_dir
 _SELF_CORRECTION_SEP_RE = re.compile(
     r"(?:\s*[\u2013\u2014\u2015]\s*|[,;:]\s*|\s+-\s+|\s+(?=no\b|i\s+mean\b))"
     r"\b(?:no\s*,?\s*wait|no|wait|i\s+mean|actually)\b"
@@ -996,12 +1004,11 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
                 continue
             # Reject any un-negated spatial/prepositional cue that contradicts the leading
             # direction (e.g. "look left at the right monitor", "look up at the floor",
-            # "look left at the top shelf"), while allowing agreeing landmarks and explicit
-            # negated contrasts ("not left", "leave the left alone").
-            cue_after = _POST_DIR_HOLD_LEAVE_RE.sub(" ", clean_after)
-            if any(
-                cue.lastgroup != tok.lastgroup
-                for span in (clean_prefix, cue_after)
+            # "look up at the desk", "look left at the top shelf"), while allowing neutral
+            # desk horizontal targets ("look left at the desk") and explicit negated contrasts.
+            if tok.lastgroup is not None and any(
+                cue.lastgroup is not None and _spatial_cue_conflicts(tok.lastgroup, cue.lastgroup)
+                for span in (clean_prefix, clean_after)
                 for cue in _SPATIAL_CUE_RE.finditer(span)
             ):
                 continue
@@ -1181,6 +1188,15 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
     )
 
 
+def _format_spoken_deg(deg: float) -> str:
+    """Format a signed head angle for spoken_reply without '-0 deg' or dropped fractions."""
+    rounded = _normalize_zero(round(deg, 2))
+    if rounded == 0.0:
+        return "+0 deg"
+    formatted = f"{rounded:+.2f}".rstrip("0").rstrip(".")
+    return f"{formatted} deg"
+
+
 class RockyBrain:
     """Stateful voice-command router and expressive head simulator for Rocky."""
 
@@ -1301,7 +1317,7 @@ class RockyBrain:
             self.eyelid_openness = 1.0
             return self._build_frame(
                 intent,
-                spoken_reply=f"Looking left ({self.pan_deg:+.0f} deg).",
+                spoken_reply=f"Looking left ({_format_spoken_deg(self.pan_deg)}).",
             )
 
         if intent == Intent.LOOK_RIGHT:
@@ -1317,7 +1333,7 @@ class RockyBrain:
             self.eyelid_openness = 1.0
             return self._build_frame(
                 intent,
-                spoken_reply=f"Looking right ({self.pan_deg:+.0f} deg).",
+                spoken_reply=f"Looking right ({_format_spoken_deg(self.pan_deg)}).",
             )
 
         if intent == Intent.LOOK_UP:
@@ -1333,7 +1349,7 @@ class RockyBrain:
             self.eyelid_openness = 1.0
             return self._build_frame(
                 intent,
-                spoken_reply=f"Looking up ({self.tilt_deg:+.0f} deg).",
+                spoken_reply=f"Looking up ({_format_spoken_deg(self.tilt_deg)}).",
             )
 
         if intent == Intent.LOOK_DOWN:
@@ -1349,7 +1365,7 @@ class RockyBrain:
             self.eyelid_openness = 0.85
             return self._build_frame(
                 intent,
-                spoken_reply=f"Looking down ({self.tilt_deg:+.0f} deg).",
+                spoken_reply=f"Looking down ({_format_spoken_deg(self.tilt_deg)}).",
             )
 
         if intent == Intent.CENTER:

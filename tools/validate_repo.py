@@ -1128,191 +1128,939 @@ class Validator:
         if blocked or not builds:
             return
         by_slug = {b.slug: b for b in builds}
+
+        def _row_by_id(build: bs.Build, row_id: str) -> bs.BomRow | None:
+            for row in build.rows:
+                if row.id == row_id:
+                    return row
+            return None
+
+        pair_rows: list[bs.BomRow] = []
         pair_total: Decimal | None = None
         if "amazinghand" in by_slug:
             for extra_path, extra_rows in by_slug["amazinghand"].extra_boms:
                 if extra_path.name == "bom_pair.csv":
-                    pair_total = sum((r.line_usd for r in extra_rows), bs.ZERO)
+                    pair_rows = list(extra_rows)
+                    pair_total = sum((r.line_usd for r in pair_rows), bs.ZERO)
                     break
 
-        def _check_amount(
-            rel: str,
-            text: str,
-            pattern: str,
-            expected: Decimal,
-            label: str,
-            *,
-            require_if_contains: str | None = None,
-        ) -> None:
-            m = re.search(pattern, text, flags=re.MULTILINE)
-            if m is None:
-                if require_if_contains and require_if_contains in text:
-                    self.error(
-                        "sync",
-                        rel,
-                        None,
-                        f"missing expected {label} cost figure ({bs.usd(expected)})",
-                    )
-                return
-            found = bs._decimal(m.group(1).replace(",", ""))
-            line_no = text.count("\n", 0, m.start()) + 1
-            if found is None or bs.to_money(found) != bs.to_money(expected):
-                self.error(
-                    "sync",
+        so101 = by_slug.get("so-101")
+        stringman = by_slug.get("stringman")
+        amazinghand = by_slug.get("amazinghand")
+        xlerobot = by_slug.get("xlerobot")
+        rocky = by_slug.get("rocky-desk")
+        hexapods = by_slug.get("hexapods")
+
+        ws_unit = (
+            row.unit_usd
+            if so101 is not None and (row := _row_by_id(so101, "SO101-ELC-01")) is not None
+            else None
+        )
+        psu_unit = (
+            row.unit_usd
+            if so101 is not None and (row := _row_by_id(so101, "SO101-PWR-01")) is not None
+            else None
+        )
+        so101_official_us = (
+            so101.total
+            - sum((r.line_usd for r in so101.rows if r.id in {"SO101-FIL-01", "SO101-VIS-01"}), bs.ZERO)
+            if so101 is not None
+            else None
+        )
+        sm_wave0 = (
+            sum((r.line_usd for r in stringman.rows if r.lead >= 7), bs.ZERO)
+            if stringman is not None
+            else None
+        )
+        sm_wave1 = (
+            sum((r.line_usd for r in stringman.rows if 0 < r.lead < 7), bs.ZERO)
+            if stringman is not None
+            else None
+        )
+        ah_1h_standalone = (
+            amazinghand.total + ws_unit + psu_unit
+            if amazinghand is not None and ws_unit is not None and psu_unit is not None
+            else None
+        )
+        ah_pair_3rd_board = (
+            pair_total + ws_unit
+            if pair_total is not None and ws_unit is not None
+            else None
+        )
+        ah_pair_1psu = (
+            pair_total + ws_unit + psu_unit
+            if pair_total is not None and ws_unit is not None and psu_unit is not None
+            else None
+        )
+        ah_pair_2psu = (
+            pair_total + ws_unit + (2 * psu_unit)
+            if pair_total is not None and ws_unit is not None and psu_unit is not None
+            else None
+        )
+        xle_laptop_skip = (
+            sum((r.line_usd for r in xlerobot.rows if r.id in {"XLE-06", "XLE-10B"}), bs.ZERO)
+            if xlerobot is not None
+            else None
+        )
+        xle_laptop_total = (
+            xlerobot.total - xle_laptop_skip
+            if xlerobot is not None and xle_laptop_skip is not None and xle_laptop_skip > bs.ZERO
+            else None
+        )
+        xle_combined = (
+            so101.total + xlerobot.total
+            if so101 is not None and xlerobot is not None
+            else None
+        )
+        xle_laptop_combined = (
+            so101.total + xle_laptop_total
+            if so101 is not None and xle_laptop_total is not None
+            else None
+        )
+        rocky_pla = (
+            sum(
+                (r.line_usd for r in rocky.rows if r.id == "ROCKY-11" or r.category == "filament"),
+                bs.ZERO,
+            )
+            if rocky is not None
+            else None
+        )
+        rocky_no_pla = (
+            rocky.total - rocky_pla
+            if rocky is not None and rocky_pla is not None and rocky_pla > bs.ZERO
+            else None
+        )
+
+        # Each anchor specifies (rel_path, regex, expected_per_capture_group, label, min_matches).
+        # Every capture group in EVERY match (not just the first match) is checked unconditionally.
+        anchors: list[tuple[str, str, tuple[Decimal, ...], str, int]] = []
+        registered_cost_docs: list[str] = []
+
+        def _register_doc(rel: str) -> None:
+            if rel not in registered_cost_docs:
+                registered_cost_docs.append(rel)
+
+        if so101 is not None:
+            rel = "builds/so-101/SO101-BUILD.md"
+            _register_doc(rel)
+            anchors.append(
+                (
                     rel,
-                    line_no,
-                    f"{label} states ${m.group(1)}, but BOM totals {bs.usd(expected)}",
+                    r"^\|\s*\*\*Honest all-in US-retail self-source total\*\*[^|\n]*\|[^|\n]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                    (so101.total,),
+                    "SO-101 all-in BOM total",
+                    1,
+                )
+            )
+            anchors.append(
+                (
+                    rel,
+                    r"^###\s+Self-Source\s*\(\$([0-9,]+\.\d{2})\s+US Retail",
+                    (so101.total,),
+                    "SO-101 self-source heading total",
+                    1,
+                )
+            )
+            if so101_official_us is not None:
+                anchors.append(
+                    (
+                        rel,
+                        r"^\|\s*\*\*US retail repriced official parts\*\*[^|\n]*\|[^|\n]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                        (so101_official_us,),
+                        "SO-101 US-retail official parts subtotal",
+                        1,
+                    )
+                )
+            if xlerobot is not None:
+                anchors.append(
+                    (
+                        rel,
+                        r"XLeRobot \(Phase 2\):[^`\n]*`\$([0-9,]+\.\d{2})`\s+realistic US-retail incremental",
+                        (xlerobot.total,),
+                        "SO-101 cross-ref XLeRobot incremental total",
+                        1,
+                    )
+                )
+            if xle_laptop_total is not None:
+                anchors.append(
+                    (
+                        rel,
+                        r"XLeRobot \(Phase 2\):[^\n]*or\s+`\$([0-9,]+\.\d{2})`\s+laptop-on-shelf",
+                        (xle_laptop_total,),
+                        "SO-101 cross-ref XLeRobot laptop-on-shelf total",
+                        1,
+                    )
                 )
 
-        guide_checks: list[tuple[str, str, str, Decimal, str, str | None]] = []
-        if "so-101" in by_slug:
-            guide_checks.append(
+        if stringman is not None:
+            rel = "builds/stringman/STRINGMAN-BUILD.md"
+            _register_doc(rel)
+            anchors.extend(
                 (
-                    "builds/so-101/SO101-BUILD.md",
-                    r"^\|\s*\*\*Honest all-in US-retail self-source total\*\*[^|]*\|[^|]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
-                    "SO-101 all-in BOM total",
-                    by_slug["so-101"].total,
-                    "Honest all-in US-retail self-source total",
-                    None,
+                    (
+                        rel,
+                        r"^\|\s*\*\*Total\*\*\s*\|\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                        (stringman.total,),
+                        "Stringman BOM table total",
+                        1,
+                    ),
+                    (
+                        rel,
+                        r"totalling\s+\$([0-9,]+\.\d{2})\b",
+                        (stringman.total,),
+                        "Stringman intro BOM total",
+                        1,
+                    ),
+                    (
+                        rel,
+                        r"\$([0-9,]+\.\d{2})\s+repo BOM\b",
+                        (stringman.total,),
+                        "Stringman repo BOM reference",
+                        3,
+                    ),
                 )
             )
-        if "stringman" in by_slug:
-            guide_checks.append(
+            sched_rel = "builds/stringman/ORDER_SCHEDULE.md"
+            _register_doc(sched_rel)
+            anchors.extend(
                 (
-                    "builds/stringman/STRINGMAN-BUILD.md",
-                    r"^\|\s*\*\*Total\*\*\s*\|\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
-                    "Stringman BOM total",
-                    by_slug["stringman"].total,
-                    "| **Total** |",
-                    None,
+                    (
+                        sched_rel,
+                        r"totals\s+\*\*\$([0-9,]+\.\d{2})\*\*",
+                        (stringman.total,),
+                        "Stringman order schedule intro total",
+                        1,
+                    ),
+                    (
+                        sched_rel,
+                        r"^\|\s*\*\*Total at BOM listed prices\*\*\s*\|[^|\n]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                        (stringman.total,),
+                        "Stringman order schedule summary total",
+                        1,
+                    ),
                 )
             )
-        if "amazinghand" in by_slug:
-            guide_checks.append(
+            if sm_wave0 is not None and sm_wave0 > bs.ZERO:
+                anchors.append(
+                    (
+                        sched_rel,
+                        r"Wave 0 subtotal:\s*\*\*\$([0-9,]+\.\d{2})\*\*",
+                        (sm_wave0,),
+                        "Stringman Wave 0 subtotal",
+                        1,
+                    )
+                )
+            if sm_wave1 is not None and sm_wave1 > bs.ZERO:
+                anchors.append(
+                    (
+                        sched_rel,
+                        r"Wave 1 subtotal:\s*\*\*\$([0-9,]+\.\d{2})\*\*",
+                        (sm_wave1,),
+                        "Stringman Wave 1 subtotal",
+                        1,
+                    )
+                )
+
+        if amazinghand is not None:
+            bom_rel = "builds/amazinghand/AMAZINGHAND-BOM.md"
+            guide_rel = "builds/amazinghand/BUILD_GUIDE.md"
+            _register_doc(bom_rel)
+            _register_doc(guide_rel)
+            anchors.extend(
                 (
-                    "builds/amazinghand/AMAZINGHAND-BOM.md",
-                    r"^\|\s*\*\*TOTAL \(1-Hand Whole-Spool Checkout\)\*\*[^|]*\|[^|]*\|[^|]*\|[^|]*\|[^|]*\|[^|]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
-                    "AmazingHand 1-hand BOM total",
-                    by_slug["amazinghand"].total,
-                    "TOTAL (1-Hand Whole-Spool Checkout)",
-                    None,
+                    (
+                        bom_rel,
+                        r"^\|\s*\*\*TOTAL \(1-Hand Whole-Spool Checkout\)\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\|[^|\n]*\|[^|\n]*\|[^|\n]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                        (amazinghand.total,),
+                        "AmazingHand 1-hand BOM total",
+                        1,
+                    ),
+                    (
+                        bom_rel,
+                        r"\*\*1-Hand Self-Sourced \(Whole-Spool Checkout\)\*\*\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*",
+                        (amazinghand.total,),
+                        "AmazingHand summary 1-hand total",
+                        1,
+                    ),
+                    (
+                        bom_rel,
+                        r"One-Hand Self-Sourced BOM — Exact\s+`\$([0-9,]+\.\d{2})`",
+                        (amazinghand.total,),
+                        "AmazingHand section 3 heading total",
+                        1,
+                    ),
+                    (
+                        bom_rel,
+                        r"of\s+`\$([0-9,]+\.\d{2})`\s+checkout",
+                        (amazinghand.total,),
+                        "AmazingHand bucket checkout reference",
+                        1,
+                    ),
+                    (
+                        bom_rel,
+                        r"Not Included in\s+`\$([0-9,]+\.\d{2})`\s+Base",
+                        (amazinghand.total,),
+                        "AmazingHand add-on base reference",
+                        1,
+                    ),
+                    (
+                        bom_rel,
+                        r"^\|\s*\*\*Cost \(USD\)\*\*\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s+checkout",
+                        (amazinghand.total,),
+                        "AmazingHand comparison table 1-hand total",
+                        1,
+                    ),
+                    (
+                        bom_rel,
+                        r"self-sourcing\s*\(\$([0-9,]+\.\d{2})\s+whole-spool",
+                        (amazinghand.total,),
+                        "AmazingHand takeaway 1-hand total",
+                        1,
+                    ),
                 )
             )
             if pair_total is not None:
-                guide_checks.append(
+                anchors.extend(
                     (
-                        "builds/amazinghand/AMAZINGHAND-BOM.md",
-                        r"^\|\s*\*\*Pair Whole-Spool Checkout \(`bom_pair\.csv`\)\*\*\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
-                        "AmazingHand pair BOM total",
-                        pair_total,
-                        "Pair Whole-Spool Checkout (`bom_pair.csv`)",
-                        None,
+                        (
+                            bom_rel,
+                            r"^\|\s*\*\*Pair Whole-Spool Checkout \(`bom_pair\.csv`\)\*\*\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                            (pair_total,),
+                            "AmazingHand pair BOM table total",
+                            1,
+                        ),
+                        (
+                            bom_rel,
+                            r"\*\*Pair Self-Sourced \(Whole-Spool Checkout\)\*\*\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*",
+                            (pair_total,),
+                            "AmazingHand summary pair total",
+                            1,
+                        ),
+                        (
+                            bom_rel,
+                            r"Pair Self-Sourced BOM \(`\$([0-9,]+\.\d{2})`\s+Whole-Spool Checkout",
+                            (pair_total,),
+                            "AmazingHand section 4 heading pair total",
+                            1,
+                        ),
+                        (
+                            bom_rel,
+                            r"^\|\s*\*\*Cost \(USD\)\*\*[^|\n]*\|[^|\n]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s+checkout",
+                            (pair_total,),
+                            "AmazingHand comparison table pair total",
+                            1,
+                        ),
                     )
                 )
-        if "xlerobot" in by_slug:
-            guide_checks.append(
-                (
-                    "builds/xlerobot/XLEROBOT-BUILD.md",
-                    r"Phase-2 XLeRobot incremental BOM [^\n]+?:\*\*\s*\*\*`\$([0-9,]+\.\d{2})`\*\*",
-                    "XLeRobot incremental BOM total",
-                    by_slug["xlerobot"].total,
-                    "Phase-2 XLeRobot incremental BOM",
-                    None,
-                )
-            )
-            if "so-101" in by_slug:
-                guide_checks.append(
+            if ah_1h_standalone is not None:
+                anchors.extend(
                     (
-                        "builds/xlerobot/XLEROBOT-BUILD.md",
-                        r"Reconciled US-retail combined cash-out [^\n]+?:\*\*\s*\*\*`\$([0-9,]+\.\d{2})`\*\*",
-                        "XLeRobot + SO-101 combined total",
-                        by_slug["so-101"].total + by_slug["xlerobot"].total,
-                        "Reconciled US-retail combined cash-out",
-                        None,
+                        (
+                            bom_rel,
+                            r"standalone\s*=\s*`\$([0-9,]+\.\d{2})`",
+                            (ah_1h_standalone,),
+                            "AmazingHand 1-hand standalone total",
+                            1,
+                        ),
+                        (
+                            bom_rel,
+                            r"->\s*\*\*`\$([0-9,]+\.\d{2})`\*\*\s+for 1 hand",
+                            (ah_1h_standalone,),
+                            "AmazingHand add-on 1-hand total",
+                            1,
+                        ),
+                        (
+                            guide_rel,
+                            r"bringing 1-hand checkout to\s+\*\*`\$([0-9,]+\.\d{2})`\*\*",
+                            (ah_1h_standalone,),
+                            "AmazingHand BUILD_GUIDE 1-hand total",
+                            1,
+                        ),
                     )
                 )
-        if "rocky-desk" in by_slug:
-            guide_checks.append(
+            if ah_pair_3rd_board is not None:
+                anchors.extend(
+                    (
+                        (
+                            bom_rel,
+                            r"\*\*Pair with 3rd Driver Board \(Sequential PSU\)\*\*\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*",
+                            (ah_pair_3rd_board,),
+                            "AmazingHand summary pair + 3rd board total",
+                            1,
+                        ),
+                        (
+                            bom_rel,
+                            r"^\|\s*\*\*Pair Cash-Out \(with 3rd driver board, sequential 5 V PSU\)\*\*\s*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                            (ah_pair_3rd_board,),
+                            "AmazingHand pair + 3rd board table total",
+                            1,
+                        ),
+                        (
+                            bom_rel,
+                            r"\(`\$([0-9,]+\.\d{2})`\s+w/\s+3rd board",
+                            (ah_pair_3rd_board,),
+                            "AmazingHand comparison pair + 3rd board total",
+                            1,
+                        ),
+                    )
+                )
+            if ah_pair_2psu is not None:
+                anchors.extend(
+                    (
+                        (
+                            bom_rel,
+                            r"\+\$30\.60[^$\n]{0,20}\$([0-9,]+\.\d{2})",
+                            (ah_pair_2psu,),
+                            "AmazingHand pair 2-PSU simultaneous baseline",
+                            4,
+                        ),
+                        (
+                            bom_rel,
+                            r"`\$([0-9,]+\.\d{2})`\s+pair simultaneous",
+                            (ah_pair_2psu,),
+                            "AmazingHand comparison pair 2-PSU baseline",
+                            1,
+                        ),
+                        (
+                            guide_rel,
+                            r"(?:\+\$30\.60`\s*->\s*`|\((?=`\$[0-9,]+\.\d{2}`\s+baseline\))`)\$([0-9,]+\.\d{2})`",
+                            (ah_pair_2psu,),
+                            "AmazingHand BUILD_GUIDE pair 2-PSU baseline",
+                            3,
+                        ),
+                    )
+                )
+            if ah_pair_1psu is not None:
+                anchors.extend(
+                    (
+                        (
+                            bom_rel,
+                            r"(?:downgrade\s*\(`?\+\$20\.60`?\):\s*\*\*`?|\+\$20\.60`\s*=\s*\*\*|\+\$20\.60`\s*->\s*`|or\s+`)\$([0-9,]+\.\d{2})`?\*?\*?(?:\)|\s+(?:only|1-PSU))",
+                            (ah_pair_1psu,),
+                            "AmazingHand pair 1-PSU downgrade total",
+                            4,
+                        ),
+                        (
+                            guide_rel,
+                            r"(?:brick at\s+\*\*`|brick at\s+`|brick\s+\(`)\$([0-9,]+\.\d{2})`",
+                            (ah_pair_1psu,),
+                            "AmazingHand BUILD_GUIDE pair 1-PSU downgrade total",
+                            3,
+                        ),
+                    )
+                )
+
+        if xlerobot is not None:
+            rel = "builds/xlerobot/XLEROBOT-BUILD.md"
+            _register_doc(rel)
+            anchors.extend(
                 (
-                    "builds/rocky-desk/ROCKY-BUILD.md",
-                    r"^\|\s*\*\*Total\*\*\s*\|[^|]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
-                    "Rocky BOM total",
-                    by_slug["rocky-desk"].total,
-                    "| **Total** |",
-                    None,
+                    (
+                        rel,
+                        r"Phase-2 XLeRobot incremental BOM [^\n]+?:\*\*\s*\*\*`\$([0-9,]+\.\d{2})`\*\*",
+                        (xlerobot.total,),
+                        "XLeRobot intro incremental BOM total",
+                        1,
+                    ),
+                    (
+                        rel,
+                        r"^\|\s*\|\s*\|\s*\*\*Phase-2 Incremental Subtotal \(with Pi 5 kit\)\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\|\s*\*\*`\$([0-9,]+\.\d{2})`\*\*\s*\|",
+                        (xlerobot.total,),
+                        "XLeRobot table incremental subtotal",
+                        1,
+                    ),
                 )
             )
-        if "hexapods" in by_slug:
-            guide_checks.append(
+            if xle_laptop_total is not None:
+                anchors.extend(
+                    (
+                        (
+                            rel,
+                            r"^\|\s*\|\s*\|\s*\*\*Phase-2 Incremental Subtotal \(Laptop-on-Shelf[^\n]*\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\|\s*\*\*`\$([0-9,]+\.\d{2})`\*\*\s*\|",
+                            (xle_laptop_total,),
+                            "XLeRobot table laptop-on-shelf subtotal",
+                            1,
+                        ),
+                        (
+                            rel,
+                            r"`\$([0-9,]+\.\d{2})`\s+(?:in Laptop-on-Shelf mode skipping|incremental\s*/)",
+                            (xle_laptop_total,),
+                            "XLeRobot laptop-on-shelf incremental reference",
+                            2,
+                        ),
+                    )
+                )
+            if so101 is not None and xle_combined is not None:
+                anchors.extend(
+                    (
+                        (
+                            rel,
+                            r"Phase-1 SO-101 US-retail all-in carry-over[^\n]*:\*\*\s*\*\*`\$([0-9,]+\.\d{2})`\*\*",
+                            (so101.total,),
+                            "XLeRobot Phase-1 SO-101 carry-over total",
+                            1,
+                        ),
+                        (
+                            rel,
+                            r"Phase-1\s+`\$([0-9,]+\.\d{2})`\s*\+\s*Phase-2\s+`\$([0-9,]+\.\d{2})`",
+                            (so101.total, xlerobot.total),
+                            "XLeRobot Phase-1 + Phase-2 addends",
+                            2,
+                        ),
+                        (
+                            rel,
+                            r"Reconciled US-retail combined cash-out [^\n]+?:\*\*\s*\*\*`\$([0-9,]+\.\d{2})`\*\*",
+                            (xle_combined,),
+                            "XLeRobot intro combined total",
+                            1,
+                        ),
+                        (
+                            rel,
+                            r"^\|\s*\|\s*\|\s*\*\*Reconciled US-Retail Combined Total \(Phase-1[^\n]*\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\|\s*\*\*`\$([0-9,]+\.\d{2})`\*\*\s*\|",
+                            (xle_combined,),
+                            "XLeRobot table combined total",
+                            1,
+                        ),
+                    )
+                )
+            if so101 is not None and xle_laptop_total is not None and xle_laptop_combined is not None:
+                anchors.extend(
+                    (
+                        (
+                            rel,
+                            r"\(\*\*`\$([0-9,]+\.\d{2})`\*\*\s+in Laptop-on-Shelf mode\)",
+                            (xle_laptop_combined,),
+                            "XLeRobot intro laptop-on-shelf combined total",
+                            1,
+                        ),
+                        (
+                            rel,
+                            r"^\|\s*\|\s*\|\s*\*\*Reconciled US-Retail Combined Total \(Laptop-on-Shelf:\s*`\$([0-9,]+\.\d{2})`\s*\+\s*`\$([0-9,]+\.\d{2})`\)\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\|\s*\*\*`\$([0-9,]+\.\d{2})`\*\*\s*\|",
+                            (so101.total, xle_laptop_total, xle_laptop_combined),
+                            "XLeRobot table laptop-on-shelf combined total",
+                            1,
+                        ),
+                        (
+                            rel,
+                            r"/\s*`\$([0-9,]+\.\d{2})`\s+combined\)",
+                            (xle_laptop_combined,),
+                            "XLeRobot cost-cut laptop-on-shelf combined total",
+                            1,
+                        ),
+                    )
+                )
+
+        if rocky is not None:
+            rel = "builds/rocky-desk/ROCKY-BUILD.md"
+            _register_doc(rel)
+            anchors.append(
                 (
-                    "builds/hexapods/HEXAPOD-GUIDE.md",
-                    r"^\*\*BOM total \(estimate, not ordered\):\s*\$([0-9,]+\.\d{2})\*\*",
-                    "Hexapods BOM total",
-                    by_slug["hexapods"].total,
-                    "**BOM total (estimate, not ordered):",
-                    None,
+                    rel,
+                    r"^\|\s*\*\*Total\*\*\s*\|[^|\n]*\|\s*\*\*\$([0-9,]+\.\d{2})\*\*\s*\|",
+                    (rocky.total,),
+                    "Rocky BOM table total",
+                    1,
+                )
+            )
+            if rocky_no_pla is not None:
+                anchors.extend(
+                    (
+                        (
+                            rel,
+                            r"lowest-cost\s*\(\$([0-9,]+\.\d{2})\s+whole-spool standalone\s*/\s*\$([0-9,]+\.\d{2})\s+hardware-only",
+                            (rocky.total, rocky_no_pla),
+                            "Rocky intro standalone/hardware-only totals",
+                            1,
+                        ),
+                        (
+                            rel,
+                            r"Hardware-only parts total\s+\*\*\$([0-9,]+\.\d{2})\*\*",
+                            (rocky_no_pla,),
+                            "Rocky shared-spool hardware-only total",
+                            1,
+                        ),
+                    )
+                )
+            if so101 is not None:
+                anchors.append(
+                    (
+                        rel,
+                        r"`SO-101`\s+arms\s+`\$([0-9,]+\.\d{2})`",
+                        (so101.total,),
+                        "Rocky cross-ref SO-101 total",
+                        1,
+                    )
+                )
+            if amazinghand is not None:
+                anchors.append(
+                    (
+                        rel,
+                        r"`AmazingHand`\s+`\$([0-9,]+\.\d{2})`\s+whole-spool",
+                        (amazinghand.total,),
+                        "Rocky cross-ref AmazingHand total",
+                        1,
+                    )
+                )
+            if stringman is not None:
+                anchors.append(
+                    (
+                        rel,
+                        r"`Stringman`\s+`\$([0-9,]+\.\d{2})`",
+                        (stringman.total,),
+                        "Rocky cross-ref Stringman total",
+                        1,
+                    )
+                )
+
+        if hexapods is not None:
+            rel = "builds/hexapods/HEXAPOD-GUIDE.md"
+            _register_doc(rel)
+            anchors.extend(
+                (
+                    (
+                        rel,
+                        r"^\*\*BOM total \(estimate, not ordered\):\s*\$([0-9,]+\.\d{2})\*\*",
+                        (hexapods.total,),
+                        "Hexapods BOM total",
+                        1,
+                    ),
+                    (
+                        rel,
+                        r"lines,\s*\$([0-9,]+\.\d{2})\s+estimated",
+                        (hexapods.total,),
+                        "Hexapods overview BOM total",
+                        1,
+                    ),
                 )
             )
 
-        for rel, pattern, label, expected, marker, _ in guide_checks:
-            doc_path = self.root / rel
-            if not doc_path.is_file():
-                continue
-            text = bs.read_text(doc_path)
-            if text is None:
-                continue
-            _check_amount(rel, text, pattern, expected, label, require_if_contains=marker)
+        if so101 is not None:
+            roadmap_rel = "ROADMAP.md"
+            _register_doc(roadmap_rel)
+            anchors.append(
+                (
+                    roadmap_rel,
+                    r"at US-retail BOM prices\s*\(\$([0-9,]+\.\d{2})\s+vs\s+\$259",
+                    (so101.total,),
+                    "ROADMAP SO-101 US-retail BOM total",
+                    1,
+                )
+            )
 
         portfolio_rel = "study/TOTAL_KINEMATICS_PORTFOLIO.md"
-        portfolio_path = self.root / portfolio_rel
-        if portfolio_path.is_file():
-            ptext = bs.read_text(portfolio_path)
-            if ptext is not None:
-                if "so-101" in by_slug:
-                    _check_amount(
+        _register_doc(portfolio_rel)
+        if so101 is not None:
+            anchors.append(
+                (
+                    portfolio_rel,
+                    r'SO101\["SO-101 Pair \(\$([0-9,]+\.\d{2})\s+US retail',
+                    (so101.total,),
+                    "Portfolio mermaid SO-101 total",
+                    1,
+                )
+            )
+            if so101_official_us is not None:
+                anchors.append(
+                    (
                         portfolio_rel,
-                        ptext,
+                        r"^\|\s*\*\*1\.\s*SO-101\*\*[^|\n]*\|[^|\n]*\|[^|\n]*US retail official parts\s+`\$([0-9,]+\.\d{2})`[^|\n]*\*\*All-in `\$([0-9,]+\.\d{2})`\*\*",
+                        (so101_official_us, so101.total),
+                        "Portfolio SO-101 US-retail & all-in totals",
+                        1,
+                    )
+                )
+            else:
+                anchors.append(
+                    (
+                        portfolio_rel,
                         r"^\|\s*\*\*1\.\s*SO-101\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\*\*All-in `\$([0-9,]+\.\d{2})`\*\*",
-                        by_slug["so-101"].total,
+                        (so101.total,),
                         "Portfolio SO-101 all-in total",
-                        require_if_contains="**1. SO-101**",
+                        1,
                     )
-                if "stringman" in by_slug:
-                    _check_amount(
+                )
+        if stringman is not None:
+            anchors.extend(
+                (
+                    (
                         portfolio_rel,
-                        ptext,
-                        r"^\|\s*\*\*2\.\s*Stringman\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\*\*`\$([0-9,]+\.\d{2})` repo BOM\*\*",
-                        by_slug["stringman"].total,
+                        r'SM\["Stringman Arpeggio \(\$([0-9,]+\.\d{2})\s+BOM',
+                        (stringman.total,),
+                        "Portfolio mermaid Stringman total",
+                        1,
+                    ),
+                    (
+                        portfolio_rel,
+                        r"^\|\s*\*\*B3\b[^\n]*on a\s+`\$([0-9,]+\.\d{2})`\s+ceiling rig",
+                        (stringman.total,),
+                        "Portfolio B3 Stringman total",
+                        1,
+                    ),
+                    (
+                        portfolio_rel,
+                        r"^\|\s*\*\*2\.\s*Stringman\*\*[^|\n]*\|[^|\n]*\|[^|\n]*\*\*`\$([0-9,]+\.\d{2})`\s+repo BOM\*\*",
+                        (stringman.total,),
                         "Portfolio Stringman repo BOM total",
-                        require_if_contains="**2. Stringman**",
-                    )
-                if "amazinghand" in by_slug:
-                    _check_amount(
+                        1,
+                    ),
+                )
+            )
+        if amazinghand is not None:
+            anchors.extend(
+                (
+                    (
                         portfolio_rel,
-                        ptext,
+                        r'AH\["AmazingHand \(\$([0-9,]+\.\d{2})\s+DIY',
+                        (amazinghand.total,),
+                        "Portfolio mermaid AmazingHand total",
+                        1,
+                    ),
+                    (
+                        portfolio_rel,
+                        r"^\|\s*\*\*B2\b[^\n]*or\s+`\$([0-9,]+\.\d{2})`\s+whole-spool",
+                        (amazinghand.total,),
+                        "Portfolio B2 AmazingHand total",
+                        1,
+                    ),
+                    (
+                        portfolio_rel,
                         r"^\|\s*\*\*3\.\s*AmazingHand\*\*[^|\n]*\|[^|\n]*\|[^|\n]*DIY single whole-spool:\s*`\$([0-9,]+\.\d{2})`",
-                        by_slug["amazinghand"].total,
+                        (amazinghand.total,),
                         "Portfolio AmazingHand single whole-spool total",
-                        require_if_contains="**3. AmazingHand**",
-                    )
-                    if pair_total is not None:
-                        _check_amount(
-                            portfolio_rel,
-                            ptext,
-                            r"^\|\s*\*\*3\.\s*AmazingHand\*\*[^|\n]*\|[^|\n]*\|[^|\n]*Pair whole-spool:\s*\*\*`\$([0-9,]+\.\d{2})`\*\*",
-                            pair_total,
-                            "Portfolio AmazingHand pair whole-spool total",
-                            require_if_contains="**3. AmazingHand**",
-                        )
-                if "xlerobot" in by_slug:
-                    _check_amount(
+                        1,
+                    ),
+                )
+            )
+            if (
+                pair_total is not None
+                and ah_pair_3rd_board is not None
+                and ah_pair_2psu is not None
+                and ah_pair_1psu is not None
+            ):
+                anchors.append(
+                    (
                         portfolio_rel,
-                        ptext,
-                        r"^\|\s*\*\*B1\b[^|\n]*\|[^|\n]*\|[^|\n]*\*\*`XLeRobot`\*\* \(`\$([0-9,]+\.\d{2})` repo BOM",
-                        by_slug["xlerobot"].total,
-                        "Portfolio XLeRobot repo BOM total",
-                        require_if_contains="**`XLeRobot`** (`$",
+                        r"^\|\s*\*\*3\.\s*AmazingHand\*\*[^|\n]*\|[^|\n]*\|[^|\n]*Pair whole-spool:\s*\*\*`\$([0-9,]+\.\d{2})`\*\*\s*\(`\$([0-9,]+\.\d{2})`\s+with optional 3rd[^|\n]*`\$([0-9,]+\.\d{2})`\s+full simultaneous baseline[^|\n]*or\s+`\$([0-9,]+\.\d{2})`\s+1-PSU",
+                        (pair_total, ah_pair_3rd_board, ah_pair_2psu, ah_pair_1psu),
+                        "Portfolio AmazingHand pair whole-spool & add-on totals",
+                        1,
                     )
+                )
+        if xlerobot is not None:
+            if xle_laptop_total is not None:
+                anchors.extend(
+                    (
+                        (
+                            portfolio_rel,
+                            r'XLE\["XLeRobot Phase 2 \(\$([0-9,]+\.\d{2})\s+repo BOM\s*/\s*\$([0-9,]+\.\d{2})\s+laptop-on-shelf',
+                            (xlerobot.total, xle_laptop_total),
+                            "Portfolio mermaid XLeRobot totals",
+                            1,
+                        ),
+                        (
+                            portfolio_rel,
+                            r"^\|\s*\*\*B1\b[^|\n]*\|[^|\n]*\|[^|\n]*\*\*`XLeRobot`\*\* \(`\$([0-9,]+\.\d{2})`\s+repo BOM\s*/\s*`\$([0-9,]+\.\d{2})`\s+laptop-on-shelf",
+                            (xlerobot.total, xle_laptop_total),
+                            "Portfolio B1 XLeRobot totals",
+                            1,
+                        ),
+                    )
+                )
+            else:
+                anchors.append(
+                    (
+                        portfolio_rel,
+                        r"^\|\s*\*\*B1\b[^|\n]*\|[^|\n]*\|[^|\n]*\*\*`XLeRobot`\*\* \(`\$([0-9,]+\.\d{2})`\s+repo BOM",
+                        (xlerobot.total,),
+                        "Portfolio B1 XLeRobot total",
+                        1,
+                    )
+                )
+
+        # Read each registered cost doc once. Minimal unit-test fixture repos create 1-line
+        # "# Build Name" stub guides with zero "$" figures; skip cost-total checks only when
+        # NONE of the registered docs carry any "$" cost prose. In any real checkout (where
+        # cost docs exist), EVERY registered doc must be present, readable, and pass EVERY
+        # anchor unconditionally (no label-based self-disabling).
+        raw_texts: dict[str, str | None] = {}
+        for rel in registered_cost_docs:
+            doc_path = self.root / rel
+            raw_texts[rel] = bs.read_text(doc_path) if doc_path.is_file() else None
+        if not any(text is not None and "$" in text for text in raw_texts.values()):
+            return
+
+        doc_texts: dict[str, str] = {}
+        for rel in registered_cost_docs:
+            doc_path = self.root / rel
+            if not doc_path.is_file():
+                self.error("sync", rel, None, "missing expected cost documentation file")
+                continue
+            text = raw_texts[rel]
+            if text is None:
+                self.error("sync", rel, None, "cannot read cost documentation file as UTF-8")
+                continue
+            doc_texts[rel] = text
+
+        for rel, pattern, expected_tuple, label, min_matches in anchors:
+            text = doc_texts.get(rel)
+            if text is None:
+                continue
+            matches = list(re.finditer(pattern, text, flags=re.MULTILINE))
+            if len(matches) < min_matches:
+                exp_str = ", ".join(bs.usd(e) for e in expected_tuple)
+                self.error(
+                    "sync",
+                    rel,
+                    None,
+                    f"missing expected {label} cost figure ({exp_str}; "
+                    f"found {len(matches)}, expected >= {min_matches})",
+                )
+                continue
+            for match in matches:
+                line_no = text.count("\n", 0, match.start()) + 1
+                for idx, expected in enumerate(expected_tuple, start=1):
+                    raw_amt = match.group(idx)
+                    found = bs.parse_decimal(raw_amt.replace(",", ""))
+                    if found is None or bs.to_money(found) != bs.to_money(expected):
+                        self.error(
+                            "sync",
+                            rel,
+                            line_no,
+                            f"{label} states ${raw_amt}, but BOM totals {bs.usd(expected)}",
+                        )
+
+        # Layer 2 safety net: across build-local cost docs, verify every bolded "$NNN.NN" and
+        # every exact "$NNN.NN" on a total/subtotal/all-in/cash-out/checkout line belongs to the
+        # set of BOM-derived amounts, row prices, category/wave subtotals, or catalog benchmarks.
+        allowed_amounts: set[Decimal] = {bs.ZERO}
+        for build in builds:
+            allowed_amounts.add(bs.to_money(build.total))
+            cat_sums: dict[str, Decimal] = {}
+            for row in build.rows:
+                allowed_amounts.add(bs.to_money(row.unit_usd))
+                allowed_amounts.add(bs.to_money(row.line_usd))
+                cat_sums[row.category] = cat_sums.get(row.category, bs.ZERO) + row.line_usd
+            for subtotal in cat_sums.values():
+                allowed_amounts.add(bs.to_money(subtotal))
+            for _, extra_rows in build.extra_boms:
+                allowed_amounts.add(bs.to_money(sum((r.line_usd for r in extra_rows), bs.ZERO)))
+                for row in extra_rows:
+                    allowed_amounts.add(bs.to_money(row.unit_usd))
+                    allowed_amounts.add(bs.to_money(row.line_usd))
+            if build.info:
+                for _, cmp_raw in build.info.compare:
+                    cmp_dec = bs.parse_decimal(cmp_raw)
+                    if cmp_dec is not None:
+                        allowed_amounts.add(bs.to_money(cmp_dec))
+        for derived in (
+            pair_total,
+            ws_unit,
+            psu_unit,
+            so101_official_us,
+            sm_wave0,
+            sm_wave1,
+            ah_1h_standalone,
+            ah_pair_3rd_board,
+            ah_pair_1psu,
+            ah_pair_2psu,
+            xle_laptop_skip,
+            xle_laptop_total,
+            xle_combined,
+            xle_laptop_combined,
+            rocky_pla,
+            rocky_no_pla,
+        ):
+            if derived is not None:
+                allowed_amounts.add(bs.to_money(derived))
+        if ws_unit is not None and psu_unit is not None:
+            allowed_amounts.add(bs.to_money(ws_unit + psu_unit))
+            allowed_amounts.add(bs.to_money(ws_unit + 2 * psu_unit))
+            allowed_amounts.add(bs.to_money(2 * psu_unit))
+        if amazinghand is not None:
+            ah_fil = sum((r.line_usd for r in amazinghand.rows if r.category == "filament"), bs.ZERO)
+            allowed_amounts.add(bs.to_money(ah_fil))
+            ah_pla_row = _row_by_id(amazinghand, "ah-filament-pla")
+            ah_tpe_row = _row_by_id(amazinghand, "ah-filament-tpe")
+            prorated_pla = (
+                bs.to_money(ah_pla_row.line_usd * Decimal("0.18"))
+                if ah_pla_row is not None
+                else Decimal("2.70")
+            )
+            prorated_tpe = (
+                bs.to_money(ah_tpe_row.line_usd * Decimal("0.07"))
+                if ah_tpe_row is not None
+                else Decimal("1.96")
+            )
+            prorated_1h = bs.to_money(prorated_pla + prorated_tpe)
+            prorated_pair = bs.to_money(2 * prorated_1h)
+            ah_parts_1h = bs.to_money(amazinghand.total - ah_fil + prorated_1h)
+            allowed_amounts.update({prorated_pla, prorated_tpe, prorated_1h, prorated_pair, ah_parts_1h})
+            allowed_amounts.add(bs.to_money(amazinghand.total - Decimal("99.00")))
+            allowed_amounts.add(bs.to_money(ah_parts_1h - Decimal("99.00")))
+            if pair_total is not None:
+                allowed_amounts.add(bs.to_money(pair_total - ah_fil + prorated_pair))
+            for ah_bucket_ids in (
+                {"ah-rod-m2-threaded", "ah-pins-d2x10", "ah-pins-d2x16", "ah-bushing-igus-gfm0608"},
+                {"ah-bus-cables-3pin", "ah-wrist-mount-hw"},
+                {"ah-rod-m2-threaded", "ah-pins-d2x10", "ah-pins-d2x16", "ah-fasteners-m2-m3"},
+            ):
+                allowed_amounts.add(
+                    bs.to_money(sum((r.line_usd for r in amazinghand.rows if r.id in ah_bucket_ids), bs.ZERO))
+                )
+            if pair_rows:
+                allowed_amounts.add(
+                    bs.to_money(
+                        sum(
+                            (
+                                r.line_usd
+                                for r in pair_rows
+                                if r.id in {"ah-bus-cables-3pin", "ah-wrist-mount-hw"}
+                            ),
+                            bs.ZERO,
+                        )
+                    )
+                )
+        if stringman is not None:
+            sm_rem = sum(
+                (r.line_usd for r in stringman.rows if r.id in {f"SM-{n:02d}" for n in range(9, 15)}),
+                bs.ZERO,
+            )
+            allowed_amounts.add(bs.to_money(sm_rem))
+            allowed_amounts.add(Decimal("634.05"))  # documented upstream Neufangled benchmark
+        if rocky is not None:
+            allowed_amounts.add(Decimal("3.00"))  # ~200g PLA+ prorated share note
+        if so101 is not None:
+            allowed_amounts.add(bs.to_money(so101.total - Decimal("259.00")))  # vs WowRobo $259
+
+        bold_usd_re = re.compile(r"\*\*`?\$([0-9,]+\.\d{2})`?\*\*(?!\s*/\s*mo(?:nth)?\b)", re.IGNORECASE)
+        total_line_re = re.compile(r"\b(?:total|subtotal|all-in|cash-out|checkout)\b", re.IGNORECASE)
+        exact_usd_re = re.compile(r"(?<![~≈])\$([0-9,]+\.\d{2})(?!\s*/\s*mo(?:nth)?\b)", re.IGNORECASE)
+        monthly_line_re = re.compile(r"/\s*mo(?:nth)?\b", re.IGNORECASE)
+
+        build_local_docs = {
+            rel for rel in registered_cost_docs if rel.startswith("builds/")
+        }
+        for rel in sorted(build_local_docs):
+            text = doc_texts.get(rel)
+            if text is None:
+                continue
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                if monthly_line_re.search(line):
+                    continue
+                suspects: list[str] = [m.group(1) for m in bold_usd_re.finditer(line)]
+                if total_line_re.search(line):
+                    for m in exact_usd_re.finditer(line):
+                        if m.group(1) not in suspects:
+                            suspects.append(m.group(1))
+                for raw_amt in suspects:
+                    amt = bs.parse_decimal(raw_amt.replace(",", ""))
+                    if amt is None or bs.to_money(amt) not in allowed_amounts:
+                        self.error(
+                            "sync",
+                            rel,
+                            line_no,
+                            f"unreconciled cost figure ${raw_amt} does not match any BOM total or line item",
+                        )
 
 
 def validate(root: Path, *, allow_empty_builds: bool = False, strict: bool = False) -> Report:

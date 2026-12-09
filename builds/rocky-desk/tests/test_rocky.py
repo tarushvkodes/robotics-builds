@@ -1808,6 +1808,46 @@ def test_r15_eu_decimal_angles_and_contradictory_spatial_targets(
     assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
 
 
+@pytest.mark.parametrize(
+    ("cmd", "expected_intent", "expected_pan", "expected_tilt", "expected_reply_part"),
+    [
+        # CARBON-R15-3: horizontal gaze commands targeting the desk resolve cleanly
+        ("look left at the desk", rocky_brain.Intent.LOOK_LEFT, -45.0, 0.0, "(-45 deg)"),
+        ("look left at my desk", rocky_brain.Intent.LOOK_LEFT, -45.0, 0.0, "(-45 deg)"),
+        ("look right at the desk", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0, "(+45 deg)"),
+        ("look right at my desk", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0, "(+45 deg)"),
+        ("look left 20 degrees at the desk", rocky_brain.Intent.LOOK_LEFT, -20.0, 0.0, "(-20 deg)"),
+        ("look down at the desk", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0, "(-20 deg)"),
+        # Contradictions still return UNKNOWN
+        ("look up at the desk", rocky_brain.Intent.UNKNOWN, 0.0, 0.0, "did not catch"),
+        ("look left at the right desk", rocky_brain.Intent.UNKNOWN, 0.0, 0.0, "did not catch"),
+        ("look up at the floor", rocky_brain.Intent.UNKNOWN, 0.0, 0.0, "did not catch"),
+        ("look left at the right monitor", rocky_brain.Intent.UNKNOWN, 0.0, 0.0, "did not catch"),
+        # CARBON-R15-3: fractional & tiny negative angles never emit "-0 deg" in spoken_reply
+        ("look left 0,125°", rocky_brain.Intent.LOOK_LEFT, -0.12, 0.0, "(-0.12 deg)"),
+        ("look down 0.2 degrees", rocky_brain.Intent.LOOK_DOWN, 0.0, -0.2, "(-0.2 deg)"),
+        ("look left 0,001°", rocky_brain.Intent.LOOK_LEFT, 0.0, 0.0, "(+0 deg)"),
+        ("look right 0,050°", rocky_brain.Intent.LOOK_RIGHT, 0.05, 0.0, "(+0.05 deg)"),
+        ("look up 0,125 degrees", rocky_brain.Intent.LOOK_UP, 0.0, 0.12, "(+0.12 deg)"),
+    ],
+)
+def test_r16_horizontal_desk_targets_and_spoken_fractional_degrees(
+    cmd: str,
+    expected_intent: Any,
+    expected_pan: float,
+    expected_tilt: float,
+    expected_reply_part: str,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(cmd)
+    assert parsed.intent == expected_intent, (cmd, parsed)
+    frame = rocky_brain.RockyBrain().handle_command(cmd)
+    assert frame.intent == expected_intent.value, (cmd, frame)
+    assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (cmd, frame)
+    assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
+    assert "-0 deg" not in frame.spoken_reply, (cmd, frame.spoken_reply)
+    assert expected_reply_part in frame.spoken_reply, (cmd, frame.spoken_reply)
+
+
 
 
 

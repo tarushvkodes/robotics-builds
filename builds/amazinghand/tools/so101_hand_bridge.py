@@ -218,6 +218,9 @@ class _FrozenMapping(Mapping[Any, Any]):
             return dict(self._data) == dict(other)
         return NotImplemented
 
+    def __hash__(self) -> int:
+        return hash(frozenset(self._data.items()))
+
     def __repr__(self) -> str:
         return f"_FrozenMapping({dict(self._data)!r})"
 
@@ -617,6 +620,18 @@ class BusValidationReport:
         )
         object.__setattr__(self, "allocations", frozen_allocs)
 
+    def to_dict(self) -> dict[str, Any]:
+        """Return a plain, JSON-serializable dictionary representation of this report."""
+        return {
+            "valid": self.valid,
+            "allocations": {
+                side: {finger: list(pair) for finger, pair in fmap.items()}
+                for side, fmap in self.allocations.items()
+            },
+            "servo_count": self.servo_count,
+            "warnings": list(self.warnings),
+        }
+
 
 @dataclass(frozen=True)
 class BridgeCommandResult:
@@ -634,6 +649,20 @@ class BridgeCommandResult:
             val = getattr(self, attr)
             if not isinstance(val, _FrozenMapping):
                 object.__setattr__(self, attr, _FrozenMapping(val))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a plain, JSON-serializable dictionary representation of this command result."""
+        return {
+            "hand_side": self.hand_side,
+            "finger_poses": {
+                finger: {"flex_deg": pose.flex_deg, "abd_deg": pose.abd_deg}
+                for finger, pose in self.finger_poses.items()
+            },
+            "servo_angles_deg": dict(self.servo_angles_deg),
+            "servo_ticks": dict(self.servo_ticks),
+            "packets": {sid: pkt.hex(" ") for sid, pkt in self.packets.items()},
+            "any_clamped": self.any_clamped,
+        }
 
 
 # Soft-grip preset poses tailored for flexible Filaflex 82A / eSUN TPE 83A finger shells
@@ -777,13 +806,20 @@ def validate_bus_topology(
 
     safe_arm_bus = _require_bus_name("arm_bus_name", arm_bus_name)
     hand_list = list(hands)
-    if len(hand_list) > 1:
+    hands_sharing_arm_bus = sum(
+        1
+        for h in hand_list
+        if shared_physical_bus or (_require_bus_name("hand.bus_name", h.bus_name) == safe_arm_bus)
+    )
+    if hands_sharing_arm_bus > 1:
         psu_remediation = (
             "dedicated 3rd Waveshare driver board ($10.60, WS-25514) + "
-            "2x dedicated 5 V / 5 A PSUs ($20.00, 2x PSU-5V-5A-5521, one per hand; "
+            "2x dedicated 5 V / 5 A PSUs ($20.00, 2x PSU-5V-5A-5521, one per hand on separate "
+            "split V+ rails with shared common GND — never tied together in parallel / no back-feed; "
             "+$30.60 total -> $317.36 baseline for 16x SCS0009 ~6.4 A rated draw; "
-            "or a single regulated 5 V / 10 A+ rail; downgrade to 1x PSU-5V-5A-5521 "
-            "at +$20.60 / $307.36 only if inline bench ammeter testing confirms < 4.0 A)"
+            "or a single regulated 5 V / 10 A+ rail with bench-verified board input current; "
+            "downgrade to 1x PSU-5V-5A-5521 at +$20.60 / $307.36 only if inline bench ammeter "
+            "testing confirms < 4.0 A)"
         )
     else:
         psu_remediation = (
@@ -1143,7 +1179,7 @@ class SO101HandBridge:
     def __init__(
         self,
         hands: Sequence[HandConfig],
-        bus: SCSBusAdapter,
+        bus: SCSBusAdapter | Mapping[str, SCSBusAdapter],
         *,
         kinematics: DifferentialKinematicsParams | None = None,
         arm_bus_name: str = "sts_arm_bus",
@@ -1151,24 +1187,104 @@ class SO101HandBridge:
         shared_physical_bus: bool = False,
         allow_mixed_protocol: bool = False,
     ) -> None:
-        bus_v = validate_supply_voltage(bus.supply_voltage_v)
+        hand_list = list(hands)
+        single_bus_v: float | None = None
+        normalized_buses: dict[str, SCSBusAdapter] | None = None
+        if isinstance(bus, Mapping):
+            normalized_buses = {}
+            for raw_bus_name, adapter in bus.items():
+                key = _require_bus_name("bus key", raw_bus_name)
+                if key in normalized_buses:
+                    raise ValueError(
+                        f"Duplicate bus name {key!r} in bus adapter mapping after whitespace stripping."
+                    )
+                validate_supply_voltage(adapter.supply_voltage_v)
+                normalized_buses[key] = adapter
+        else:
+            single_bus_v = validate_supply_voltage(bus.supply_voltage_v)
+
         self.report = validate_bus_topology(
-            hands,
+            hand_list,
             arm_bus_name=arm_bus_name,
             arm_sts_ids=arm_sts_ids,
             shared_physical_bus=shared_physical_bus,
             allow_mixed_protocol=allow_mixed_protocol,
         )
-        for hand in hands:
-            hand_v = validate_supply_voltage(hand.supply_voltage_v)
-            if not math.isclose(hand_v, bus_v, abs_tol=1e-6):
-                raise RailVoltageError(
-                    f"Supply voltage mismatch for '{hand.side}' hand: HandConfig specifies "
-                    f"{_format_voltage_precise(hand_v)} V, but attached bus "
-                    f"supplies {_format_voltage_precise(bus_v)} V."
+        safe_arm_bus = _require_bus_name("arm_bus_name", arm_bus_name)
+        hand_effective_buses = {
+            h.side: (safe_arm_bus if shared_physical_bus else _require_bus_name("hand.bus_name", h.bus_name))
+            for h in hand_list
+        }
+        distinct_buses = sorted(set(hand_effective_buses.values()))
+
+        bound_buses: dict[str, SCSBusAdapter] = {}
+        hand_buses: dict[HandSide, SCSBusAdapter] = {}
+        if normalized_buses is not None:
+            adapter_bus_owner: dict[int, str] = {}
+            adapter_id_owners: dict[int, dict[int, str]] = {}
+            for hand in hand_list:
+                eff_bus = hand_effective_buses[hand.side]
+                if eff_bus not in normalized_buses:
+                    raise ValueError(
+                        f"Missing SCSBusAdapter for bus {eff_bus!r} (required by {hand.side!r} hand)."
+                    )
+                adapter = normalized_buses[eff_bus]
+                adapter_key = id(adapter)
+                prev_bus = adapter_bus_owner.get(adapter_key)
+                if prev_bus is not None and prev_bus != eff_bus:
+                    raise BusCollisionError(
+                        f"Cannot bind the same SCSBusAdapter instance to multiple distinct buses "
+                        f"({prev_bus!r} and {eff_bus!r}); pass one adapter per physical UART bus "
+                        "or assign both hands to the same bus_name with non-overlapping IDs."
+                    )
+                adapter_bus_owner[adapter_key] = eff_bus
+                bus_v = validate_supply_voltage(adapter.supply_voltage_v)
+                hand_v = validate_supply_voltage(hand.supply_voltage_v)
+                if not math.isclose(hand_v, bus_v, abs_tol=1e-6):
+                    raise RailVoltageError(
+                        f"Supply voltage mismatch for '{hand.side}' hand: HandConfig specifies "
+                        f"{_format_voltage_precise(hand_v)} V, but attached bus {eff_bus!r} "
+                        f"supplies {_format_voltage_precise(bus_v)} V."
+                    )
+                id_owners = adapter_id_owners.setdefault(adapter_key, {})
+                for finger, (id_a, id_b) in self.report.allocations[hand.side].items():
+                    for ch, sid in (("a", id_a), ("b", id_b)):
+                        lbl = f"{hand.side}:{finger}:{ch}"
+                        if sid in id_owners:
+                            raise BusCollisionError(
+                                f"Servo ID collision on SCSBusAdapter for bus {eff_bus!r}: "
+                                f"ID {_safe_int_str(sid)} claimed by both '{id_owners[sid]}' and '{lbl}'."
+                            )
+                        id_owners[sid] = lbl
+                bound_buses[eff_bus] = adapter
+                hand_buses[hand.side] = adapter
+        else:
+            assert single_bus_v is not None
+            if len(distinct_buses) > 1:
+                raise BusCollisionError(
+                    f"Cannot bind a single SCSBusAdapter to multiple distinct buses "
+                    f"{distinct_buses!r}; pass a Mapping[str, SCSBusAdapter] keyed by bus_name "
+                    "(one adapter per physical UART bus) or place all hands on the same bus_name "
+                    "with non-overlapping IDs."
                 )
-        self.hands: dict[HandSide, HandConfig] = {h.side: h for h in hands}
-        self.bus = bus
+            for hand in hand_list:
+                hand_v = validate_supply_voltage(hand.supply_voltage_v)
+                if not math.isclose(hand_v, single_bus_v, abs_tol=1e-6):
+                    raise RailVoltageError(
+                        f"Supply voltage mismatch for '{hand.side}' hand: HandConfig specifies "
+                        f"{_format_voltage_precise(hand_v)} V, but attached bus "
+                        f"supplies {_format_voltage_precise(single_bus_v)} V."
+                    )
+                eff_bus = hand_effective_buses[hand.side]
+                bound_buses[eff_bus] = bus
+                hand_buses[hand.side] = bus
+
+        self.hands: dict[HandSide, HandConfig] = {h.side: h for h in hand_list}
+        self.buses: Mapping[str, SCSBusAdapter] = _FrozenMapping(bound_buses)
+        self._hand_buses: dict[HandSide, SCSBusAdapter] = hand_buses
+        self.bus: SCSBusAdapter | None = (
+            next(iter(bound_buses.values())) if len(bound_buses) == 1 else None
+        )
         self.kinematics = kinematics or DifferentialKinematicsParams()
 
     def _require_hand(self, hand_side: HandSide) -> dict[FingerName, tuple[int, int]]:
@@ -1230,7 +1346,9 @@ class SO101HandBridge:
             servo_ticks[id_a] = tick_a
             servo_ticks[id_b] = tick_b
 
-        packets = self.bus.write_goal_positions(servo_ticks, time_ms=time_ms, speed=speed)
+        packets = self._hand_buses[hand_side].write_goal_positions(
+            servo_ticks, time_ms=time_ms, speed=speed
+        )
         return BridgeCommandResult(
             hand_side=hand_side,
             finger_poses=clamped_poses,
@@ -1311,7 +1429,7 @@ class SO101HandBridge:
         """Read current servo ticks from the bus and reconstruct 2-DOF finger poses via FK."""
         alloc = self._require_hand(hand_side)
         servo_ids = [sid for pair in alloc.values() for sid in pair]
-        present = self.bus.read_present_positions(servo_ids)
+        present = self._hand_buses[hand_side].read_present_positions(servo_ids)
         poses: dict[FingerName, FingerPose] = {}
         for finger, (id_a, id_b) in alloc.items():
             deg_a = scs_ticks_to_deg(present[id_a])

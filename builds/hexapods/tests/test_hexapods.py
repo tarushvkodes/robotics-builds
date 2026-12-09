@@ -1876,13 +1876,21 @@ def test_r7_endpoint_extrema_torque_invariance_bounds_na_ik_type_and_safe_repr(
             fn()
         assert "4300" not in str(exc_info.value)
 
-    for bad_obj in ([[[[big]]]], ((((big,),),),), {big}, frozenset({big}), {"k": big}, Fraction(big, 3)):
+    for bad_obj in ([[[[big]]]], ((((big,),),),), {big}, frozenset({big}), {"k": big}):
         with pytest.raises(TypeError) as exc_info:
             hs.default_hexapod(mass_kg=bad_obj)  # type: ignore[arg-type]
         assert "4300" not in str(exc_info.value)
         with pytest.raises(TypeError) as exc_info2:
             hs.inverse_kinematics(HEX.legs[0], (bad_obj, 0.0, 0.0))  # type: ignore[arg-type]
         assert "4300" not in str(exc_info2.value)
+
+    # Overflowing Fraction is a numbers.Real: rejected cleanly with ValueError / UnreachableError
+    with pytest.raises(ValueError) as exc_frac_mass:
+        hs.default_hexapod(mass_kg=Fraction(big, 3))  # type: ignore[arg-type]
+    assert "4300" not in str(exc_frac_mass.value)
+    with pytest.raises(hs.UnreachableError) as exc_frac_ik:
+        hs.inverse_kinematics(HEX.legs[0], (Fraction(big, 3), 0.0, 0.0))  # type: ignore[arg-type]
+    assert "4300" not in str(exc_frac_ik.value)
 
 
 @pytest.mark.parametrize(
@@ -2542,6 +2550,52 @@ def test_r15_preflight_decimal_ties_frozen_reports_hull_collinearity_and_real_sc
         hs.Hexapod(legs=())
     with pytest.raises(ValueError, match="duplicate leg name"):
         hs.Hexapod(legs=(hp_default.legs[0], hp_default.legs[0]))
+
+    # CARBON-R15-5: _FrozenMapping is hashable -> frozen dataclasses Gait, PhaseSample, PreflightReport
+    # support hash() cleanly.
+    assert isinstance(hash(tripod), int)
+    assert isinstance(hash(sample), int)
+    assert isinstance(hash(rep_lfp), int)
+    assert {tripod: 1}[tripod] == 1
+    assert {sample: 2}[sample] == 2
+    assert {rep_lfp: 3}[rep_lfp] == 3
+
+    # CARBON-R15-6: inverse_kinematics and body_to_leg accept numbers.Real (Fraction / custom Real / numpy).
+    leg_lf = hp_default.legs[0]
+    neutral_lf = hp_default.neutral_foot(leg_lf)
+    ik_ref = hs.inverse_kinematics(leg_lf, neutral_lf)
+    frac_target = tuple(Fraction(v).limit_denominator(10_000) for v in neutral_lf)
+    ik_frac = hs.inverse_kinematics(leg_lf, frac_target)  # type: ignore[arg-type]
+    assert ik_frac.coxa == pytest.approx(ik_ref.coxa, abs=1e-4)
+    assert ik_frac.femur == pytest.approx(ik_ref.femur, abs=1e-4)
+    assert ik_frac.tibia == pytest.approx(ik_ref.tibia, abs=1e-4)
+    real_target = tuple(_CustomReal(v) for v in neutral_lf)
+    ik_real = hs.inverse_kinematics(leg_lf, real_target)  # type: ignore[arg-type]
+    assert ik_real == pytest.approx(ik_ref, abs=1e-9)
+    b2l_frac = hs.body_to_leg(leg_lf, frac_target)  # type: ignore[arg-type]
+    b2l_ref = hs.body_to_leg(leg_lf, neutral_lf)
+    assert b2l_frac.x == pytest.approx(b2l_ref.x, abs=1e-3)
+    if np is not None:
+        ik_np = hs.inverse_kinematics(
+            leg_lf,
+            (np.float64(neutral_lf.x), np.float64(neutral_lf.y), np.float64(neutral_lf.z)),
+        )
+        assert ik_np == pytest.approx(ik_ref, abs=1e-9)
+
+    # OPUS-R15-4 (H10 mutant kill): PhaseSample.to_dict() sanitizes -inf margin_mm to None for
+    # strict JSON compliance (allow_nan=False) on degenerate support-polygon gaits.
+    all_swing = hs.Gait(
+        "all_swing", Fraction(1, 10), dict.fromkeys(hs.LEG_ORDER, Fraction(0)), "all swing"
+    )
+    all_swing_rep = hs.simulate_gait(hp_default, all_swing, steps=12)
+    none_margins = 0
+    for s in all_swing_rep.samples:
+        d = s.to_dict()
+        json.dumps(d, allow_nan=False)
+        if d["margin_mm"] is None:
+            none_margins += 1
+    assert none_margins > 0
+
 
 
 

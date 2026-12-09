@@ -204,7 +204,7 @@ def _plain_str(value: object) -> str:
 
 
 def _require_finite(name: str, value: Any) -> float:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or type(value).__name__ == "bool_":
         raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}")
     if isinstance(value, float):
         try:
@@ -218,6 +218,38 @@ def _require_finite(name: str, value: Any) -> float:
             raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}") from exc
         except OverflowError as exc:
             raise ValueError(f"{name} overflows IEEE-754 float: {_safe_repr(value)}") from exc
+    elif isinstance(value, numbers.Integral):
+        try:
+            ival = operator.index(value)
+        except TypeError as exc:
+            raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}") from exc
+        if type(ival) is not int:
+            raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}")
+        try:
+            out = float(ival)
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows IEEE-754 float: {_safe_repr(value)}") from exc
+    elif isinstance(value, numbers.Rational):
+        try:
+            num = operator.index(value.numerator)
+            den = operator.index(value.denominator)
+        except (AttributeError, TypeError) as exc:
+            raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}") from exc
+        if type(num) is not int or type(den) is not int or den == 0:
+            raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}")
+        try:
+            out = float(Fraction(num, den))
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows IEEE-754 float: {_safe_repr(value)}") from exc
+    elif isinstance(value, numbers.Real):
+        try:
+            out = float(value)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}") from exc
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows IEEE-754 float: {_safe_repr(value)}") from exc
+        if type(out) is not float:
+            raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}")
     else:
         raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}")
     if not math.isfinite(out):
@@ -799,9 +831,9 @@ def inverse_kinematics(leg: Leg, target: Sequence[float]) -> JointAngles:
         raise ValueError(f"{leg.name}: target must have 3 coordinates, got {len(target)}")
     coords: list[float] = []
     for v in target:
-        if isinstance(v, bool) or not isinstance(v, (int, float)):
+        if isinstance(v, bool) or type(v).__name__ == "bool_" or not isinstance(v, numbers.Real):
             raise TypeError(f"{leg.name}: target coordinates must be numbers, got {_safe_repr(v)}")
-        coords.append(_to_float_or_inf(v))
+        coords.append(_to_float_or_inf(v, name=f"{leg.name}: target coordinates"))
     tx, ty, tz = coords
     if not all(math.isfinite(v) for v in (tx, ty, tz)):
         raise UnreachableError(f"{leg.name}: non-finite target {_safe_repr(tuple(target))}")
@@ -1042,6 +1074,9 @@ class _FrozenMapping(Mapping[Any, Any]):
         if isinstance(other, Mapping):
             return dict(self._data) == dict(other)
         return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(frozenset(self._data.items()))
 
     def __repr__(self) -> str:
         return f"_FrozenMapping({dict(self._data)!r})"

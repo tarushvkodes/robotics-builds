@@ -2258,6 +2258,7 @@ def test_r12_safe_repr_ast_parity_numeric_validators_and_rocky_cc_pulldown() -> 
 def test_r15_order_planner_boundary_dates_dashboard_arg_groups_and_doc_cost_totals(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    import os
     import shutil
     import subprocess
 
@@ -2306,38 +2307,71 @@ def test_r15_order_planner_boundary_dates_dashboard_arg_groups_and_doc_cost_tota
         assert res.returncode == 0, res.stderr
         assert json.loads(res.stdout) == ["--vx -.5", "--vy -1.5", "--omega -0.25", "--flag"]
 
-    # OPUS-R14-4: validate_repo catches hand-written doc cost total drift in build guides and
-    # study/TOTAL_KINEMATICS_PORTFOLIO.md (mutants m7_portfolio and m8_rocky_doc + other guides).
+    # OPUS-R14-4, OPUS-R15-3, CARBON-R15-4, CARBON-R15-6: validate_repo catches hand-written doc
+    # cost drift across ALL build guides, ORDER_SCHEDULE.md, ROADMAP.md, and
+    # study/TOTAL_KINEMATICS_PORTFOLIO.md (every anchor, non-anchor repetition, and reworded label)
+    # and works cleanly even when ROOT is mounted read-only (chmod -R a-w).
     assert vr.validate(ROOT, strict=True).ok
 
-    def _copy_repo(dst: Path) -> Path:
+    def _copy_repo_writable(dst: Path) -> Path:
         shutil.copytree(
             ROOT,
             dst,
-            ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache"),
+            ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"
+            ),
+            copy_function=shutil.copy,
         )
+        for dirpath, dirnames, filenames in os.walk(dst):
+            dp = Path(dirpath)
+            dp.chmod(dp.stat().st_mode | 0o700)
+            for fname in filenames:
+                fp = dp / fname
+                fp.chmod(fp.stat().st_mode | 0o200)
+            for dname in dirnames:
+                sub = dp / dname
+                sub.chmod(sub.stat().st_mode | 0o700)
         return dst
 
-    for idx, (rel_file, old_str, new_str) in enumerate(
-        (
-            ("builds/rocky-desk/ROCKY-BUILD.md", "**$86.92**", "**$87.92**"),
-            ("study/TOTAL_KINEMATICS_PORTFOLIO.md", "**`$286.76`**", "**`$285.76`**"),
-            ("study/TOTAL_KINEMATICS_PORTFOLIO.md", "**All-in `$348.18`**", "**All-in `$349.18`**"),
-            ("builds/hexapods/HEXAPOD-GUIDE.md", "**BOM total (estimate, not ordered): $534.28**", "**BOM total (estimate, not ordered): $535.28**"),
-            ("builds/stringman/STRINGMAN-BUILD.md", "| **Total** | | **$631.05** |", "| **Total** | | **$632.05** |"),
-            ("builds/xlerobot/XLEROBOT-BUILD.md", "**`$541.05`**", "**`$542.05`**"),
-        )
+    clone = _copy_repo_writable(tmp_path / "doc_drift_repo")
+    for rel_file, old_str, new_str in (
+        # Original R15 anchor probes
+        ("builds/rocky-desk/ROCKY-BUILD.md", "**$86.92**", "**$87.92**"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", "**`$286.76`**", "**`$285.76`**"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", "**All-in `$348.18`**", "**All-in `$349.18`**"),
+        ("builds/hexapods/HEXAPOD-GUIDE.md", "**BOM total (estimate, not ordered): $534.28**", "**BOM total (estimate, not ordered): $535.28**"),
+        ("builds/stringman/STRINGMAN-BUILD.md", "| **Total** | | **$631.05** |", "| **Total** | | **$632.05** |"),
+        ("builds/xlerobot/XLEROBOT-BUILD.md", "**`$541.05`**", "**`$542.05`**"),
+        # OPUS-R15-3 M01..M18 non-anchor & reworded-label probes + CARBON-R15-6 reworded label
+        ("builds/stringman/STRINGMAN-BUILD.md", "$631.05 repo BOM", "$632.05 repo BOM"),
+        ("builds/stringman/STRINGMAN-BUILD.md", "totalling $631.05", "totalling $632.05"),
+        ("builds/stringman/ORDER_SCHEDULE.md", "| **Total at BOM listed prices** | 15 lines | **$631.05** |", "| **Total at BOM listed prices** | 15 lines | **$632.05** |"),
+        ("builds/so-101/SO101-BUILD.md", "`$541.05` realistic US-retail incremental", "`$542.05` realistic US-retail incremental"),
+        ("builds/xlerobot/XLEROBOT-BUILD.md", "| | | **Phase-2 Incremental Subtotal (with Pi 5 kit)** | | | **`$541.05`** | |", "| | | **Phase-2 Incremental Subtotal (with Pi 5 kit)** | | | **`$542.05`** | |"),
+        ("builds/xlerobot/XLEROBOT-BUILD.md", "**`$761.73`** | |", "**`$762.73`** | |"),
+        ("builds/xlerobot/XLEROBOT-BUILD.md", "**`$889.23`** | |", "**`$890.23`** | |"),
+        ("ROADMAP.md", "($348.18 vs $259", "($349.18 vs $259"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 'SO101["SO-101 Pair ($348.18 US retail', 'SO101["SO-101 Pair ($349.18 US retail'),
+        ("builds/rocky-desk/ROCKY-BUILD.md", "`SO-101` arms `$348.18`", "`SO-101` arms `$349.18`"),
+        ("builds/so-101/SO101-BUILD.md", "**Honest all-in US-retail self-source total** (`bom.csv`) | **All 10 lines** | **$348.18**", "**Honest all-in US-retail self-sourced total** (`bom.csv`) | **All 10 lines** | **$349.18**"),
+        ("builds/hexapods/HEXAPOD-GUIDE.md", "**BOM total (estimate, not ordered): $534.28**", "**BOM total (estimated): $999.99**"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "| **$286.76** checkout", "| **$287.76** checkout"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "| **Pair Cash-Out (with 3rd driver board, sequential 5 V PSU)** | **$297.36** |", "| **Pair Cash-Out (with 3rd driver board, sequential 5 V PSU)** | **$298.36** |"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "standalone = `$192.42`", "standalone = `$193.42`"),
+        ("builds/amazinghand/BUILD_GUIDE.md", "`$317.36` baseline", "`$318.36` baseline"),
     ):
-        clone = _copy_repo(tmp_path / f"doc_drift_{idx}")
         target = clone / rel_file
         orig = target.read_text(encoding="utf-8")
         assert old_str in orig, (rel_file, old_str)
-        target.write_text(orig.replace(old_str, new_str, 1), encoding="utf-8")
-        rep = vr.validate(clone, strict=True)
-        assert not rep.ok, (rel_file, old_str, new_str)
-        assert any(
-            i.check == "sync" and i.path == rel_file and i.level == "error" for i in rep.issues
-        ), (rel_file, rep.issues)
+        try:
+            target.write_text(orig.replace(old_str, new_str, 1), encoding="utf-8")
+            rep = vr.validate(clone, strict=True)
+            assert not rep.ok, (rel_file, old_str, new_str)
+            assert any(
+                i.check == "sync" and i.path == rel_file and i.level == "error" for i in rep.issues
+            ), (rel_file, old_str, new_str, rep.issues)
+        finally:
+            target.write_text(orig, encoding="utf-8")
 
 
 

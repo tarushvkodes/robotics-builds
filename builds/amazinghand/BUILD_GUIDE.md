@@ -102,9 +102,27 @@ This is the single biggest integration detail to understand before wiring everyt
 Because **LeRobot speaks STS (little-endian)** and **AmazingHand's `rustypot` stack speaks SCS (big-endian)** — and because assigned IDs `1..6` collide between the SO-101 arm and a right-hand AmazingHand (and factory-fresh servos all ship as ID `1`) — running arm + hand simultaneously on a single shared UART bus is **a deliberate software integration step, not plug-and-play**:
 
 - **Option A — `$0` Carry-Over Development Mode:** Use one SO-101 Waveshare driver board + 5 V PSU and swap the USB cable between arm tests (LeRobot) and hand tests (`rustypot` / bridge). Zero extra spend while bringing up the hand.
-- **Option B — Simultaneous Dual-Bus Mode (Recommended for Teleop / ACT; `+$20.60` for 1 hand, `+$30.60` baseline for a pair):** Because both SO-101 arms already consume both SO-101 driver boards and both SO-101 `5 V / 5 A` power supplies during 2-arm teleop, add a **3rd Waveshare Serial Bus Servo Driver Board (`WS-25514`, `$10.60`) + dedicated `5 V / 5 A` DC Power Supply (`PSU-5V-5A-5521`, `$10.00`) = `+$20.60`** for 1 hand (bringing 1-hand checkout to **`$192.42`**). For a **16-servo dual-hand pair**, budget **two `PSU-5V-5A-5521` bricks (one per hand, `+$30.60` -> `$317.36`)** or a single regulated `5 V / 10 A+` rail (downgrading a pair to a single 5 A brick at **`$307.36`** only if bench ammeter checks confirm `< 4.0 A` sustained draw):
+- **Option B — Simultaneous Dual-Bus Mode (Recommended for Teleop / ACT; `+$20.60` for 1 hand, `+$30.60` baseline for a pair):** Because both SO-101 arms already consume both SO-101 driver boards and both SO-101 `5 V / 5 A` power supplies during 2-arm teleop, add a **3rd Waveshare Serial Bus Servo Driver Board (`WS-25514`, `$10.60`) + dedicated `5 V / 5 A` DC Power Supply (`PSU-5V-5A-5521`, `$10.00`) = `+$20.60`** for 1 hand (bringing 1-hand checkout to **`$192.42`**). For a **16-servo dual-hand pair**, budget **two `PSU-5V-5A-5521` bricks (one per hand on split `V+` rails with shared common `GND`, `+$30.60` -> `$317.36`)** or a single regulated `5 V / 10 A+` rail (downgrading a pair to a single 5 A brick at **`$307.36`** only if bench ammeter checks confirm `< 4.0 A` sustained draw):
   - Port 1 (`/dev/tty.usbmodem_arm`) runs SO-101 follower `STS3215` servos (`1..6`) under LeRobot on its own SO-101 5 V / 5 A PSU.
-  - Port 2 (`/dev/tty.usbmodem_hand`) runs AmazingHand `SCS0009` servos (`1..8` right, `9..16` left) under the SCS bridge on the dedicated hand 5 V rail(s).
+  - Port 2 (`/dev/tty.usbmodem_hand`) runs AmazingHand `SCS0009` servos (`1..8` right, `9..16` left) under the SCS bridge on the dedicated hand 5 V rail(s). (Alternatively, attach a 4th `WS-25514` board — one USB port + one `5 V / 5 A` brick per hand — and pass `Mapping[str, SCSBusAdapter]` keyed by `bus_name` to `SO101HandBridge` so each hand stays completely isolated electrically and on UART.)
+
+#### Dual-Hand Pair Power Topology (Split `V+` Rails, Shared Common `GND`, No Back-Feed)
+
+When powering a **16-servo dual-hand pair** from **two `5 V / 5 A` bricks (`PSU-5V-5A-5521` #1 and #2)** on **one shared 3rd `WS-25514` bus board**, the two bricks MUST feed **separate `V+` power rails** — **NEVER tie two SMPS `5 V` `V+` outputs together in parallel**, because unequal output-voltage trim causes back-feeding, circulating fault current, and regulator shutdown or damage:
+
+```mermaid
+flowchart LR
+    brickA["PSU #1: 5 V / 5 A (Right Hand)"] -->|"V+ (Rail A) + GND"| ws["3rd WS-25514 Board (USB Port 2)"]
+    ws -->|"DATA + Rail A V+ + Common GND"| rightH["Right Hand Chain (IDs 1..8)"]
+    ws -.->|"DATA + Common GND ONLY (V+ OPEN/DEPINNED)"| inject["Inline V+ Injection Pigtail / Terminal Block"]
+    brickB["PSU #2: 5 V / 5 A (Left Hand)"] -->|"V+ (Rail B) + Common GND"| inject
+    inject -->|"DATA + Rail B V+ + Common GND"| leftH["Left Hand Chain (IDs 9..16)"]
+```
+
+- **Brick A (`PSU-5V-5A-5521` #1):** Plugs into the `WS-25514` DC barrel input and powers **only the right-hand 8-servo chain (IDs `1..8`)**.
+- **Brick B (`PSU-5V-5A-5521` #2):** Feeds an **inline `5.5×2.1 mm` barrel-to-screw-terminal `V+` injection pigtail / distribution block** at the head of the **left-hand 8-servo chain (IDs `9..16`)**, with the board-side `V+` conductor between the `WS-25514` board (or right chain) and the left chain **physically opened (depinned or cut & heat-shrunk)**.
+- **Shared common `GND` + continuous `DATA`:** Tie Brick B `GND` to `WS-25514` / Brick A `GND` at the injection terminal block so both chains share one low-impedance `GND` reference for half-duplex UART `DATA`.
+- **Single-rail `5 V / 10 A+` alternative (unmeasured board current limit):** Waveshare does **not** publish a continuous current rating for the `WS-25514` DC barrel jack or PCB power traces. **Treat single-board `10 A+` pass-through as an unmeasured hardware limit:** either bench-verify connector/trace temperature under sustained dual-hand load, or feed both chains' `V+` rails externally from the `10 A+` supply through a fused screw-terminal distribution block while keeping `WS-25514` `GND` common and `DATA` connected.
 
 ### Power & Current Budget (`8×` Single Hand vs. `16×` Dual-Hand Pair)
 
@@ -113,12 +131,13 @@ Retail Feetech `SCS0009` specifications are roughly **`~0.4 A` rated / `~1.0 A` 
 | Configuration | Servo Count | Est. Rated Load @ 5 V (`~0.4 A`/servo) | Est. All-Stall Peak @ 5 V | Supply Guidance |
 | --- | ---: | ---: | ---: | --- |
 | **1 Hand** (`right` or `left`) | `8× SCS0009` | `~3.2 A` (`~3.2 A` @ 6 V) | `~6.7 A` (`~8.0 A` @ 6 V) | One dedicated `5 V / 5 A` (`PSU-5V-5A-5521`, `$10.00`) stays below 80% (`4.0 A`) for typical grasps; avoid simultaneous 8-servo hard stall |
-| **Dual-Hand Pair** (`both`) | `16× SCS0009` | `~6.4 A` (`~6.4 A` @ 6 V) | `~13.3 A` (`~16.0 A` @ 6 V) | Exceeds one `5 V / 5 A` brick; baseline is **2× `PSU-5V-5A-5521`** (1 per hand, `+$30.60` -> `$317.36`) or a **`5 V / 10 A+`** rail (single 5 A brick at `$307.36` is a bench-verified downgrade only) |
+| **Dual-Hand Pair** (`both`) | `16× SCS0009` | `~6.4 A` (`~6.4 A` @ 6 V) | `~13.3 A` (`~16.0 A` @ 6 V) | Exceeds one `5 V / 5 A` brick; baseline is **2× `PSU-5V-5A-5521`** (1 per hand on split `V+` rails + common `GND`, never paralleled, `+$30.60` -> `$317.36`) or a **`5 V / 10 A+`** rail with bench-verified board input current (single 5 A brick at `$307.36` is a bench-verified downgrade only) |
 
-**Mandatory Bench Current Verification Step (Before Teleop):**
-1. Insert an inline DC ammeter/wattmeter on the hand `5 V` rail and verify `5.0 V` with a multimeter before connecting servos.
-2. Command a full `power_grasp` closure on one hand (and on both hands together for a pair) against a compliant object while watching rail voltage and bus packet drops.
-3. Keep sustained load per `5 V / 5 A` brick below **`~4.0 A`** (80% derating). For a dual-hand pair, run **one dedicated `5 V / 5 A` supply per hand** (`$317.36` baseline) or a single regulated **`5 V / 10 A+`** rail, and stagger finger-close trajectories in the bridge; only consolidate onto one `5 A` brick (`$307.36`) if measured dual-hand grip draw remains cleanly under `4.0 A` without resets or packet drops.
+**Mandatory Pre-Power Isolation & Bench Current Verification Steps (Before Teleop):**
+1. **Continuity & `V+` isolation check (power OFF, servos unplugged):** With a multimeter in continuity/ohms mode, confirm **open circuit (no continuity / infinite ohms)** between right-hand `V+` (Rail A) and left-hand `V+` (Rail B), and confirm **low-resistance continuity** between right `GND`, left `GND`, and `WS-25514` `GND`.
+2. **Single-brick back-feed voltage check (servos unplugged):** Power ON **Brick A only** (Brick B unplugged) and verify right-hand `V+` reads **`5.0 V`** while left-hand `V+` reads **`0.0 V` (zero back-feed)**; then reverse (Brick B ON, Brick A unplugged) to confirm left-hand `V+` reads **`5.0 V`** and right-hand `V+` reads **`0.0 V`**.
+3. **Inline ammeter load test:** Insert an inline DC ammeter/wattmeter on each hand's `5 V` rail, connect servos, and command a full `power_grasp` closure on one hand (and on both hands together for a pair) against a compliant object while watching rail voltage and bus packet drops.
+4. **80% continuous derating:** Keep sustained load per `5 V / 5 A` brick below **`~4.0 A`** (80% derating). For a dual-hand pair, run **one dedicated `5 V / 5 A` supply per hand on split `V+` rails with shared common `GND`** (`$317.36` baseline) or a regulated **`5 V / 10 A+`** rail (verifying `WS-25514` barrel/trace current capacity or feeding `V+` externally), and stagger finger-close trajectories in the bridge; only consolidate onto one `5 A` brick (`$307.36`) if measured dual-hand grip draw remains cleanly under `4.0 A` without resets or packet drops.
 
 ### How `tools/so101_hand_bridge.py` Bridges the Two Stacks
 
