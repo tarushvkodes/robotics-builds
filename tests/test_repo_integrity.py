@@ -2101,5 +2101,104 @@ def test_r9_all_six_build_tools_safe_repr_contract() -> None:
             sys.modules.pop(mod_name, None)
 
 
+def test_r12_safe_repr_ast_parity_numeric_validators_and_rocky_cc_pulldown() -> None:
+    import ast
+    import csv
+    import importlib.util
+    from unittest.mock import Mock
+
+    # OPUS-R11-13: all 6 build tools MUST share an AST-identical _safe_repr implementation
+    tool_paths = (
+        "builds/so-101/tools/verify_servos.py",
+        "builds/rocky-desk/host/rocky_brain.py",
+        "builds/hexapods/tools/hexapod_sim.py",
+        "builds/stringman/tools/room_calculator.py",
+        "builds/amazinghand/tools/so101_hand_bridge.py",
+        "builds/xlerobot/tools/omni_kinematics.py",
+    )
+    ast_dumps: dict[str, str] = {}
+    for rel_path in tool_paths:
+        tree = ast.parse((ROOT / rel_path).read_text(encoding="utf-8"))
+        defs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_safe_repr"]
+        assert len(defs) == 1, (rel_path, len(defs))
+        ast_dumps[rel_path] = ast.dump(defs[0])
+    assert len(set(ast_dumps.values())) == 1, "Portfolio _safe_repr AST implementations diverged!"
+
+    loaded: dict[str, object] = {}
+    created_names: list[str] = []
+    try:
+        for idx, rel_path in enumerate(tool_paths):
+            mod_name = f"r12_tool_{idx}"
+            spec = importlib.util.spec_from_file_location(mod_name, ROOT / rel_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            created_names.append(mod_name)
+            spec.loader.exec_module(mod)
+            loaded[rel_path] = mod
+
+        # Identical runtime output for 2**70 and 2**2000 across all 6 tools
+        r70 = {loaded[p]._safe_repr(2**70) for p in tool_paths}  # type: ignore[attr-defined]
+        r2000 = {loaded[p]._safe_repr(2**2000) for p in tool_paths}  # type: ignore[attr-defined]
+        assert len(r70) == 1 and r70 == {str(2**70)}
+        assert len(r2000) == 1 and next(iter(r2000)).startswith("<int (~")
+
+        # NEON-R11-7: numeric validators reject Mock(spec=int/float), spoofed __class__, and raising float
+        class _BadFloat(float):
+            def __float__(self) -> float:
+                raise RuntimeError("boom __float__")
+
+            def __repr__(self) -> str:
+                raise RuntimeError("boom __repr__")
+
+        class _FakeFloat:
+            __class__ = float  # type: ignore[assignment]
+
+        class _FakeInt:
+            __class__ = int  # type: ignore[assignment]
+
+        rc = loaded["builds/stringman/tools/room_calculator.py"]
+        assert rc._is_finite_real(Mock(spec=int)) is False  # type: ignore[attr-defined]
+        assert rc._is_finite_real(Mock(spec=float)) is False  # type: ignore[attr-defined]
+        assert rc._is_finite_real(_FakeFloat()) is False  # type: ignore[attr-defined]
+        assert rc._is_finite_real(_FakeInt()) is False  # type: ignore[attr-defined]
+        assert rc._is_finite_real(_BadFloat(4.0)) is True  # type: ignore[attr-defined]
+        with pytest.raises(ValueError):
+            rc.RoomSpec(Mock(spec=int), 3.0, 2.5)  # type: ignore[attr-defined]
+
+        ah = loaded["builds/amazinghand/tools/so101_hand_bridge.py"]
+        for bad_v in (Mock(spec=float), Mock(spec=int), _FakeFloat(), _FakeInt()):
+            with pytest.raises(ah.RailVoltageError):  # type: ignore[attr-defined]
+                ah.validate_supply_voltage(bad_v)  # type: ignore[attr-defined]
+        assert ah.validate_supply_voltage(_BadFloat(5.0)) == 5.0  # type: ignore[attr-defined]
+
+        rb = loaded["builds/rocky-desk/host/rocky_brain.py"]
+        for bad_ang in (Mock(spec=int), Mock(spec=float), _FakeFloat(), _FakeInt()):
+            assert rb.clamp_pan(bad_ang) == 0.0  # type: ignore[attr-defined]
+            assert rb.clamp_tilt(bad_ang) == 0.0  # type: ignore[attr-defined]
+        assert rb.clamp_pan(_BadFloat(5.0)) == 5.0  # type: ignore[attr-defined]
+        assert rb.clamp_tilt(_BadFloat(-5.0)) == -5.0  # type: ignore[attr-defined]
+
+        hs = loaded["builds/hexapods/tools/hexapod_sim.py"]
+        for bad_coord in (Mock(spec=int), Mock(spec=float), _FakeFloat(), _FakeInt()):
+            with pytest.raises(TypeError, match="<"):
+                hs.stability_margin([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], (bad_coord, 0.0))  # type: ignore[attr-defined]
+
+        ok = loaded["builds/xlerobot/tools/omni_kinematics.py"]
+        for bad_num in (Mock(spec=int), Mock(spec=float), _FakeFloat(), _FakeInt()):
+            with pytest.raises(TypeError, match="<"):
+                ok._require_finite("x", bad_num)  # type: ignore[attr-defined]
+
+        # OPUS-R11-14: ROCKY-10 trap warning documents 5.1 kOhm Rd CC pull-down requirement
+        rocky_bom = ROOT / "builds" / "rocky-desk" / "bom.csv"
+        with rocky_bom.open("r", encoding="utf-8", newline="") as handle:
+            rows = {r["id"]: r for r in csv.DictReader(handle)}
+        rocky10_trap = rows["ROCKY-10"]["trap_warning"]
+        assert "5.1" in rocky10_trap and "CC1" in rocky10_trap and "Rd" in rocky10_trap, rocky10_trap
+    finally:
+        for mod_name in created_names:
+            sys.modules.pop(mod_name, None)
+
+
 
 

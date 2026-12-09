@@ -135,28 +135,56 @@ def _safe_repr(
         return f"<{type(value).__name__}>"
 
 
+def _safe_label(value: object) -> str:
+    """Safely extract plain built-in str text even from raising str subclasses."""
+    if isinstance(value, str):
+        try:
+            return str.__str__(value)
+        except Exception:  # noqa: BLE001
+            return _safe_repr(value)
+    return _safe_repr(value)
+
+
 def _require_finite_float(
     name: str,
     value: object,
     *,
     error_cls: type[ValueError] = ValueError,
 ) -> float:
-    """Validate that ``value`` is a finite real float (rejecting bool, NaN, +/-Inf, and int overflow)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    """Validate that ``value`` is a finite real float (rejecting bool, NaN, +/-Inf, Mock, and overflow)."""
+    if isinstance(value, bool):
         raise error_cls(f"{name} must be a finite real number, got {_safe_repr(value)}.")
-    try:
-        fval = float(value)
-    except OverflowError as exc:
-        raise error_cls(f"{name} overflows IEEE-754 float: {_safe_repr(value)}.") from exc
+    if isinstance(value, float):
+        try:
+            fval = float.__float__(value)
+        except TypeError as exc:
+            raise error_cls(
+                f"{name} must be a finite real number, got {_safe_repr(value)}."
+            ) from exc
+    elif isinstance(value, int):
+        try:
+            fval = float(int.__index__(value))
+        except TypeError as exc:
+            raise error_cls(
+                f"{name} must be a finite real number, got {_safe_repr(value)}."
+            ) from exc
+        except OverflowError as exc:
+            raise error_cls(f"{name} overflows IEEE-754 float: {_safe_repr(value)}.") from exc
+    else:
+        raise error_cls(f"{name} must be a finite real number, got {_safe_repr(value)}.")
     if not math.isfinite(fval):
         raise error_cls(f"{name} must be a finite real number, got {_safe_repr(value)}.")
     return fval
 
 
 def _require_int(name: str, value: object) -> int:
-    """Validate that ``value`` is an integer (rejecting bool)."""
+    """Validate that ``value`` is an integer (rejecting bool and spoofed ints)."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer, got {_safe_repr(value)}.")
+    try:
+        int.__index__(value)
+    except TypeError as exc:
+        raise TypeError(f"{name} must be an integer, got {_safe_repr(value)}.") from exc
     return value
 
 
@@ -249,77 +277,100 @@ class DifferentialKinematicsParams:
             )
 
 
-def _clip_polygon_halfplane(
-    poly: list[tuple[float, float]], a: float, b: float, c: float
-) -> list[tuple[float, float]]:
-    """Clip a 2D convex polygon against half-plane a*u + b*v <= c."""
+def _clip_polygon_axis_exact(
+    poly: list[tuple[Fraction, Fraction]],
+    axis: int,
+    bound: Fraction,
+    *,
+    keep_ge: bool,
+) -> list[tuple[Fraction, Fraction]]:
+    """Exact zero-tolerance axis-aligned half-plane clip in Fraction arithmetic."""
     if not poly:
         return []
-    out: list[tuple[float, float]] = []
+    out: list[tuple[Fraction, Fraction]] = []
     n = len(poly)
     for i in range(n):
         p1 = poly[i]
         p2 = poly[(i + 1) % n]
-        d1 = a * p1[0] + b * p1[1] - c
-        d2 = a * p2[0] + b * p2[1] - c
-        in1 = d1 <= 1e-12
-        in2 = d2 <= 1e-12
+        v1 = p1[axis]
+        v2 = p2[axis]
+        in1 = (v1 >= bound) if keep_ge else (v1 <= bound)
+        in2 = (v2 >= bound) if keep_ge else (v2 <= bound)
         if in1 and in2:
             out.append(p2)
-        elif in1 and not in2:
-            t = d1 / (d1 - d2)
-            out.append((p1[0] + t * (p2[0] - p1[0]), p1[1] + t * (p2[1] - p1[1])))
-        elif not in1 and in2:
-            t = d1 / (d1 - d2)
-            out.append((p1[0] + t * (p2[0] - p1[0]), p1[1] + t * (p2[1] - p1[1])))
-            out.append(p2)
-    return out
+        elif in1 != in2:
+            t = (bound - v1) / (v2 - v1)
+            other = 1 - axis
+            o_val = p1[other] + t * (p2[other] - p1[other])
+            inter = (bound, o_val) if axis == 0 else (o_val, bound)
+            out.append(inter)
+            if in2:
+                out.append(p2)
+    dedup: list[tuple[Fraction, Fraction]] = []
+    for pt in out:
+        if not dedup or pt != dedup[-1]:
+            dedup.append(pt)
+    if len(dedup) > 1 and dedup[0] == dedup[-1]:
+        dedup.pop()
+    return dedup
+
+
+def _feasible_uv_polygon_exact(
+    p: DifferentialKinematicsParams, lateral_sign: float
+) -> list[tuple[Fraction, Fraction]]:
+    """Exact Fraction vertices of the feasible (u = k_flex*flex, v = k_abd*signed_abd) polygon."""
+    s_min = Fraction(p.servo_min_deg)
+    s_max = Fraction(p.servo_max_deg)
+    mid = (s_min + s_max) / 2
+    half = (s_max - s_min) / 2
+    poly: list[tuple[Fraction, Fraction]] = [
+        (Fraction(0), s_min),
+        (half, mid),
+        (Fraction(0), s_max),
+        (-half, mid),
+    ]
+
+    kf = Fraction(p.k_flex)
+    ka = Fraction(p.k_abd)
+    u_min = kf * Fraction(p.flex_min_deg)
+    u_max = kf * Fraction(p.flex_max_deg)
+    if lateral_sign > 0.0:
+        v_min = ka * Fraction(p.abd_min_deg)
+        v_max = ka * Fraction(p.abd_max_deg)
+    else:
+        v_min = -ka * Fraction(p.abd_max_deg)
+        v_max = -ka * Fraction(p.abd_min_deg)
+
+    if u_min > half or u_max < -half or v_min > s_max or v_max < s_min:
+        return []
+    if u_min > -half:
+        poly = _clip_polygon_axis_exact(poly, 0, u_min, keep_ge=True)
+    if u_max < half:
+        poly = _clip_polygon_axis_exact(poly, 0, u_max, keep_ge=False)
+    if v_min > s_min:
+        poly = _clip_polygon_axis_exact(poly, 1, v_min, keep_ge=True)
+    if v_max < s_max:
+        poly = _clip_polygon_axis_exact(poly, 1, v_max, keep_ge=False)
+    if not poly:
+        return []
+    sign_f = Fraction(1 if lateral_sign > 0.0 else -1)
+    for u, v in poly:
+        try:
+            uf, vf = float(u), float(v)
+            jf = float(u / kf)
+            ja = float(sign_f * v / ka)
+        except OverflowError:
+            return []
+        if not (math.isfinite(uf) and math.isfinite(vf) and math.isfinite(jf) and math.isfinite(ja)):
+            return []
+    return poly
 
 
 def _feasible_uv_polygon(
     p: DifferentialKinematicsParams, lateral_sign: float
 ) -> list[tuple[float, float]]:
-    """Vertices of the feasible (u = k_flex*flex, v = k_abd*signed_abd) convex polygon.
-
-    Starts from the exact 4-vertex bounded servo diamond (guaranteed inside [-150, 150]^2)
-    and clips by axis-aligned joint limits clamped against the diamond bounding box,
-    eliminating both k * limit overflow and catastrophic cancellation on wide bounds/gains.
-    """
-    s_min = p.servo_min_deg
-    s_max = p.servo_max_deg
-    mid = 0.5 * (s_min + s_max)
-    half = 0.5 * (s_max - s_min)
-    poly: list[tuple[float, float]] = [
-        (0.0, s_min),
-        (half, mid),
-        (0.0, s_max),
-        (-half, mid),
-    ]
-
-    u_min = p.k_flex * p.flex_min_deg
-    u_max = p.k_flex * p.flex_max_deg
-    if lateral_sign > 0.0:
-        v_min = p.k_abd * p.abd_min_deg
-        v_max = p.k_abd * p.abd_max_deg
-    else:
-        v_min = -p.k_abd * p.abd_max_deg
-        v_max = -p.k_abd * p.abd_min_deg
-
-    # Reject completely disjoint joint intervals immediately (even when products overflow to +/-inf)
-    # and skip non-binding limits strictly outside the bounded servo diamond.
-    if u_min > half + 1e-12 or u_max < -half - 1e-12 or v_min > s_max + 1e-12 or v_max < s_min - 1e-12:
-        return []
-    if u_min > -half - 1.0:
-        poly = _clip_polygon_halfplane(poly, -1.0, 0.0, -u_min)
-    if u_max < half + 1.0:
-        poly = _clip_polygon_halfplane(poly, 1.0, 0.0, u_max)
-    if v_min > s_min - 1.0:
-        poly = _clip_polygon_halfplane(poly, 0.0, -1.0, -v_min)
-    if v_max < s_max + 1.0:
-        poly = _clip_polygon_halfplane(poly, 0.0, 1.0, v_max)
-    if not all(math.isfinite(u) and math.isfinite(v) for u, v in poly):
-        return []
-    return poly
+    """Vertices of the feasible (u = k_flex*flex, v = k_abd*signed_abd) convex polygon."""
+    return [(float(u), float(v)) for u, v in _feasible_uv_polygon_exact(p, lateral_sign)]
 
 
 def _is_point_closer(
@@ -346,11 +397,58 @@ def _is_point_closer(
     lin = -2.0 * (dx_p * qx_q + dy_p * qy_q)  # scale 2^(exp_p + exp_q)
     if exp_p >= exp_q:
         diff = quad + math.ldexp(lin, exp_q - exp_p)
-        return diff < 0.0
+        if diff != 0.0:
+            return diff < 0.0
+        return lin < 0.0
     diff = lin + math.ldexp(quad, exp_p - exp_q)
     if diff != 0.0:
         return diff < 0.0
     return quad < 0.0
+
+
+def _project_pose_exact(
+    flex_deg: float,
+    abd_deg: float,
+    p: DifferentialKinematicsParams,
+    lateral_sign: float,
+) -> tuple[Fraction, Fraction]:
+    """Exact Euclidean projection onto the feasible joint polygon in Fraction arithmetic."""
+    uv_exact = _feasible_uv_polygon_exact(p, lateral_sign)
+    if not uv_exact:
+        raise ValueError("Feasible finger pose polygon is empty.")
+    kf = Fraction(p.k_flex)
+    ka = Fraction(p.k_abd)
+    sign_f = Fraction(1 if lateral_sign > 0.0 else -1)
+    joint_poly = [(u / kf, sign_f * v / ka) for u, v in uv_exact]
+    if len(joint_poly) == 1:
+        return joint_poly[0]
+
+    qx = Fraction(flex_deg)
+    qy = Fraction(abd_deg)
+    best_pt = joint_poly[0]
+    best_d2 = (best_pt[0] - qx) ** 2 + (best_pt[1] - qy) ** 2
+    n = len(joint_poly)
+    for i in range(n):
+        x1, y1 = joint_poly[i]
+        x2, y2 = joint_poly[(i + 1) % n]
+        d2_v = (x1 - qx) ** 2 + (y1 - qy) ** 2
+        if d2_v < best_d2:
+            best_d2 = d2_v
+            best_pt = (x1, y1)
+        dx = x2 - x1
+        dy = y2 - y1
+        edge_d2 = dx * dx + dy * dy
+        if edge_d2 == 0:
+            continue
+        t = ((qx - x1) * dx + (qy - y1) * dy) / edge_d2
+        if 0 < t < 1:
+            cx = x1 + t * dx
+            cy = y1 + t * dy
+            d2_e = (cx - qx) ** 2 + (cy - qy) ** 2
+            if d2_e < best_d2:
+                best_d2 = d2_e
+                best_pt = (cx, cy)
+    return best_pt
 
 
 def _project_pose_to_polygon(
@@ -360,59 +458,14 @@ def _project_pose_to_polygon(
     lateral_sign: float,
 ) -> tuple[float, float]:
     """Return the closest feasible (flex_deg, abd_deg) inside both joint limits and servo window."""
-    uv_poly = _feasible_uv_polygon(p, lateral_sign)
-    if not uv_poly:
-        raise ValueError("Feasible finger pose polygon is empty.")
-    joint_poly = [(u / p.k_flex, lateral_sign * v / p.k_abd) for u, v in uv_poly]
-    if not all(math.isfinite(x) and math.isfinite(y) for x, y in joint_poly):
-        raise ValueError("Feasible joint polygon coordinates overflowed finite IEEE-754 float.")
-    if len(joint_poly) == 1:
-        return joint_poly[0]
-    poly_scale = max(max(abs(x), abs(y)) for x, y in joint_poly)
-    target_scale = max(abs(flex_deg), abs(abd_deg))
-    if poly_scale == 0.0:
-        return joint_poly[0]
-    _, exp_p = math.frexp(poly_scale)
-    _, exp_q = math.frexp(target_scale) if target_scale > 0.0 else (0.0, exp_p)
-    qx_q = math.ldexp(flex_deg, -exp_q) if target_scale > 0.0 else 0.0
-    qy_q = math.ldexp(abd_deg, -exp_q) if target_scale > 0.0 else 0.0
-    shift = exp_q - exp_p
-    scaled_poly = [(math.ldexp(x, -exp_p), math.ldexp(y, -exp_p)) for x, y in joint_poly]
-
-    best_pt = joint_poly[0]
-    n = len(joint_poly)
-    for i in range(n):
-        x1, y1 = joint_poly[i]
-        x2, y2 = joint_poly[(i + 1) % n]
-        if _is_point_closer((x1, y1), best_pt, qx_q, qy_q, exp_p, exp_q):
-            best_pt = (x1, y1)
-        sx1, sy1 = scaled_poly[i]
-        sx2, sy2 = scaled_poly[(i + 1) % n]
-        dx, dy = sx2 - sx1, sy2 - sy1
-        edge_len = math.hypot(dx, dy)
-        if not math.isfinite(edge_len) or edge_len <= 0.0:
-            continue
-        ux, uy = dx / edge_len, dy / edge_len
-        q_dot_u = qx_q * ux + qy_q * uy
-        p1_dot_u = sx1 * ux + sy1 * uy
-        if shift >= 0:
-            try:
-                proj_num = math.ldexp(q_dot_u, shift) - p1_dot_u
-                t = max(0.0, min(1.0, proj_num / edge_len))
-            except OverflowError:
-                t = 1.0 if q_dot_u > 0.0 else 0.0
-        else:
-            proj_num = math.ldexp(q_dot_u, shift) - p1_dot_u
-            t = max(0.0, min(1.0, proj_num / edge_len))
-        if 0.0 < t < 1.0:
-            cand = ((1.0 - t) * x1 + t * x2, (1.0 - t) * y1 + t * y2)
-            if math.isfinite(cand[0]) and math.isfinite(cand[1]) and _is_point_closer(
-                cand, best_pt, qx_q, qy_q, exp_p, exp_q
-            ):
-                best_pt = cand
-    if not (math.isfinite(best_pt[0]) and math.isfinite(best_pt[1])):
+    bx, by = _project_pose_exact(flex_deg, abd_deg, p, lateral_sign)
+    try:
+        out = (float(bx), float(by))
+    except OverflowError as exc:
+        raise ValueError("Projected finger pose overflowed finite IEEE-754 float.") from exc
+    if not (math.isfinite(out[0]) and math.isfinite(out[1])):
         raise ValueError("Projected finger pose overflowed finite IEEE-754 float.")
-    return best_pt
+    return out
 
 
 @dataclass(frozen=True)
@@ -630,8 +683,10 @@ def validate_bus_topology(
 
         hand_alloc = allocate_hand_ids(hand.side, hand.resolved_start_id())
         allocations[hand.side] = hand_alloc
-        effective_bus = arm_bus_name if shared_physical_bus else hand.bus_name
-        shares_arm_bus = shared_physical_bus or (hand.bus_name == arm_bus_name)
+        safe_arm_bus = _safe_label(arm_bus_name)
+        safe_hand_bus = _safe_label(hand.bus_name)
+        effective_bus = safe_arm_bus if shared_physical_bus else safe_hand_bus
+        shares_arm_bus = shared_physical_bus or (safe_hand_bus == safe_arm_bus)
         owners = bus_id_owners.setdefault(effective_bus, {})
 
         for finger, (id_a, id_b) in hand_alloc.items():
@@ -756,15 +811,19 @@ def finger_to_servos(
             b_c, c_b = _clamp(servo_b, p.servo_min_deg, p.servo_max_deg)
         if c_a or c_b:
             clamped = True
-            proj_flex, proj_abd = _project_pose_to_polygon(flex_deg, abd_deg, p, lateral_sign)
-            proj_signed_abd = lateral_sign * proj_abd
+            proj_fx, proj_fy = _project_pose_exact(flex_deg, abd_deg, p, lateral_sign)
+            kf = Fraction(p.k_flex)
+            ka = Fraction(p.k_abd)
+            sign_f = Fraction(1 if lateral_sign > 0.0 else -1)
+            u_proj = kf * proj_fx
+            v_proj = ka * sign_f * proj_fy
             servo_a, _ = _clamp(
-                (p.k_flex * proj_flex) + (p.k_abd * proj_signed_abd),
+                float(u_proj + v_proj),
                 p.servo_min_deg,
                 p.servo_max_deg,
             )
             servo_b, _ = _clamp(
-                -(p.k_flex * proj_flex) + (p.k_abd * proj_signed_abd),
+                float(-u_proj + v_proj),
                 p.servo_min_deg,
                 p.servo_max_deg,
             )

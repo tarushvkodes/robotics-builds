@@ -1986,9 +1986,9 @@ def test_r6_usbc_active_power_c920_ac_mains_driver_5v_slash_ratio_and_huge_ints(
     rep_slash = vs.validate_bom_csv(_write_bom_csv(tmp_path / "slash_ratio.csv", rows_slash))
     assert not rep_slash.ok and any(i.code == "GEAR_RATIO_MISMATCH" for i in rep_slash.issues)
 
-    # NEON-R5-6 / CARBON-R5-6: >4300-digit ints never crash normalize_*, validate_manifest, or BOM qty
+    # NEON-R5-6 / CARBON-R5-6 / OPUS-R11-13: >4300-digit ints use unified _safe_repr without crashing
     huge = 10**5000
-    assert vs.normalize_variant(huge).startswith("<INT(")
+    assert vs.normalize_variant(huge).startswith("<INT (")
     assert vs.normalize_gear_ratio(huge).startswith("<int(")
     rep_huge = vs.validate_manifest(
         {
@@ -3186,6 +3186,201 @@ def test_r11_usbc_pd_chip_leading_dot_lengths_vendor_skus_and_ws25514_kits(
         ("Metal Bracket for STS3215 and SCS0009", "BRK-DUAL"),
     ):
         assert not vs._is_servo_row(compat_item, pn), (compat_item, pn)
+
+
+def test_r12_psu_amp_extraction_usbc_pd_guard_bundles_and_redos(tmp_path: Path) -> None:
+    import time
+
+    # OPUS-R11-1 / NEON-R11-1 / CARBON-1: valid 5V >=5A supplies (including guide's barrel-jack
+    # wording, Mean Well 47-63Hz, IEC-60127 fuses, and unpunctuated Input/Fuse/Peak) MUST PASS.
+    for idx, ok_item in enumerate(
+        (
+            "5 V / 5 A barrel-jack power supply",
+            "5V 5A DC Barrel Jack Power Supply",
+            "5V 5A Plug-in Power Supply",
+            "5V 5A AC Input 1.5A Power Supply",
+            "5V 5A Input 1.5A Switching Power Supply",
+            "5V 5A Fuse 2A Power Supply",
+            "5V 5A T-Fuse 2A Power Supply",
+            "5V 5A Power Supply (Fuse: T3.15A)",
+            "Mean Well LRS-50-5 5V 10A Power Supply (85-264VAC 47-63Hz 1.0A)",
+            "5V 5A Peak 8A fused DC Power Supply",
+            "5V 5A Input 1.2A AC input DC Power Supply",
+            "5V 5A DC barrel jack rated 8A Power Supply",
+        )
+    ):
+        rows = _load_repo_bom_rows()
+        rows[4][2] = ok_item
+        rows[4][3] = "PSU-GENERIC"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r12_psu_ok_{idx}.csv", rows))
+        assert rep.ok, (ok_item, rep.issues)
+
+    # OPUS-R11-1,4,5 / NEON-R11-1,2 / CARBON-1,3: peak/surge/inrush/fused/OCP/connector-only,
+    # 2A bricks, ranges, 12Vout, malformed multi-comma numbers, and live 12V OR/AND rails MUST FAIL.
+    for idx, (bad_item, exp_code) in enumerate(
+        (
+            ("5V 6A (Peak) DC Power Supply", "MISSING_PSU_CURRENT"),
+            ("5V 5A-Peak DC Power Supply", "MISSING_PSU_CURRENT"),
+            ("5V 5A/Peak DC Power Supply", "MISSING_PSU_CURRENT"),
+            ("5V 5A (Surge) DC Power Supply", "MISSING_PSU_CURRENT"),
+            ("5V 5A (Inrush) DC Power Supply", "MISSING_PSU_CURRENT"),
+            ("5V 5A (Fused) DC Power Supply", "MISSING_PSU_CURRENT"),
+            ("5V Power Supply (DC Barrel Jack 10A)", "MISSING_PSU_CURRENT"),
+            ("5V Power Supply (5.5x2.1mm Barrel Plug 10A)", "MISSING_PSU_CURRENT"),
+            ("5V Power Supply (Fuse Holder 10A)", "MISSING_PSU_CURRENT"),
+            ("5V Power Supply (6A OCP)", "MISSING_PSU_CURRENT"),
+            ("5V 2A DC Jack Power Supply (6A OCP)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Barrel Jack Power Supply (18AWG cable, 10A rated)", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2A DC Barrel Power Supply, up to 6A", "INSUFFICIENT_PSU_CURRENT"),
+            ("5V 2-5A Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+            ("12-5V 5A Power Supply", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A Power Supply 12Vout", "WRONG_PSU_VOLTAGE"),
+            ("5V 0,005,000mA Power Supply", "MISSING_PSU_CURRENT"),
+            ("5V 5A PSU (NOT 24V or 12V 5A 5.5x2.1mm Barrel)", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A PSU (NOT 24V or 12V 5A DC/DC Buck)", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A PSU (NOT 24V and 12V AC/DC Converter)", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A PSU (not 3.3V or 12V 5A outputs)", "WRONG_PSU_VOLTAGE"),
+            ("5V 5A PSU (not 3.3V or 12V 5A, output)", "WRONG_PSU_VOLTAGE"),
+        )
+    ):
+        rows = _load_repo_bom_rows()
+        rows[4][2] = bad_item
+        rows[4][3] = "PSU-GENERIC"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r12_psu_bad_{idx}.csv", rows))
+        assert not rep.ok, (bad_item, rep.issues)
+        assert exp_code in {i.code for i in rep.issues}, (bad_item, exp_code, rep.issues)
+
+    # CARBON-3: malformed leading-zero multi-comma tokens never crash CLI --json or validate_manifest
+    rows_mc = _load_repo_bom_rows()
+    rows_mc[4][2] = "5V 0,005,000mA Power Supply"
+    rows_mc[4][3] = "PSU-GENERIC"
+    mc_csv = _write_bom_csv(tmp_path / "r12_multicomma.csv", rows_mc)
+    proc_mc = subprocess.run(
+        [sys.executable, str(VERIFY_SERVOS_PATH), "--bom", str(mc_csv), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_mc.returncode == 1, (proc_mc.returncode, proc_mc.stdout, proc_mc.stderr)
+    payload_mc = json.loads(proc_mc.stdout)
+    assert payload_mc["validation"]["ok"] is False
+    rep_man = vs.validate_manifest(
+        {
+            "revision": "SO-101",
+            "driver_boards": 2,
+            "power_supplies_5v": 2,
+            "psu_voltage_v": 5.0,
+            "usb_camera": True,
+            "servos": [
+                {
+                    "arm": s.arm,
+                    "joint_idx": s.joint_idx,
+                    "servo_id": s.servo_id,
+                    "variant": "STS3215-C001 (0,100,000V)" if i == 0 else s.required_variant,
+                    "voltage_v": 7.4,
+                }
+                for i, s in enumerate(vs.CANONICAL_JOINTS)
+            ],
+        }
+    )
+    assert isinstance(rep_man.ok, bool)
+
+    # NEON-R11-8 & CARBON-2: EU decimal "up to 20,0V" passes; active 20V PD trigger/sink SKUs fail
+    assert vs._is_passive_usb_data_cable("USB-C Data Cable up to 20,0V 1m", "USBC-20V")
+    rows_eu = _load_repo_bom_rows()
+    for row in rows_eu:
+        if row[0] == "SO101-WIR-01":
+            row[2] = "USB-C Data Cable up to 20,0V 1m"
+            row[3] = "USBC-20V"
+    assert vs.validate_bom_csv(_write_bom_csv(tmp_path / "r12_usbc_eu.csv", rows_eu)).ok
+
+    for idx, (bad_usbc, bad_pn) in enumerate(
+        (
+            ("USB-C to USB-C Data Cable 20V 5A 1m", "USBC-PD-20V"),
+            ("USB-C Data Cable 20V 5A 1m", "CH224K-20V"),
+            ("USB-C Data Cable 20V 5A 1m", "HUSB238-20V"),
+            ("USB-C Data Cable 20V 5A 1m", "IP2721-20V"),
+            ("USB-C Data Cable 20V 5A 1m", "PD-SINK-20V"),
+            ("USB-C Data Cable 1m", "PD-20V"),
+            ("USB-C Data Cable 1m", "CBL-20V"),
+        )
+    ):
+        assert not vs._is_passive_usb_data_cable(bad_usbc, bad_pn), (bad_usbc, bad_pn)
+        rows = _load_repo_bom_rows()
+        for row in rows:
+            if row[0] == "SO101-WIR-01":
+                row[2] = bad_usbc
+                row[3] = bad_pn
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r12_pd_{idx}.csv", rows))
+        assert not rep.ok, (bad_usbc, bad_pn, rep.issues)
+
+    # CARBON-4: standalone WS-25514 rows with "for STS3215" / "(compatible with STS3215)" pass
+    for idx, compat_drv in enumerate(
+        (
+            "Waveshare Bus Servo Adapter (A) for STS3215 Servos",
+            "Waveshare Bus Servo Adapter (A) (compatible with STS3215)",
+        )
+    ):
+        assert vs._is_driver_board_row(compat_drv, "WS-25514"), compat_drv
+        assert not vs._is_servo_row(compat_drv, "WS-25514"), compat_drv
+        rows = _load_repo_bom_rows()
+        rows[3][2] = compat_drv
+        rows[3][3] = "WS-25514"
+        assert vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r12_drv_ok_{idx}.csv", rows)).ok
+
+    # OPUS-R11-2 & NEON-R11-3: driver+servo bundles in item (any delimiter) or part_number FAIL
+    for idx, (kit_item, kit_pn) in enumerate(
+        (
+            ("Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter A)", "WS-25514+SCS0009-C013"),
+            ("Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter A)", "WS-25514+STS3215"),
+            ("Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter A)", "WS-25514+STS3215-C001"),
+            ("WS-25514 Bus Servo Adapter x 6 STS3215-C013 Servo", "WS-25514"),
+            ("Waveshare Bus Servo Adapter (A) Kit: 6x STS3215-C013 Servos", "WS-25514"),
+            ("WS-25514 Bus Servo Adapter | 6x STS3215-C013 Servo", "WS-25514"),
+            ("WS-25514 Bus Servo Adapter / 6x STS3215-C013 Servo", "WS-25514"),
+            ("WS-25514 Bus Servo Adapter w. 6x STS3215-C013 Servo", "WS-25514"),
+            ("WS-25514 Bus Servo Adapter x 6 STS3215-C018 Servo", "WS-25514"),
+            ("Waveshare Bus Servo Adapter (A) Kit: 6x STS3215-C018 Servos", "WS-25514"),
+            ("WS-25514 Bus Servo Adapter | 6x STS3215-C018 Servo", "WS-25514"),
+        )
+    ):
+        assert not vs._is_driver_board_row(kit_item, kit_pn), (kit_item, kit_pn)
+        assert vs._is_servo_row(kit_item, kit_pn), (kit_item, kit_pn)
+        rows = _load_repo_bom_rows() + [
+            [
+                f"SO101-R12-KIT-{idx}",
+                "electronics",
+                kit_item,
+                kit_pn,
+                "1",
+                "89.99",
+                "89.99",
+                "Shop",
+                "https://example.com/kit",
+                "5",
+                "not_ordered",
+                "",
+                "R12 bundle regression",
+            ]
+        ]
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r12_kit_{idx}.csv", rows))
+        assert not rep.ok, (kit_item, kit_pn, rep.issues)
+
+    # OPUS-R11-6: 50 KB adversarial inputs stay strictly linear-time (<50 ms) & emit FIELD_TOO_LONG
+    for idx, huge_item in enumerate(
+        (
+            "5V" + " " * 50_000 + "x",
+            "12V" + " OR 12V" * 6_000 + " NOT SUPPORTEDX",
+        )
+    ):
+        t0 = time.perf_counter()
+        vs._strip_negated_voltages(huge_item)
+        rows = _load_repo_bom_rows()
+        rows[4][2] = huge_item
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r12_redos_{idx}.csv", rows))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert not rep.ok and "FIELD_TOO_LONG" in {i.code for i in rep.issues}
+        assert elapsed_ms < 50.0, (idx, elapsed_ms)
 
 
 

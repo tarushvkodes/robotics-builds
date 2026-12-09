@@ -91,8 +91,9 @@ MAX_DESIGN_BYTES = 10 * 1024 * 1024
 
 
 def _safe_repr(
-    value: Any, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+    value: object, *, _budget: list[int] | None = None, _seen: set[int] | None = None
 ) -> str:
+    """Format values safely without tripping Python's 4300-digit int->str limit."""
     if _budget is None:
         _budget = [32]
     if _seen is None:
@@ -157,13 +158,33 @@ def _safe_repr(
         return f"<{type(value).__name__}>"
 
 
+def _plain_str(value: object) -> str:
+    """Safely extract plain built-in str text even from raising str subclasses."""
+    if isinstance(value, str):
+        try:
+            return str.__str__(value)
+        except Exception:  # noqa: BLE001
+            return _safe_repr(value)
+    return _safe_repr(value)
+
+
 def _require_finite(name: str, value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool):
         raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}")
-    try:
-        out = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"{name} overflows IEEE-754 float: {_safe_repr(value)}") from exc
+    if isinstance(value, float):
+        try:
+            out = float.__float__(value)
+        except TypeError as exc:
+            raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}") from exc
+    elif isinstance(value, int):
+        try:
+            out = float(int.__index__(value))
+        except TypeError as exc:
+            raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}") from exc
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows IEEE-754 float: {_safe_repr(value)}") from exc
+    else:
+        raise TypeError(f"{name} must be a finite number, got {_safe_repr(value)}")
     if not math.isfinite(out):
         raise ValueError(f"{name} must be finite, got {_safe_repr(value)}")
     return out
@@ -193,9 +214,13 @@ def _require_fraction(name: str, value: Any) -> float:
 def _require_int_min(name: str, value: Any, minimum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer >= {minimum}, got {_safe_repr(value)}")
-    if value < minimum:
+    try:
+        ival = int.__index__(value)
+    except TypeError as exc:
+        raise TypeError(f"{name} must be an integer >= {minimum}, got {_safe_repr(value)}") from exc
+    if ival < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {_safe_repr(value)}")
-    return value
+    return ival
 
 
 def _require_int_range(name: str, value: Any, minimum: int, maximum: int) -> int:
@@ -645,11 +670,24 @@ def configuration_issues(leg: Leg, angles: JointAngles) -> list[str]:
     return issues
 
 
-def _to_float_or_inf(value: Any) -> float:
-    try:
-        return float(value)
-    except OverflowError:
-        return math.inf if value > 0 else -math.inf
+def _to_float_or_inf(value: Any, *, name: str = "value") -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a number, got {_safe_repr(value)}")
+    if isinstance(value, float):
+        try:
+            return float.__float__(value)
+        except TypeError as exc:
+            raise TypeError(f"{name} must be a number, got {_safe_repr(value)}") from exc
+    if isinstance(value, int):
+        try:
+            ival = int.__index__(value)
+        except TypeError as exc:
+            raise TypeError(f"{name} must be a number, got {_safe_repr(value)}") from exc
+        try:
+            return float(ival)
+        except OverflowError:
+            return math.inf if ival > 0 else -math.inf
+    raise TypeError(f"{name} must be a number, got {_safe_repr(value)}")
 
 
 def inverse_kinematics(leg: Leg, target: Sequence[float]) -> JointAngles:
@@ -852,6 +890,31 @@ def ground_workspace(
 # --------------------------------------------------------------------------------------
 
 
+def _require_gait_fraction(name: str, value: Any) -> Fraction:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite number or Fraction, got {_safe_repr(value)}")
+    if isinstance(value, Fraction):
+        return Fraction(value.numerator, value.denominator)
+    if isinstance(value, int):
+        try:
+            return Fraction(int.__index__(value))
+        except TypeError as exc:
+            raise TypeError(
+                f"{name} must be a finite number or Fraction, got {_safe_repr(value)}"
+            ) from exc
+    if isinstance(value, float):
+        try:
+            fval = float.__float__(value)
+        except TypeError as exc:
+            raise TypeError(
+                f"{name} must be a finite number or Fraction, got {_safe_repr(value)}"
+            ) from exc
+        if not math.isfinite(fval):
+            raise ValueError(f"{name} must be finite, got {_safe_repr(value)}")
+        return Fraction(fval)
+    raise TypeError(f"{name} must be a finite number or Fraction, got {_safe_repr(value)}")
+
+
 @dataclass(frozen=True)
 class Gait:
     """Periodic gait: duty factor beta and the phase at which each leg lifts off.
@@ -864,6 +927,37 @@ class Gait:
     duty_factor: Fraction
     swing_start: Mapping[str, Fraction]
     summary: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not _plain_str(self.name).strip():
+            raise ValueError(f"gait.name must be a non-empty string, got {_safe_repr(self.name)}")
+        if not isinstance(self.summary, str):
+            raise TypeError(f"gait.summary must be a string, got {_safe_repr(self.summary)}")
+        beta = _require_gait_fraction("gait.duty_factor", self.duty_factor)
+        if not (0 < beta < 1):
+            raise ValueError(
+                f"gait.duty_factor must satisfy 0 < duty_factor < 1, got {_safe_repr(self.duty_factor)}"
+            )
+        if not isinstance(self.swing_start, Mapping):
+            raise TypeError(
+                f"gait.swing_start must be a mapping of leg names to phases, got {_safe_repr(self.swing_start)}"
+            )
+        expected_legs = set(LEG_ORDER)
+        actual_legs = set(self.swing_start.keys())
+        if actual_legs != expected_legs:
+            missing = sorted(expected_legs - actual_legs)
+            extra = sorted(_plain_str(k) for k in actual_legs - expected_legs)
+            raise ValueError(
+                f"gait.swing_start must define all 6 legs {list(LEG_ORDER)} "
+                f"(missing={missing}, unexpected={extra})"
+            )
+        for leg_name, start_phase in self.swing_start.items():
+            p = _require_gait_fraction(f"gait.swing_start[{_plain_str(leg_name)!r}]", start_phase)
+            if not (0 <= p < 1):
+                raise ValueError(
+                    f"gait.swing_start[{_plain_str(leg_name)!r}] must be in [0, 1), "
+                    f"got {_safe_repr(start_phase)}"
+                )
 
     @property
     def swing_fraction(self) -> Fraction:
@@ -900,19 +994,7 @@ class FootTarget(NamedTuple):
 
 
 def _as_phase(phase: float | Fraction) -> Fraction:
-    if isinstance(phase, bool):
-        raise TypeError(f"phase must be a finite number or Fraction, got {_safe_repr(phase)}")
-    if isinstance(phase, Fraction):
-        value = phase
-    elif isinstance(phase, int):
-        value = Fraction(phase)
-    elif isinstance(phase, float):
-        if not math.isfinite(phase):
-            raise ValueError(f"phase must be finite, got {_safe_repr(phase)}")
-        value = Fraction(phase)
-    else:
-        raise TypeError(f"phase must be a finite number or Fraction, got {_safe_repr(phase)}")
-    return value % 1
+    return _require_gait_fraction("phase", phase) % 1
 
 
 def leg_phase(gait: Gait, leg: str, phase: float | Fraction) -> tuple[bool, Fraction]:
@@ -988,32 +1070,63 @@ def convex_hull(points: Iterable[Sequence[float]]) -> list[tuple[float, float]]:
     span = max(max(abs(x - cx), abs(y - cy)) for x, y in pts)
     if span == 0.0:
         return [pts[0]]
-    if max_abs > 1e100 or span < 1e-100:
-        _, exp = math.frexp(span)
-        work = [(math.ldexp(x - cx, -exp), math.ldexp(y - cy, -exp)) for x, y in pts]
-    else:
-        work = pts
+    use_exact = max_abs > 1e100 or span < 1e-100
+    fpts = [(Fraction(x), Fraction(y)) for x, y in pts] if use_exact else None
 
-    def cross(oi: int, ai: int, bi: int) -> float:
-        ox, oy = work[oi]
-        ax, ay = work[ai]
-        bx, by = work[bi]
-        val = (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
-        if not math.isfinite(val):
-            raise ValueError("convex_hull orientation predicate overflowed to non-finite float")
-        return val
+    def cross_sign(oi: int, ai: int, bi: int) -> int:
+        if fpts is not None:
+            ox, oy = fpts[oi]
+            ax, ay = fpts[ai]
+            bx, by = fpts[bi]
+            exact = (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
+            return 1 if exact > 0 else (-1 if exact < 0 else 0)
+        ox, oy = pts[oi]
+        ax, ay = pts[ai]
+        bx, by = pts[bi]
+        t1 = (ax - ox) * (by - oy)
+        t2 = (ay - oy) * (bx - ox)
+        val = t1 - t2
+        if not math.isfinite(val) or abs(val) <= 1e-11 * (abs(t1) + abs(t2)):
+            exact = (Fraction(ax) - Fraction(ox)) * (Fraction(by) - Fraction(oy)) - (
+                Fraction(ay) - Fraction(oy)
+            ) * (Fraction(bx) - Fraction(ox))
+            return 1 if exact > 0 else (-1 if exact < 0 else 0)
+        return 1 if val > 0.0 else (-1 if val < 0.0 else 0)
 
     lower: list[int] = []
     for idx in range(len(pts)):
-        while len(lower) >= 2 and cross(lower[-2], lower[-1], idx) <= 0.0:
+        while len(lower) >= 2 and cross_sign(lower[-2], lower[-1], idx) <= 0:
             lower.pop()
         lower.append(idx)
     upper: list[int] = []
     for idx in range(len(pts) - 1, -1, -1):
-        while len(upper) >= 2 and cross(upper[-2], upper[-1], idx) <= 0.0:
+        while len(upper) >= 2 and cross_sign(upper[-2], upper[-1], idx) <= 0:
             upper.pop()
         upper.append(idx)
     return [pts[i] for i in lower[:-1] + upper[:-1]]
+
+
+def _exact_fraction_signed_dist(fcross: Fraction, len_sq: Fraction) -> float:
+    """Convert sign(fcross) * sqrt(fcross^2 / len_sq) to float without overflow or sign flip."""
+    if fcross == 0:
+        return 0.0
+    ratio_sq = (fcross * fcross) / len_sq
+    num, den = ratio_sq.numerator, ratio_sq.denominator
+    shift = (num.bit_length() - den.bit_length()) // 2
+    if shift > 0:
+        scaled_sq = Fraction(num, den << (2 * shift))
+    elif shift < 0:
+        scaled_sq = Fraction(num << (-2 * shift), den)
+    else:
+        scaled_sq = ratio_sq
+    root = math.sqrt(float(scaled_sq))
+    try:
+        mag = math.ldexp(root, shift)
+    except OverflowError:
+        mag = math.inf
+    if mag == 0.0:
+        mag = math.nextafter(0.0, 1.0)
+    return mag if fcross > 0 else -mag
 
 
 def stability_margin(
@@ -1026,23 +1139,25 @@ def stability_margin(
     than three non-collinear feet give ``-inf`` (no support area). Any non-finite foot
     or CoM coordinate returns ``nan`` (fail-closed; never treated as positive).
     """
-    if (
-        isinstance(com, (str, bytes))
-        or not isinstance(com, Sequence)
-        or len(com) != 2
-        or isinstance(com[0], bool)
-        or isinstance(com[1], bool)
-        or not (isinstance(com[0], (int, float)) and isinstance(com[1], (int, float)))
-    ):
+    if isinstance(com, (str, bytes)) or not isinstance(com, Sequence) or len(com) != 2:
         raise TypeError(f"com must be a 2-tuple of numbers, got {_safe_repr(com)}")
+    try:
+        cx = _to_float_or_inf(com[0], name="com[0]")
+        cy = _to_float_or_inf(com[1], name="com[1]")
+    except TypeError as exc:
+        raise TypeError(f"com must be a 2-tuple of numbers, got {_safe_repr(com)}") from exc
     pts: list[tuple[float, float]] = []
     for idx, p in enumerate(points):
-        if len(p) < 2 or isinstance(p[0], bool) or isinstance(p[1], bool) or not (
-            isinstance(p[0], (int, float)) and isinstance(p[1], (int, float))
-        ):
+        if isinstance(p, (str, bytes)) or not isinstance(p, Sequence) or len(p) < 2:
             raise TypeError(f"points[{idx}] must contain numeric coordinates, got {_safe_repr(p)}")
-        pts.append((_to_float_or_inf(p[0]), _to_float_or_inf(p[1])))
-    cx, cy = _to_float_or_inf(com[0]), _to_float_or_inf(com[1])
+        try:
+            px = _to_float_or_inf(p[0], name=f"points[{idx}][0]")
+            py = _to_float_or_inf(p[1], name=f"points[{idx}][1]")
+        except TypeError as exc:
+            raise TypeError(
+                f"points[{idx}] must contain numeric coordinates, got {_safe_repr(p)}"
+            ) from exc
+        pts.append((px, py))
     if not (math.isfinite(cx) and math.isfinite(cy)):
         return math.nan
     if any(not (math.isfinite(x) and math.isfinite(y)) for x, y in pts):
@@ -1055,39 +1170,44 @@ def stability_margin(
         return -math.inf
     best = math.inf
     n_hull = len(hull)
+    fcx: Fraction | None = None
+    fcy: Fraction | None = None
     for i, (ax, ay) in enumerate(hull):
         bx, by = hull[(i + 1) % n_hull]
-        # Scale each hull edge independently of com_xy so tiny hulls vs huge CoMs never underflow len_s.
-        edge_scale = max(abs(ax), abs(ay), abs(bx), abs(by))
-        if edge_scale == 0.0:
-            return math.nan
-        _, edge_exp = math.frexp(edge_scale)
-        ex_s = math.ldexp(bx, -edge_exp) - math.ldexp(ax, -edge_exp)
-        ey_s = math.ldexp(by, -edge_exp) - math.ldexp(ay, -edge_exp)
-        len_s = math.hypot(ex_s, ey_s)
-        if not math.isfinite(len_s) or len_s <= 0.0:
-            return math.nan
-        ux, uy = ex_s / len_s, ey_s / len_s
-        dcx, dcy = cx - ax, cy - ay
-        if math.isfinite(dcx) and math.isfinite(dcy):
-            dist = ux * dcy - uy * dcx
+        # Shift relative to p1 = (ax, ay) FIRST (never scaling before subtracting) and
+        # divide last; fall back to exact Fraction arithmetic on boundary, near-zero,
+        # underflow, or extreme-scale edges so exact on-edge CoMs are 0.0 and far hulls never NaN.
+        ex = bx - ax
+        ey = by - ay
+        dcx = cx - ax
+        dcy = cy - ay
+        length = math.hypot(ex, ey) if (math.isfinite(ex) and math.isfinite(ey)) else math.nan
+        p1 = ex * dcy if (math.isfinite(ex) and math.isfinite(dcy)) else math.nan
+        p2 = ey * dcx if (math.isfinite(ey) and math.isfinite(dcx)) else math.nan
+        cross = p1 - p2
+        fast_ok = (
+            math.isfinite(length)
+            and length > 1e-150
+            and math.isfinite(p1)
+            and math.isfinite(p2)
+            and math.isfinite(cross)
+            and (p1 == 0.0 or abs(p1) > 1e-150)
+            and (p2 == 0.0 or abs(p2) > 1e-150)
+            and abs(cross) > 1e-11 * (abs(p1) + abs(p2))
+        )
+        if fast_ok:
+            dist = cross / length
         else:
-            dist = math.nan
-        if not math.isfinite(dist):
-            pair_scale = max(abs(ax), abs(ay), abs(cx), abs(cy))
-            if pair_scale == 0.0:
-                dist = 0.0
-            else:
-                _, pair_exp = math.frexp(pair_scale)
-                dist_s = ux * (math.ldexp(cy, -pair_exp) - math.ldexp(ay, -pair_exp)) - uy * (
-                    math.ldexp(cx, -pair_exp) - math.ldexp(ax, -pair_exp)
-                )
-                if not math.isfinite(dist_s):
-                    return math.nan
-                try:
-                    dist = math.ldexp(dist_s, pair_exp)
-                except OverflowError:
-                    dist = -math.inf if dist_s < 0.0 else math.inf
+            if fcx is None or fcy is None:
+                fcx, fcy = Fraction(cx), Fraction(cy)
+            fax, fay = Fraction(ax), Fraction(ay)
+            fbx, fby = Fraction(bx), Fraction(by)
+            fex, fey = fbx - fax, fby - fay
+            len_sq = fex * fex + fey * fey
+            if len_sq == 0:
+                return math.nan
+            fcross = fex * (fcy - fay) - fey * (fcx - fax)
+            dist = _exact_fraction_signed_dist(fcross, len_sq)
         if math.isnan(dist):
             return math.nan
         best = min(best, dist)
@@ -1285,8 +1405,9 @@ class ServoModel:
     stall_torque_kgf_cm: float = 11.0
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name.strip():
+        if not isinstance(self.name, str) or not _plain_str(self.name).strip():
             raise ValueError("servo.name must be a non-empty string")
+        object.__setattr__(self, "name", _plain_str(self.name))
         _require_positive("servo.nominal_v", self.nominal_v)
         _require_positive("servo.min_v", self.min_v)
         _require_positive("servo.max_v", self.max_v)
@@ -2266,13 +2387,22 @@ def simulate_gait(
     _require_positive("lift_mm", lift_mm)
     _require_finite("heading_deg", heading_deg)
     if isinstance(gait, str):
-        if gait not in GAITS:
+        try:
+            gait_key = str.__str__(gait)
+        except Exception:  # noqa: BLE001
+            gait_key = None
+        if gait_key is None or gait_key not in GAITS:
             raise ValueError(f"Unknown gait {_safe_repr(gait)}; expected one of {sorted(GAITS)}")
-        g = GAITS[gait]
+        g = GAITS[gait_key]
     elif isinstance(gait, Gait):
         g = gait
     else:
         raise TypeError(f"gait must be a gait name (str) or Gait, got {_safe_repr(gait)}")
+    missing_legs = [leg.name for leg in hexapod.legs if leg.name not in g.swing_start]
+    if missing_legs:
+        raise ValueError(
+            f"Gait {_plain_str(g.name)!r} is missing swing_start entries for legs {missing_legs}"
+        )
     com = hexapod.com_offset
     samples: list[PhaseSample] = []
     boundary_samples: list[PhaseSample] = []
@@ -2556,14 +2686,13 @@ class Rail:
     max_input_v: float | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name.strip():
+        if not isinstance(self.name, str) or not _plain_str(self.name).strip():
             raise ValueError("rail.name must be a non-empty string")
         if not isinstance(self.source, str):
             raise TypeError("rail.source must be a string")
-        try:
-            rail_label = str.__str__(self.name)
-        except Exception:  # noqa: BLE001
-            rail_label = _safe_repr(self.name)
+        rail_label = _plain_str(self.name)
+        object.__setattr__(self, "name", rail_label)
+        object.__setattr__(self, "source", _plain_str(self.source))
         _require_positive(f"rail[{rail_label}].voltage_v", self.voltage_v)
         _require_positive(f"rail[{rail_label}].continuous_a", self.continuous_a)
         _require_positive(f"rail[{rail_label}].burst_a", self.burst_a)
@@ -2648,14 +2777,13 @@ class GpioLoad:
     current_a: float | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.pin, str) or not self.pin.strip():
+        if not isinstance(self.pin, str) or not _plain_str(self.pin).strip():
             raise ValueError("gpio.pin must be a non-empty string")
         if not isinstance(self.description, str):
             raise TypeError("gpio.description must be a string")
-        try:
-            pin_label = str.__str__(self.pin)
-        except Exception:  # noqa: BLE001
-            pin_label = _safe_repr(self.pin)
+        pin_label = _plain_str(self.pin)
+        object.__setattr__(self, "pin", pin_label)
+        object.__setattr__(self, "description", _plain_str(self.description))
         _require_non_negative(f"gpio[{pin_label}].supply_v", self.supply_v)
         _require_non_negative(f"gpio[{pin_label}].forward_v", self.forward_v)
         if self.current_a is not None:
@@ -2687,8 +2815,9 @@ class Mcu:
     package_max_a: float = 0.200
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name.strip():
+        if not isinstance(self.name, str) or not _plain_str(self.name).strip():
             raise ValueError("mcu.name must be a non-empty string")
+        object.__setattr__(self, "name", _plain_str(self.name))
         _require_positive("mcu.pin_recommended_a", self.pin_recommended_a)
         _require_positive("mcu.pin_abs_max_a", self.pin_abs_max_a)
         _require_positive("mcu.package_max_a", self.package_max_a)
@@ -2716,8 +2845,9 @@ class PowerDesign:
     startup_group_servos: int = 3
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not self.name.strip():
+        if not isinstance(self.name, str) or not _plain_str(self.name).strip():
             raise ValueError("design.name must be a non-empty string")
+        object.__setattr__(self, "name", _plain_str(self.name))
         seen_rails: dict[str, str] = {}
         for rail in self.rails:
             norm = rail.name.strip().casefold()
@@ -3030,14 +3160,15 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
 
         if rail.max_input_v is not None:
             ok_in = bat.full_v <= rail.max_input_v
-            add("rail.input_voltage", rail.name, "PASS" if ok_in else "FAIL",
+            rail_source = _plain_str(rail.source)
+            add("rail.input_voltage", _plain_str(rail.name), "PASS" if ok_in else "FAIL",
                 f"full pack {bat.full_v:.2f} V {'within' if ok_in else 'EXCEEDS'} "
-                f"{rail.max_input_v:g} V max regulator input ({rail.source})",
+                f"{rail.max_input_v:g} V max regulator input ({rail_source})",
                 bat.full_v, rail.max_input_v, "V")
 
         if n:
             sev = "FAIL" if standing > rail.continuous_a else "PASS"
-            add("rail.standing", rail.name, sev,
+            add("rail.standing", _plain_str(rail.name), sev,
                 f"idle {idle:.2f} A (powered, unloaded), standing {standing:.2f} A (holding the "
                 f"body; {servo.hold_a:g} A/servo is an ASSUMPTION) vs {rail.continuous_a:.2f} A "
                 "continuous" + (": it cannot even stand" if sev == "FAIL" else ""),
@@ -3045,9 +3176,9 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
 
         ratio = cont / rail.continuous_a if rail.continuous_a > 0 else math.inf
         sev = "FAIL" if ratio > 1.0 else "WARN" if ratio > RAIL_CONTINUOUS_WARN_FRACTION else "PASS"
-        add("rail.continuous", rail.name, sev,
+        add("rail.continuous", _plain_str(rail.name), sev,
             f"walking load {cont:.2f} A vs {rail.continuous_a:.2f} A continuous "
-            f"({ratio:.0%}) from {rail.source}", cont, rail.continuous_a, "A")
+            f"({ratio:.0%}) from {_plain_str(rail.source)}", cont, rail.continuous_a, "A")
 
         if n:
             sev = "FAIL" if burst > rail.burst_a else "PASS"
@@ -3234,8 +3365,8 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
         total, mcu.package_max_a, "A")
 
     return PreflightReport(
-        design=design.name,
-        gaits=tuple(g.name for g in gait_objs),
+        design=_plain_str(design.name),
+        gaits=tuple(_plain_str(g.name) for g in gait_objs),
         findings=tuple(findings),
         budget=budget,
     )
@@ -3243,10 +3374,12 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
 
 def format_preflight(report: PreflightReport) -> str:
     width = max(len(f.check) for f in report.findings)
+    design_label = _plain_str(report.design)
+    gait_labels = ", ".join(_plain_str(g) for g in report.gaits)
     lines = [
         (
-            f"BenchTwin-style electrical pre-flight: design '{report.design}' "
-            f"(18x MG996R; burst case over gait(s): {', '.join(report.gaits)})"
+            f"BenchTwin-style electrical pre-flight: design '{design_label}' "
+            f"(18x MG996R; burst case over gait(s): {gait_labels})"
         ),
         "  Currents are MG996R spec-sheet figures or labeled assumptions, not measurements.",
     ]

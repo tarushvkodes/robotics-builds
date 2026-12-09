@@ -25,6 +25,7 @@ inline constexpr float kDefaultPanNaturalFreqRadS = 10.0f;
 inline constexpr float kDefaultTiltNaturalFreqRadS = 9.0f;
 inline constexpr float kDefaultPanMaxSlewDegPerSec = 180.0f;
 inline constexpr float kDefaultTiltMaxSlewDegPerSec = 140.0f;
+inline constexpr float kMaxUpdateDtSec = 0.05f;
 
 inline constexpr float kSleepPanDeg = 0.0f;
 inline constexpr float kSleepTiltDeg = -20.0f;
@@ -176,7 +177,9 @@ public:
         const double max_d = static_cast<double>(max_deg_);
         const double w = static_cast<double>(omega_);
         const double max_slew_d = static_cast<double>(max_slew_);
-        const double dt = static_cast<double>(dt_sec);
+        // Clamp per-step dt so a stalled host/Wi-Fi/serial loop can never command a
+        // sudden 90-120 deg single-frame jump that overloads MG90S gears or the 5V rail.
+        const double dt = std::min(static_cast<double>(dt_sec), static_cast<double>(kMaxUpdateDtSec));
         const double w_dt = w * dt;
 
         double ideal_pos_d = target_d;

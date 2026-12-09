@@ -1181,6 +1181,77 @@ def test_r11_bounded_servo_diamond_prevents_cancellation_and_wide_limit_overflow
     assert r_gain.servo_b_deg == pytest.approx(-105.0, abs=1e-9)
 
 
+def test_r12_exact_feasible_clip_point_closer_aniso_projection_and_badstr_bus() -> None:
+    from ..tools import so101_hand_bridge as hb
+
+    # NEON-R11-5: disjoint low-gain/narrow-window configs MUST be rejected (no 1e-12 slack bypass)
+    with pytest.raises(ValueError, match="no feasible pose"):
+        DifferentialKinematicsParams(
+            k_flex=1e-15,
+            flex_min_deg=100.0,
+            flex_max_deg=200.0,
+            k_abd=1.0,
+            abd_min_deg=105.0,
+            abd_max_deg=120.0,
+            servo_min_deg=-105.0,
+            servo_max_deg=105.0,
+        )
+    with pytest.raises(ValueError, match="no feasible pose"):
+        DifferentialKinematicsParams(
+            k_flex=1e-15,
+            flex_min_deg=100.0,
+            flex_max_deg=200.0,
+            k_abd=1.0,
+            abd_min_deg=-10.0,
+            abd_max_deg=10.0,
+            servo_min_deg=0.0,
+            servo_max_deg=1e-13,
+        )
+
+    # Exact axis-bound pinning preserves full precision on small k_flex
+    p_small = DifferentialKinematicsParams(
+        k_flex=1e-15,
+        flex_min_deg=100.0,
+        flex_max_deg=200.0,
+        k_abd=1.0,
+        abd_min_deg=-10.0,
+        abd_max_deg=10.0,
+        servo_min_deg=-105.0,
+        servo_max_deg=105.0,
+    )
+    pair_small = finger_to_servos(250.0, 0.0, params=p_small, clamp=True)
+    pose_back = servos_to_finger(pair_small.servo_a_deg, pair_small.servo_b_deg, params=p_small)
+    assert pose_back.flex_deg == pytest.approx(200.0, rel=1e-12)
+
+    # NEON-R11-5: symmetric tie-breaker in _is_point_closer for exp_p >= exp_q
+    assert hb._is_point_closer((1e200, 0.0), (-1e200, 0.0), 0.5, 0.0, 665, -664) is True
+
+    # OPUS-R11-12: exact Fraction projection matches true Euclidean nearest pose at k_flex=1e17
+    p_aniso = DifferentialKinematicsParams(k_flex=1e17, flex_min_deg=0.0, flex_max_deg=90.0)
+    r_aniso = finger_to_servos(1.138611202249155e-15, -1.2516089694081174, params=p_aniso, clamp=True)
+    assert r_aniso.clamped is True
+    assert r_aniso.servo_a_deg == pytest.approx(102.49678206118377, abs=1e-11)
+    assert r_aniso.servo_b_deg == pytest.approx(-105.0, abs=1e-11)
+
+    # CARBON-6: raising str subclass on bus_name / arm_bus_name never escapes validate_bus_topology
+    class _BadStr(str):
+        def __str__(self) -> str:
+            raise RuntimeError("boom bus str")
+
+        def __repr__(self) -> str:
+            raise RuntimeError("boom bus repr")
+
+        def __hash__(self) -> int:
+            raise RuntimeError("boom bus hash")
+
+    with pytest.raises(BusCollisionError, match="arm_shared"):
+        validate_bus_topology(
+            [HandConfig(side="right", bus_name=_BadStr("arm_shared"))],
+            arm_bus_name=_BadStr("arm_shared"),
+            shared_physical_bus=True,
+        )
+
+
 
 
 

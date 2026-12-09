@@ -2072,6 +2072,79 @@ def test_r11_stability_margin_far_edge_overflow_scale_gap_and_badstr_gait() -> N
         hs.GpioLoad(_BadStr("D2"), "led")
 
 
+def test_r12_exact_on_edge_stability_margin_far_hulls_gait_validation_and_badstr() -> None:
+    from fractions import Fraction
+
+    # OPUS-R11-11: exact on-edge CoMs return exact 0.0 (never strictly positive)
+    assert hs.stability_margin([(-132, -189), (197, 5), (-140, 127)], (-34.6875, 88.875)) == 0.0
+    rng = random.Random(2026)
+    for _ in range(2000):
+        pts = [(rng.randint(-200, 200), rng.randint(-200, 200)) for _ in range(rng.randint(3, 6))]
+        hull = hs.convex_hull(pts)
+        if len(hull) < 3:
+            continue
+        i = rng.randrange(len(hull))
+        a, b = hull[i], hull[(i + 1) % len(hull)]
+        t = rng.randint(1, 15) / 16.0
+        com = (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+        assert hs.stability_margin(pts, com) == 0.0, (pts, com)
+
+    # NEON-R11-6 & OPUS-R11-11 (H2, H4): far-from-origin hulls never NaN & outside CoMs stay < 0
+    pts_far = [(1e99, 0.0), (1e99, 1e-250), (1e99 + 1e89, 0.0)]
+    m_out = hs.stability_margin(pts_far, (0.0, 0.0))
+    m_in = hs.stability_margin(pts_far, (1e99 + 1e88, 1e-260))
+    assert math.isfinite(m_out) and m_out == pytest.approx(-1e99, rel=1e-12)
+    assert math.isfinite(m_in) and m_in > 0.0
+
+    x0 = 1e300
+    x1 = math.nextafter(x0, math.inf)
+    assert hs.stability_margin([(x0, 0.0), (x1, 0.0), (x0, 1e-24)], (x0, 0.0)) == 0.0
+    m_h4 = hs.stability_margin([(1e300, 0.0), (x1, 5e-25), (1e300, 1e10)], (x1, 2.5e-25))
+    assert math.isfinite(m_h4) and m_h4 == pytest.approx(-2.5e-25, rel=1e-12)
+
+    # OPUS-R11-17: custom Gait validation rejects non-walking duty factors, NaN, and missing legs
+    full_starts = dict.fromkeys(hs.LEG_ORDER, Fraction(0))
+    for bad_factory in (
+        lambda: hs.Gait("duty1", Fraction(1), full_starts, "bad"),
+        lambda: hs.Gait("duty3_2", Fraction(3, 2), full_starts, "bad"),
+        lambda: hs.Gait("duty0", Fraction(0), full_starts, "bad"),
+        lambda: hs.Gait("dutynan", math.nan, full_starts, "bad"),  # type: ignore[arg-type]
+        lambda: hs.Gait("missing_lm", Fraction(1, 2), {k: Fraction(0) for k in hs.LEG_ORDER if k != "LM"}, "bad"),
+        lambda: hs.Gait("bad_phase", Fraction(1, 2), {**full_starts, "LF": Fraction(1)}, "bad"),
+    ):
+        with pytest.raises(ValueError):
+            bad_factory()
+
+    # CARBON-6: raising str subclasses in Rail.source & PowerDesign.name survive preflight/format
+    class _BadStr(str):
+        def __str__(self) -> str:
+            raise RuntimeError("boom str")
+
+        def __repr__(self) -> str:
+            raise RuntimeError("boom repr")
+
+    design = hs.PowerDesign(
+        name=_BadStr("custom_hex"),
+        rails=(
+            hs.Rail(
+                _BadStr("servo_bus"),
+                _BadStr("6V UBEC"),
+                6.0,
+                10.0,
+                20.0,
+                hs.LEG_ORDER,
+                14,
+                0.3,
+                feeds_logic=True,
+                max_input_v=12.6,
+            ),
+        ),
+    )
+    rep = hs.preflight(design)
+    rendered = hs.format_preflight(rep)
+    assert "custom_hex" in rendered and "6V UBEC" in rendered
+
+
 
 
 

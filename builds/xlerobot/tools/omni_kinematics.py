@@ -125,13 +125,23 @@ def _safe_repr(
 
 
 def _require_finite(name: str, value: float) -> float:
-    """Validate that a numeric input is a finite float (never bool, NaN, Inf, or int overflow)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    """Validate that a numeric input is a finite float (never bool, NaN, Inf, Mock, or overflow)."""
+    if isinstance(value, bool):
         raise TypeError(f"{name} must be a finite number (got {_safe_repr(value)}).")
-    try:
-        val = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"{name} overflows IEEE-754 float: {_safe_repr(value)}.") from exc
+    if isinstance(value, float):
+        try:
+            val = float.__float__(value)
+        except TypeError as exc:
+            raise TypeError(f"{name} must be a finite number (got {_safe_repr(value)}).") from exc
+    elif isinstance(value, int):
+        try:
+            val = float(int.__index__(value))
+        except TypeError as exc:
+            raise TypeError(f"{name} must be a finite number (got {_safe_repr(value)}).") from exc
+        except OverflowError as exc:
+            raise ValueError(f"{name} overflows IEEE-754 float: {_safe_repr(value)}.") from exc
+    else:
+        raise TypeError(f"{name} must be a finite number (got {_safe_repr(value)}).")
     if not math.isfinite(val):
         raise ValueError(f"{name} must be finite (got {_safe_repr(value)}).")
     return val
@@ -154,12 +164,18 @@ def _require_finite_non_negative(name: str, value: float) -> float:
 
 
 def _require_int_min(name: str, value: int, minimum: int) -> int:
-    """Validate that a count is a real integer >= minimum (rejecting bool and float)."""
+    """Validate that a count is a real integer >= minimum (rejecting bool, float, and spoofed ints)."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer >= {minimum} (got {_safe_repr(value)}).")
-    if value < minimum:
+    try:
+        ival = int.__index__(value)
+    except TypeError as exc:
+        raise TypeError(
+            f"{name} must be an integer >= {minimum} (got {_safe_repr(value)})."
+        ) from exc
+    if ival < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum} (got {_safe_repr(value)}).")
-    return value
+    return ival
 
 
 def _finite_float_arg(raw: str) -> float:
@@ -527,7 +543,12 @@ def saturate_wheel_speeds(
 
     if peak > geom.max_wheel_rad_s:
         scale = geom.max_wheel_rad_s / peak
-        scaled = (raw[0] * scale, raw[1] * scale, raw[2] * scale)
+        max_w = geom.max_wheel_rad_s
+        scaled = (
+            0.0 if raw[0] == 0.0 else math.copysign(min(abs(raw[0] * scale), max_w), raw[0]),
+            0.0 if raw[1] == 0.0 else math.copysign(min(abs(raw[1] * scale), max_w), raw[1]),
+            0.0 if raw[2] == 0.0 else math.copysign(min(abs(raw[2] * scale), max_w), raw[2]),
+        )
         saturated = True
     else:
         scale = 1.0
@@ -813,10 +834,14 @@ def estimate_power_budget(
       - Hard stall reference: ~2.7 A/servo at 7.4V (datasheet approximation)
     """
     if isinstance(profile, str):
-        if profile not in POWER_PROFILES:
+        try:
+            profile_key = str.__str__(profile)
+        except Exception:  # noqa: BLE001
+            profile_key = None
+        if profile_key is None or profile_key not in POWER_PROFILES:
             valid = ", ".join(sorted(POWER_PROFILES))
             raise ValueError(f"Unknown power profile {_safe_repr(profile)}. Valid profiles: {valid}.")
-        prof = POWER_PROFILES[profile]
+        prof = POWER_PROFILES[profile_key]
     elif isinstance(profile, PowerProfile):
         prof = profile
     else:

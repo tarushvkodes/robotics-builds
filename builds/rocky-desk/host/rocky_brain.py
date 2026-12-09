@@ -169,12 +169,26 @@ def _safe_repr(
 
 
 def _require_finite_number(name: str, value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool):
         raise TypeError(f"{name} must be a finite real number (got {_safe_repr(value)})")
-    try:
-        fval = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"{name} is out of float range (got {_safe_repr(value)})") from exc
+    if isinstance(value, float):
+        try:
+            fval = float.__float__(value)
+        except TypeError as exc:
+            raise TypeError(
+                f"{name} must be a finite real number (got {_safe_repr(value)})"
+            ) from exc
+    elif isinstance(value, int):
+        try:
+            fval = float(int.__index__(value))
+        except TypeError as exc:
+            raise TypeError(
+                f"{name} must be a finite real number (got {_safe_repr(value)})"
+            ) from exc
+        except OverflowError as exc:
+            raise ValueError(f"{name} is out of float range (got {_safe_repr(value)})") from exc
+    else:
+        raise TypeError(f"{name} must be a finite real number (got {_safe_repr(value)})")
     if not math.isfinite(fval):
         raise ValueError(f"{name} must be a finite real number (got {_safe_repr(value)})")
     return fval
@@ -183,7 +197,10 @@ def _require_finite_number(name: str, value: object) -> float:
 def _require_int_value(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer (got {_safe_repr(value)})")
-    return value
+    try:
+        return int.__index__(value)
+    except TypeError as exc:
+        raise TypeError(f"{name} must be an integer (got {_safe_repr(value)})") from exc
 
 
 @dataclass(frozen=True)
@@ -278,38 +295,44 @@ def _normalize_zero(val: float) -> float:
     return 0.0 if val == 0.0 else val
 
 
-def clamp_pan(pan_deg: float) -> float:
-    """Clamp pan angle strictly to [-60, +60] degrees; NaN/non-numeric falls back to 0.0."""
-    if isinstance(pan_deg, bool) or not isinstance(pan_deg, (int, float)):
+def _coerce_clamp_angle(value: object, lo: float, hi: float) -> float:
+    if isinstance(value, bool):
         return 0.0
-    try:
-        val = float(pan_deg)
-    except OverflowError:
-        return PAN_MAX_DEG if pan_deg > 0 else PAN_MIN_DEG
+    if isinstance(value, float):
+        try:
+            val = float.__float__(value)
+        except TypeError:
+            return 0.0
+    elif isinstance(value, int):
+        try:
+            ival = int.__index__(value)
+        except TypeError:
+            return 0.0
+        try:
+            val = float(ival)
+        except OverflowError:
+            return hi if ival > 0 else lo
+    else:
+        return 0.0
     if math.isnan(val):
         return 0.0
     if math.isinf(val):
-        return PAN_MAX_DEG if val > 0.0 else PAN_MIN_DEG
-    return _normalize_zero(max(PAN_MIN_DEG, min(PAN_MAX_DEG, val)))
+        return hi if val > 0.0 else lo
+    return _normalize_zero(max(lo, min(hi, val)))
+
+
+def clamp_pan(pan_deg: float) -> float:
+    """Clamp pan angle strictly to [-60, +60] degrees; NaN/non-numeric falls back to 0.0."""
+    return _coerce_clamp_angle(pan_deg, PAN_MIN_DEG, PAN_MAX_DEG)
 
 
 def clamp_tilt(tilt_deg: float) -> float:
     """Clamp tilt angle strictly to [-25, +35] degrees; NaN/non-numeric falls back to 0.0."""
-    if isinstance(tilt_deg, bool) or not isinstance(tilt_deg, (int, float)):
-        return 0.0
-    try:
-        val = float(tilt_deg)
-    except OverflowError:
-        return TILT_MAX_DEG if tilt_deg > 0 else TILT_MIN_DEG
-    if math.isnan(val):
-        return 0.0
-    if math.isinf(val):
-        return TILT_MAX_DEG if val > 0.0 else TILT_MIN_DEG
-    return _normalize_zero(max(TILT_MIN_DEG, min(TILT_MAX_DEG, val)))
+    return _coerce_clamp_angle(tilt_deg, TILT_MIN_DEG, TILT_MAX_DEG)
 
 
 _IDIOMATIC_RIGHT_RE = re.compile(
-    r"(?:,\s*(?:all\s+)?right\s*\??(?=\s|$|[.!?])|\ball\s+right\b|"
+    r"(?:(?<!\brocky)(?<!\bbuddy)(?<!\bpal),\s*(?:all\s+)?right\s*\??(?=\s|$|[.!?])|\ball\s+right\b|"
     r"(?<![-\u2010-\u2015\u2212])\bright\s+(?:now|away|here|there)\b)",
     re.IGNORECASE,
 )
@@ -334,7 +357,7 @@ _CLAUSE_DASH_LEAD_RE = re.compile(
     re.IGNORECASE,
 )
 _CLAUSE_DASH_TRAIL_RE = re.compile(
-    r"^(?:please|now|right\s+(?:now|away)|rocky)\b",
+    r"^(?:please|now|right\s+(?:now|away)|rocky|no|wait|actually|i\s+mean)\b",
     re.IGNORECASE,
 )
 _LEADING_INTERJECTION_PAUSE_RE = re.compile(
@@ -395,12 +418,27 @@ _SPATIAL_MODIFIER_RE = re.compile(
     r"(?P<approx>left|right)-(?:most|ish))\b",
     re.IGNORECASE,
 )
+_MAX_TRANSCRIPT_CHARS = 65_536
+_MAX_TRANSCRIPT_WORDS = 64
+_MAX_NON_DIGIT_TOKEN_CHARS = 256
+
+# Single shared prefix/suffix grammar used for BOTH non-directional (wake/sleep/center)
+# and directional (look/turn/tilt) command families so their accepted lead-ins never diverge.
+_COMMAND_GREETING = r"(?:hey|hi|ok|okay|yo|hello|alright|all\s+right)"
+_COMMAND_VOCATIVE = r"(?:rocky|buddy|pal)"
+_COMMAND_POLITE_LEAD = (
+    r"(?:please|now|just|then|first|(?:it(?:'s|\s+is)\s+)?time\s+to|"
+    r"can\s+you|could\s+you|would\s+you|will\s+you|go\s+ahead\s+and)"
+)
 _COMMAND_PREFIX_BODY = (
-    r"[\s,;:.!?]*(?:(?:(?:hey|hi|ok|okay|yo|hello|well|sorry|wait|actually|alright|all\s+right|um|uh)\s*,?\s+)?"
-    r"(?:rocky\s*,?\s+)?)?"
-    r"(?:(?:please|now|just|then|first|(?:it(?:'s|\s+is)\s+)?time\s+to|"
-    r"(?:ready|need|want|going|about)\s+to|can\s+you|could\s+you|"
-    r"would\s+you|will\s+you|go\s+ahead\s+and)\s*,?\s+)*"
+    r"[\s,;:.!?]*(?:please\s*,?\s+)?"
+    rf"(?:(?:{_COMMAND_GREETING}\s*,?\s+)?(?:{_COMMAND_VOCATIVE}\s*,?\s+)?)?"
+    rf"(?:{_COMMAND_POLITE_LEAD}\s*,?\s+)*"
+)
+_COMMAND_PREFIX_NORM = (
+    r"(?:please\s+)?"
+    rf"(?:(?:{_COMMAND_GREETING}\s+)?(?:{_COMMAND_VOCATIVE}\s+)?)?"
+    rf"(?:{_COMMAND_POLITE_LEAD}\s+)*"
 )
 _TEMPORAL_LEAD = (
     r"(?:(?:in|after)\s+(?:a|an|\d+(?:\.\d+)?)\s+"
@@ -424,7 +462,10 @@ _COMMAND_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _POLITE_TAIL = (
-    r"(?:[\s,;:-]*(?:please|now|right\s+(?:now|away)|rocky|thanks|thank\s+you)\b)*"
+    rf"(?:[\s,;:-]*(?:please|now|right\s+(?:now|away)|{_COMMAND_VOCATIVE}|thanks|thank\s+you)\b)*"
+)
+_COMMAND_SUFFIX_NORM = (
+    rf"(?:\s+(?:please|now|right\s+(?:now|away)|{_COMMAND_VOCATIVE}|thanks|thank\s+you))*"
 )
 _NUM_DEG_TOKEN = r"-?\d+(?:,\d{3})*(?:[.,]\d+)?(?:\s*(?:(?:deg|degs|degree|degrees)\b|°))?"
 _NON_DIR_COMMAND_SUFFIX_RE = re.compile(
@@ -438,7 +479,7 @@ _DIR_COMMAND_SUFFIX_RE = re.compile(
 _SPATIAL_SUFFIX_RE = re.compile(
     rf"^(?:"
     rf"(?:\s+(?:by\s+)?{_NUM_DEG_TOKEN}(?![:\d]))?{_POLITE_TAIL}[\s!?.]*$"
-    rf"|{_POLITE_TAIL}\s+(?:and|then)\s+(?:hold|stay|pause|wait|stop|freeze|keep|thank(?:s|\s+you)|blink|smile)\b[\s!?.]*$"
+    rf"|{_POLITE_TAIL}\s+(?:and|then)\s+(?:hold|stay|pause|wait|freeze|keep|thank(?:s|\s+you)|blink|smile)\b[\s!?.]*$"
     rf"|\s+(?:at|toward|towards|to)\s+(?:the|my|your)\s+(?:desk|floor|ceiling|sky|corner|window|door|monitor|screen|wall|shelf)\b[\s!?.]*$"
     rf"|\s+(?:corner|side|monitor|screen|window|door|wall|shelf|desk)\b{_POLITE_TAIL}[\s!?.]*$"
     rf")",
@@ -447,7 +488,7 @@ _SPATIAL_SUFFIX_RE = re.compile(
 
 
 def _normalize_unicode_dashes(text: str) -> str:
-    """Normalize Unicode dash/hyphen characters, treating vocative/spaced/clause em/en dashes as spaces."""
+    """Normalize Unicode dash/hyphen characters in linear time, treating clause dashes as spaces."""
     out: list[str] = []
     n = len(text)
     for idx, ch in enumerate(text):
@@ -458,13 +499,13 @@ def _normalize_unicode_dashes(text: str) -> str:
         if ch in _CLAUSE_BREAK_DASHES:
             prev_ch = text[idx - 1] if idx > 0 else ""
             next_ch = text[idx + 1] if idx + 1 < n else ""
-            prefix = "".join(out)
-            rest = text[idx + 1 :]
+            prefix_tail = "".join(out[-32:])
+            rest_head = text[idx + 1 : idx + 33]
             if (
                 prev_ch.isspace()
                 or next_ch.isspace()
-                or _CLAUSE_DASH_LEAD_RE.search(prefix) is not None
-                or _CLAUSE_DASH_TRAIL_RE.search(rest) is not None
+                or _CLAUSE_DASH_LEAD_RE.search(prefix_tail) is not None
+                or _CLAUSE_DASH_TRAIL_RE.search(rest_head) is not None
             ):
                 out.append(" ")
                 continue
@@ -521,7 +562,7 @@ def _neutralize_hyphen_up_down(text: str) -> str:
 
 
 def _normalize_text(text: str) -> str:
-    lowered = text.strip().lower()
+    lowered = " ".join(text.split()).lower()
     # Normalize curly/grave apostrophes before dash/compound checks so possessives like "rocky's" stay intact.
     for apos in ("\u2018", "\u2019", "\u02bc", "`"):
         lowered = lowered.replace(apos, "'")
@@ -542,8 +583,10 @@ def _normalize_text(text: str) -> str:
     # Strip thousands separators (e.g. 1,000 or 1,000,000) before normalizing decimal commas (e.g. 30,5).
     lowered = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", lowered)
     lowered = re.sub(r"(?<=\d),(?=\d{1,2}(?!\d))", ".", lowered)
-    # Preserve Unicode degree symbol (°) as explicit "deg" token before stripping punctuation.
+    # Preserve Unicode degree symbol (°) as explicit "deg" token before stripping punctuation,
+    # and normalize leading-dot decimals (".75 degrees" -> "0.75 degrees") before stripping stray dots.
     lowered = re.sub(r"(?<=\d)\s*°", " deg ", lowered)
+    lowered = re.sub(r"(?<![\d.])\.(\d+)", r"0.\1", lowered)
     lowered = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", lowered)
     lowered = re.sub(r"([a-z])'([a-z])", r"\1'\2", lowered)
     cleaned = re.sub(r"(?<!\w)-(\d)", r" -\1", lowered)
@@ -598,53 +641,45 @@ def _extract_angle_deg(normalized: str) -> float | None:
     return value
 
 
-_NON_DIR_PREFIX = (
-    r"(?:please\s+)?"
-    r"(?:(?:(?:hey|hi|ok|okay|yo|hello)\s+)?rocky\s+)?"
-    r"(?:(?:please|now|just|then|(?:it'?s|it\s+is)\s+time\s+to|time\s+to|"
-    r"can\s+you|could\s+you|would\s+you|will\s+you|go\s+ahead\s+and)\s+)*"
-)
-_NON_DIR_SUFFIX = (
-    r"(?:\s+(?:please|now|right\s+(?:now|away)|rocky|thanks|thank\s+you))*"
-)
 _NON_DIR_JOIN = r"(?:\s+(?:rocky|please))*\s+(?:and\s+)?"
 _WAKE_CLAUSE = (
     r"(?:wake\s+up|wakeup|wake|good\s+morning|rise\s+and\s+shine|"
     r"open\s+(?:your\s+)?eyes|get\s+up)"
 )
 _SLEEP_CLAUSE = (
-    r"(?:go\s+to\s+sleep|sleep(?:\s+mode)?|good\s*night|take\s+a\s+nap|"
-    r"nap\s+time|shut\s+(?:your\s+)?eyes|power\s+down|bed\s*time)"
+    r"(?:go\s+(?:back\s+)?to\s+sleep|back\s+to\s+sleep|sleep(?:\s+mode)?|good\s*night|"
+    r"take\s+a\s+nap|nap\s+time|shut\s+(?:your\s+)?eyes|power\s+down|bed\s*time)"
 )
 _CENTER_CLAUSE = (
-    r"(?:center(?:\s+(?:head|yourself|up))?|recenter|"
-    r"look\s+(?:straight(?:\s+(?:ahead|forward))?|forward|ahead|at\s+me)|"
-    r"face\s+(?:forward|front|me|straight)|reset\s+(?:head|pose|gaze)|"
+    r"(?:(?:(?:go|come)\s+)?(?:back\s+to\s+|to\s+(?:the\s+)?)?center(?:\s+(?:head|yourself|up))?|"
+    r"re\s*center|"
+    r"look\s+(?:(?:back\s+)?(?:to\s+(?:the\s+)?)?center|straight(?:\s+(?:ahead|forward))?|forward|ahead|at\s+me)|"
+    r"face\s+(?:forward|front|me|straight|center)|reset\s+(?:head|pose|gaze)|"
     r"straight\s+ahead)"
 )
 
-# Ordered non-directional intent patterns: strictly anchored to command boundaries so
-# ambient/conversational speech never wakes a sleeping Rocky or toggles sleep/center.
+# Ordered non-directional intent patterns: strictly anchored to command boundaries using the
+# shared prefix/suffix grammar so ambient speech never wakes/sleeps Rocky while common commands pass.
 _NON_DIRECTIONAL_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
     (
         Intent.WAKE,
         (
-            rf"^{_NON_DIR_PREFIX}wake\s+up{_NON_DIR_SUFFIX}$",
-            rf"^{_NON_DIR_PREFIX}{_WAKE_CLAUSE}(?:{_NON_DIR_JOIN}{_WAKE_CLAUSE})*{_NON_DIR_SUFFIX}$",
+            rf"^{_COMMAND_PREFIX_NORM}wake\s+up{_COMMAND_SUFFIX_NORM}$",
+            rf"^{_COMMAND_PREFIX_NORM}{_WAKE_CLAUSE}(?:{_NON_DIR_JOIN}{_WAKE_CLAUSE})*{_COMMAND_SUFFIX_NORM}$",
         ),
     ),
     (
         Intent.SLEEP,
         (
-            rf"^{_NON_DIR_PREFIX}go\s+to\s+sleep{_NON_DIR_SUFFIX}$",
-            rf"^{_NON_DIR_PREFIX}{_SLEEP_CLAUSE}(?:{_NON_DIR_JOIN}{_SLEEP_CLAUSE})*{_NON_DIR_SUFFIX}$",
+            rf"^{_COMMAND_PREFIX_NORM}go\s+(?:back\s+)?to\s+sleep{_COMMAND_SUFFIX_NORM}$",
+            rf"^{_COMMAND_PREFIX_NORM}{_SLEEP_CLAUSE}(?:{_NON_DIR_JOIN}{_SLEEP_CLAUSE})*{_COMMAND_SUFFIX_NORM}$",
         ),
     ),
     (
         Intent.CENTER,
         (
-            rf"^{_NON_DIR_PREFIX}center(?:\s+(?:head|yourself|up))?{_NON_DIR_SUFFIX}$",
-            rf"^{_NON_DIR_PREFIX}{_CENTER_CLAUSE}(?:{_NON_DIR_JOIN}{_CENTER_CLAUSE})*{_NON_DIR_SUFFIX}$",
+            rf"^{_COMMAND_PREFIX_NORM}center(?:\s+(?:head|yourself|up))?{_COMMAND_SUFFIX_NORM}$",
+            rf"^{_COMMAND_PREFIX_NORM}{_CENTER_CLAUSE}(?:{_NON_DIR_JOIN}{_CENTER_CLAUSE})*{_COMMAND_SUFFIX_NORM}$",
         ),
     ),
 )
@@ -667,13 +702,13 @@ _NEGATED_CONTRAST_CLAUSE_RE = re.compile(
     r"(?:\s+(?:by\s+)?-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees)\b)?)?"
     r"|(?:by\s+)?-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees)\b)?"
     r"(?:\s+(?:left(?:wards?)?|right(?:wards?)?|up(?:wards?)?|down(?:wards?)?))?"
-    r")\b",
+    r")(?:\s+alone)?\b",
     re.IGNORECASE,
 )
 _PRE_DIR_WINDOW_RE = re.compile(
     r"^(?:"
-    r"(?:over|back|slightly|a\s+bit|a\s+little|straight|directly|just|now|please|"
-    r"further|far|more|hard|all\s+the\s+way|way|"
+    r"(?:over|back|slightly|a\s+bit|a\s+little|straight|directly|just|now|please|rocky|"
+    r"further|far|more|hard|all\s+the\s+way|way|head|"
     r"to|toward|towards|at|on|in|the|your|my|our|"
     r"look|turn|glance|pan|face|tilt|point|check|"
     r"by|-?\d+(?:\.\d+)*\s*(?:deg|degs|degree|degrees)|nan\s*(?:deg|degs|degree|degrees))"
@@ -692,8 +727,9 @@ _POST_DIR_PREP_TARGET = (
     r"(?:\d+\s+)?(?:(?:left|right|upper|lower|top|bottom)\s+)?"
     rf"{_POST_DIR_TARGET}"
 )
+_POST_DIR_DEGREE_MOD = r"(?:a\s+(?:bit|little)|slightly)"
 _POST_DIR_HOLD = (
-    r"(?:and|then)\s+(?:hold|stay|pause|wait|stop|freeze|keep|"
+    r"(?:and|then)\s+(?:hold|stay|pause|wait|freeze|keep|"
     r"thank(?:s|\s+you)|blink|smile|"
     r"leave\s+(?:the\s+|your\s+)?(?:left|right|up|down)\s+alone)"
 )
@@ -701,56 +737,59 @@ _POST_DIR_WINDOW_RE = re.compile(
     r"^(?:"
     r"(?:\s+(?:left(?:wards?)?|right(?:wards?)?|up(?:wards?)?|down(?:wards?)?))?"
     rf"(?:\s+{_POST_DIR_TARGET})?"
+    rf"(?:\s+{_POST_DIR_DEGREE_MOD})?"
     rf"(?:\s+{_POST_DIR_ANGLE})?"
+    rf"(?:\s+{_POST_DIR_DEGREE_MOD})?"
     rf"(?:\s+{_POST_DIR_PREP_TARGET})?"
-    rf"{_NON_DIR_SUFFIX}"
+    rf"{_COMMAND_SUFFIX_NORM}"
     rf"(?:\s+{_POST_DIR_HOLD})?"
-    rf"{_NON_DIR_SUFFIX}"
+    rf"{_COMMAND_SUFFIX_NORM}"
     r")$",
     re.IGNORECASE,
 )
-_SELF_CORRECTION_RE = re.compile(
-    r"^(?P<lead>.*?\b(?P<verb>look|turn|glance|pan|face|tilt|point|check)\b.*?)"
-    r"(?:[,;:\u2013\u2014\u2015]\s*|\s+-\s+|\s+(?=no\b|i\s+mean\b))"
-    r"\b(?:no\s*,?\s*wait|no|wait|i\s+mean|actually)\b\s*[,;:\u2013\u2014\u2015-]*\s*"
-    r"(?P<tail>.+)$",
+_SELF_CORRECTION_SEP_RE = re.compile(
+    r"(?:\s*[\u2013\u2014\u2015]\s*|[,;:]\s*|\s+-\s+|\s+(?=no\b|i\s+mean\b))"
+    r"\b(?:no\s*,?\s*wait|no|wait|i\s+mean|actually)\b\s*[,;:\u2013\u2014\u2015-]*\s*",
     re.IGNORECASE,
 )
-_DISCOURSE_VERB_COMMA_RE = re.compile(
-    rf"^{_COMMAND_PREFIX_BODY}"
-    r"(?:look|turn|glance|pan|face|tilt|point|check)\s*,\s*(?=\S)"
-    r"(?!(?:over|back|straight|slightly|to|toward|towards|at|not|by|\d+|"
-    r"left(?:wards?)?|right(?:wards?)?|up(?:wards?)?|down(?:wards?)?|ceiling|sky|desk|floor)\b)",
-    re.IGNORECASE,
+_PRE_ANGLE_DEG_REQ = r"-?\d+(?:\.\d+)?\s*(?:deg|degs|degree|degrees)\s+"
+_POST_ANGLE_REQ = r"\s+(?:by\s+)?-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?"
+_PRE_ANGLE_DEG_OPT = rf"(?:{_PRE_ANGLE_DEG_REQ})?"
+_POST_ANGLE_OPT = rf"(?:{_POST_ANGLE_REQ})?"
+# Bare directional commands without a motion verb require an explicit vocative ("rocky"),
+# polite command marker ("please", "can you", ...), or explicit angle ("Left 30.", "20° left"),
+# so conversational back-channels like "Right.", "Right?", and "Left!" never actuate the head.
+_BARE_SIGNAL_PREFIX = (
+    rf"(?:(?:{_COMMAND_GREETING}\s+)?{_COMMAND_VOCATIVE}\s+(?:{_COMMAND_POLITE_LEAD}\s+)*|"
+    rf"(?:{_COMMAND_GREETING}\s+)?(?:{_COMMAND_VOCATIVE}\s+)?(?:please|can\s+you|could\s+you|"
+    rf"would\s+you|will\s+you|go\s+ahead\s+and)\s+(?:{_COMMAND_POLITE_LEAD}\s+)*)"
 )
-_PRE_ANGLE_DEG_OPT = r"(?:-?\d+(?:\.\d+)?\s*(?:deg|degs|degree|degrees)\s+)?"
-_POST_ANGLE_OPT = r"(?:\s+(?:by\s+)?-?\d+(?:\.\d+)?(?:\s*(?:deg|degs|degree|degrees))?)?"
+_BARE_SIGNAL_SUFFIX = rf"(?:\s+(?:please|{_COMMAND_VOCATIVE}))+{_COMMAND_SUFFIX_NORM}"
+
+
+def _bare_dir_patterns(dir_body: str) -> tuple[str, ...]:
+    return (
+        rf"^{_BARE_SIGNAL_PREFIX}{_PRE_ANGLE_DEG_OPT}{dir_body}{_POST_ANGLE_OPT}{_COMMAND_SUFFIX_NORM}$",
+        rf"^{_COMMAND_PREFIX_NORM}{_PRE_ANGLE_DEG_OPT}{dir_body}{_POST_ANGLE_OPT}{_BARE_SIGNAL_SUFFIX}$",
+        rf"^{_COMMAND_PREFIX_NORM}{_PRE_ANGLE_DEG_REQ}{dir_body}{_COMMAND_SUFFIX_NORM}$",
+        rf"^{_COMMAND_PREFIX_NORM}{dir_body}{_POST_ANGLE_REQ}{_COMMAND_SUFFIX_NORM}$",
+    )
+
+
 _BARE_DIRECTION_PATTERNS: tuple[tuple[Intent, tuple[str, ...]], ...] = (
-    (
-        Intent.LOOK_LEFT,
-        (
-            rf"^{_NON_DIR_PREFIX}{_PRE_ANGLE_DEG_OPT}left(?:wards?|\s+side)?{_POST_ANGLE_OPT}{_NON_DIR_SUFFIX}$",
-        ),
-    ),
-    (
-        Intent.LOOK_RIGHT,
-        (
-            rf"^{_NON_DIR_PREFIX}{_PRE_ANGLE_DEG_OPT}right(?:wards?|\s+side)?{_POST_ANGLE_OPT}{_NON_DIR_SUFFIX}$",
-        ),
-    ),
-    (
-        Intent.LOOK_UP,
-        (
-            rf"^{_NON_DIR_PREFIX}{_PRE_ANGLE_DEG_OPT}up(?:wards?)?{_POST_ANGLE_OPT}{_NON_DIR_SUFFIX}$",
-        ),
-    ),
-    (
-        Intent.LOOK_DOWN,
-        (
-            rf"^{_NON_DIR_PREFIX}{_PRE_ANGLE_DEG_OPT}down(?:wards?)?{_POST_ANGLE_OPT}{_NON_DIR_SUFFIX}$",
-        ),
-    ),
+    (Intent.LOOK_LEFT, _bare_dir_patterns(r"left(?:wards?|\s+side)?")),
+    (Intent.LOOK_RIGHT, _bare_dir_patterns(r"right(?:wards?|\s+side)?")),
+    (Intent.LOOK_UP, _bare_dir_patterns(r"up(?:wards?)?")),
+    (Intent.LOOK_DOWN, _bare_dir_patterns(r"down(?:wards?)?")),
 )
+
+
+def _match_non_directional(normalized: str) -> tuple[Intent, float] | None:
+    for intent, patterns in _NON_DIRECTIONAL_PATTERNS:
+        for idx, pattern in enumerate(patterns):
+            if re.search(pattern, normalized):
+                return intent, (1.0 if idx == 0 else 0.85)
+    return None
 
 
 def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
@@ -762,7 +801,10 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
             return None
         verb = verb_match.group(1)
         after = dir_norm[verb_match.end() :]
-        for tok in _DIRECTION_TOKEN_RE.finditer(after):
+        tokens = list(_DIRECTION_TOKEN_RE.finditer(after))
+        if len(tokens) > 8:
+            return None
+        for tok in tokens:
             prefix = after[: tok.start()]
             if _PRE_TOKEN_CONTRAST_RE.search(prefix):
                 continue
@@ -802,14 +844,56 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
         for pattern in patterns:
             m = re.search(pattern, dir_norm)
             if m and not _PRE_TOKEN_CONTRAST_RE.search(dir_norm[: m.start()]):
-                return intent, 0.85
+                return intent, 0.9
     return None
+
+
+def _is_oversized_transcript(raw: str) -> bool:
+    """Fast O(N) guard rejecting long/hallucinated transcripts without breaking huge-digit angles."""
+    if len(raw) > _MAX_TRANSCRIPT_CHARS:
+        return True
+    words = raw.split()
+    if len(words) > _MAX_TRANSCRIPT_WORDS:
+        return True
+    for tok in words:
+        if len(tok) > _MAX_NON_DIGIT_TOKEN_CHARS and not tok.lstrip("+-").isdigit():
+            return True
+    return False
+
+
+def _match_self_correction(pre_dashed: str) -> tuple[str, str, str] | None:
+    """Split a valid command-anchored self-correction into (lead, verb, tail) in linear time."""
+    verb_match = _MOTION_VERB_RE.search(pre_dashed)
+    if verb_match is None:
+        return None
+    sep_match = _SELF_CORRECTION_SEP_RE.search(pre_dashed, pos=verb_match.end())
+    if sep_match is None:
+        return None
+    lead = pre_dashed[: sep_match.start()].strip()
+    tail = pre_dashed[sep_match.end() :].strip()
+    if not lead or not tail:
+        return None
+    return lead, verb_match.group(1).lower(), tail
 
 
 def parse_voice_intent(transcript: str) -> ParsedIntent:
     """Parse a voice transcript into a canonical Rocky `Intent` with fuzzy matching."""
-    raw = transcript or ""
-    normalized = _normalize_text(raw)
+    if not isinstance(transcript, str):
+        raise TypeError(f"transcript must be a str (got {_safe_repr(transcript)})")
+    try:
+        raw = str.__str__(transcript)
+    except Exception as exc:
+        raise TypeError(f"transcript must be a str (got {_safe_repr(transcript)})") from exc
+    if _is_oversized_transcript(raw):
+        return ParsedIntent(
+            intent=Intent.UNKNOWN,
+            raw_text=raw[:_MAX_TRANSCRIPT_CHARS],
+            normalized_text="",
+            requested_angle_deg=None,
+            confidence=0.0,
+        )
+    collapsed = " ".join(raw.split())
+    normalized = _normalize_text(collapsed)
     if not normalized:
         return ParsedIntent(
             intent=Intent.UNKNOWN,
@@ -829,34 +913,66 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
         )
 
     angle_deg = _extract_angle_deg(normalized)
-    for intent, patterns in _NON_DIRECTIONAL_PATTERNS:
-        for idx, pattern in enumerate(patterns):
-            if re.search(pattern, normalized):
-                confidence = 1.0 if idx == 0 else 0.85
-                return ParsedIntent(
-                    intent=intent,
-                    raw_text=raw,
-                    normalized_text=normalized,
-                    requested_angle_deg=angle_deg,
-                    confidence=confidence,
-                )
+    non_dir = _match_non_directional(normalized)
+    if non_dir is not None:
+        intent, confidence = non_dir
+        return ParsedIntent(
+            intent=intent,
+            raw_text=raw,
+            normalized_text=normalized,
+            requested_angle_deg=angle_deg,
+            confidence=confidence,
+        )
 
     # Strip leading discourse interjection + pause punctuation ("wait—up", "sorry—wake-up")
-    # BEFORE normalizing clause-break dashes, then resolve mid-utterance self-corrections
-    # ("look left — no, right", "look left, no wait, right") BEFORE stripping idiomatic
-    # "right now"/"right away"/tag ", right?" so self-corrections to "right" are preserved.
+    # and resolve mid-utterance self-corrections ("look left—no, right", "look left — wait, 20° right",
+    # "look left, no wait, center") on raw dashes BEFORE _normalize_unicode_dashes converts em-dashes.
     _lead_strip = " ,;:.-" + "".join(_CLAUSE_BREAK_DASHES) + "".join(_EXTRA_HYPHEN_CHARS)
-    pre_dashed = _LEADING_INTERJECTION_PAUSE_RE.sub("", raw.strip().lower())
-    dashed_raw = _normalize_unicode_dashes(pre_dashed)
-    corr_match = _SELF_CORRECTION_RE.match(dashed_raw)
-    if corr_match is not None:
-        tail_raw = corr_match.group("tail").strip()
-        tail_clean = _IDIOMATIC_RIGHT_RE.sub(" ", tail_raw).lstrip(_lead_strip)
+    pre_dashed = _LEADING_INTERJECTION_PAUSE_RE.sub("", collapsed.lower())
+    corr = _match_self_correction(pre_dashed)
+    if corr is not None:
+        lead_raw, verb, tail_raw = corr
+        lead_clean = _IDIOMATIC_RIGHT_RE.sub(" ", _normalize_unicode_dashes(lead_raw)).lstrip(
+            _lead_strip
+        )
+        lead_norm = _normalize_text(lead_clean)
+        lead_verb_m = _MOTION_VERB_RE.search(lead_norm)
+        lead_pre = lead_norm[: lead_verb_m.start()] if lead_verb_m is not None else ""
+        lead_anchor_ok = (
+            lead_verb_m is not None
+            and not re.search(r"\bnot\s+$", lead_pre)
+            and _DIR_VERB_PREFIX_RE.search(lead_pre) is not None
+        )
+        lead_valid = lead_anchor_ok and (
+            _resolve_directional_intent(lead_norm) is not None
+            or not lead_norm[lead_verb_m.end() :].strip()
+        )
+        if not lead_valid:
+            return ParsedIntent(
+                intent=Intent.UNKNOWN,
+                raw_text=raw,
+                normalized_text=normalized,
+                requested_angle_deg=None,
+                confidence=0.0,
+            )
+        tail_clean = _IDIOMATIC_RIGHT_RE.sub(" ", _normalize_unicode_dashes(tail_raw)).lstrip(
+            _lead_strip
+        )
         tail_norm = _normalize_text(tail_clean)
+        tail_non_dir = _match_non_directional(tail_norm)
+        if tail_non_dir is not None:
+            t_intent, t_conf = tail_non_dir
+            return ParsedIntent(
+                intent=t_intent,
+                raw_text=raw,
+                normalized_text=normalized,
+                requested_angle_deg=_extract_angle_deg(tail_norm),
+                confidence=t_conf,
+            )
         if _MOTION_VERB_RE.match(tail_norm):
             dir_norm = tail_norm
         else:
-            dir_norm = f"{corr_match.group('verb').lower()} {tail_norm}".strip()
+            dir_norm = f"{verb} {tail_norm}".strip()
         resolved = _resolve_directional_intent(dir_norm)
         if resolved is None:
             return ParsedIntent(
@@ -867,16 +983,8 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
                 confidence=0.0,
             )
     else:
+        dashed_raw = _normalize_unicode_dashes(pre_dashed)
         dir_raw = _IDIOMATIC_RIGHT_RE.sub(" ", dashed_raw).lstrip(_lead_strip)
-        # Treat a discourse comma immediately after a bare verb ("look, I left my keys...") as non-command.
-        if _DISCOURSE_VERB_COMMA_RE.search(dir_raw):
-            return ParsedIntent(
-                intent=Intent.UNKNOWN,
-                raw_text=raw,
-                normalized_text=normalized,
-                requested_angle_deg=None,
-                confidence=0.0,
-            )
         dir_norm = _normalize_text(dir_raw)
         resolved = _resolve_directional_intent(dir_norm)
     if resolved is not None:
@@ -1222,14 +1330,14 @@ def estimate_monthly_cost(
     return MonthlyCostEstimate(
         profile_name=profile.name,
         mode=profile.mode,
-        interactions_per_day=interactions,
+        interactions_per_day=_normalize_zero(interactions),
         days_per_month=days,
-        monthly_interactions=monthly_interactions,
-        stt_usd=round(stt_usd, 4),
-        llm_usd=round(llm_usd, 4),
-        vision_usd=round(vision_usd, 4),
-        tts_usd=round(tts_usd, 4),
-        total_usd=round(total_usd, 4),
+        monthly_interactions=_normalize_zero(monthly_interactions),
+        stt_usd=_normalize_zero(round(stt_usd, 4)),
+        llm_usd=_normalize_zero(round(llm_usd, 4)),
+        vision_usd=_normalize_zero(round(vision_usd, 4)),
+        tts_usd=_normalize_zero(round(tts_usd, 4)),
+        total_usd=_normalize_zero(round(total_usd, 4)),
         notes=profile.notes,
     )
 
@@ -1252,22 +1360,26 @@ def compare_cloud_vs_local(
     return {"cloud": cloud, "local": local}
 
 
+def _format_usd(amount: float) -> str:
+    return f"${_normalize_zero(round(amount, 2)):.2f}"
+
+
 def _format_cost_report(comparison: dict[str, MonthlyCostEstimate]) -> str:
     cloud = comparison["cloud"]
     local = comparison["local"]
     header = (
-        f"Rocky Monthly Operating Cost ({cloud.interactions_per_day:.0f} turns/day, "
-        f"{cloud.monthly_interactions:.0f} turns/month):"
+        f"Rocky Monthly Operating Cost ({_normalize_zero(cloud.interactions_per_day):.0f} turns/day, "
+        f"{_normalize_zero(cloud.monthly_interactions):.0f} turns/month):"
     )
     cloud_line = (
-        f"  Cloud API stack : ${cloud.total_usd:.2f}/mo "
-        f"(STT ${cloud.stt_usd:.2f} | LLM ${cloud.llm_usd:.2f} | "
-        f"Vision ${cloud.vision_usd:.2f} | TTS ${cloud.tts_usd:.2f})"
+        f"  Cloud API stack : {_format_usd(cloud.total_usd)}/mo "
+        f"(STT {_format_usd(cloud.stt_usd)} | LLM {_format_usd(cloud.llm_usd)} | "
+        f"Vision {_format_usd(cloud.vision_usd)} | TTS {_format_usd(cloud.tts_usd)})"
     )
     lines = [
         header,
         cloud_line,
-        f"  Local stack     : ${local.total_usd:.2f}/mo (Whisper + Gemma + XTTS; $0 API)",
+        f"  Local stack     : {_format_usd(local.total_usd)}/mo (Whisper + Gemma + XTTS; $0 API)",
         f"  Cloud note      : {cloud.notes}",
         f"  Local note      : {local.notes}",
     ]

@@ -452,6 +452,7 @@ def test_direction_preserving_saturation_preserves_heading_and_curvature(
     assert res.saturated is True
     assert 0.0 < res.scale < 1.0
     peak_w = max(abs(w) for w in res.wheel_rad_s)
+    assert peak_w <= geom.max_wheel_rad_s
     assert math.isclose(peak_w, geom.max_wheel_rad_s, rel_tol=1e-12, abs_tol=1e-12)
 
     # Achieved twist must equal scale * command_twist component-wise.
@@ -1067,6 +1068,30 @@ def test_r10_raising_numeric_and_container_subclasses_never_escape() -> None:
         estimate_power_budget(_BadStr("turbo"))
     with pytest.raises(ValueError, match="<Mock"):
         estimate_power_budget(Mock(spec=str))  # type: ignore[arg-type]
+
+
+def test_r12_saturation_exact_upper_bound_and_hostile_hash_str() -> None:
+    import random
+
+    # OPUS-R11-16: saturated wheel speeds NEVER exceed max_wheel_rad_s even by 1 ULP
+    geom = OmniBaseGeometry()
+    rng = random.Random(2026)
+    for _ in range(10_000):
+        tw = ChassisTwist(rng.uniform(-5.0, 5.0), rng.uniform(-5.0, 5.0), rng.uniform(-10.0, 10.0))
+        res = saturate_wheel_speeds(tw, geom)
+        assert all(abs(w) <= geom.max_wheel_rad_s for w in res.wheel_rad_s), res
+
+    class _HashBoomStr(str):
+        def __hash__(self) -> int:
+            raise RuntimeError("boom hash")
+
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("boom eq")
+
+    rep = estimate_power_budget(_HashBoomStr("chore_teleop"))
+    assert rep.profile_name == "chore_teleop"
+    with pytest.raises(ValueError, match="Unknown power profile"):
+        estimate_power_budget(_HashBoomStr("turbo"))
 
 
 

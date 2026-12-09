@@ -154,12 +154,19 @@ def _safe_repr(
 
 def _is_finite_real(value: object) -> bool:
     """Return True iff value is a real int/float that converts to a finite IEEE-754 float."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool):
         return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
+    if isinstance(value, float):
+        try:
+            return math.isfinite(float.__float__(value))
+        except TypeError:
+            return False
+    if isinstance(value, int):
+        try:
+            return math.isfinite(float(int.__index__(value)))
+        except (TypeError, OverflowError):
+            return False
+    return False
 
 
 def _floor_mm(value_m: float) -> float:

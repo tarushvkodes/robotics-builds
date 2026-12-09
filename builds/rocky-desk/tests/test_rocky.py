@@ -342,19 +342,22 @@ def test_python_non_finite_sleep_gating_cost_cli_and_nlp_hardening() -> None:
         parsed = rocky_brain.parse_voice_intent(negated_or_idiom)
         assert parsed.intent == rocky_brain.Intent.UNKNOWN, negated_or_idiom
 
-    # RB-OPUS-2: STT-punctuated bare directional commands parse cleanly while preserving decimals
+    # RB-OPUS-2 & OPUS-R11-8: STT-punctuated explicit commands parse cleanly while preserving
+    # decimals, whereas bare conversational back-channels ("Right.", "Right?", "Left!") stay UNKNOWN.
     for stt_phrase, exp_intent, exp_angle in (
-        ("Left.", rocky_brain.Intent.LOOK_LEFT, None),
-        ("Right.", rocky_brain.Intent.LOOK_RIGHT, None),
-        ("Up.", rocky_brain.Intent.LOOK_UP, None),
-        ("Down.", rocky_brain.Intent.LOOK_DOWN, None),
+        ("Rocky, left.", rocky_brain.Intent.LOOK_LEFT, None),
+        ("Rocky, right.", rocky_brain.Intent.LOOK_RIGHT, None),
+        ("Rocky, up.", rocky_brain.Intent.LOOK_UP, None),
+        ("Rocky, down.", rocky_brain.Intent.LOOK_DOWN, None),
         ("Left 30.", rocky_brain.Intent.LOOK_LEFT, 30.0),
         ("Left 22.5.", rocky_brain.Intent.LOOK_LEFT, 22.5),
-        ("left...", rocky_brain.Intent.LOOK_LEFT, None),
+        ("look left...", rocky_brain.Intent.LOOK_LEFT, None),
     ):
         parsed = rocky_brain.parse_voice_intent(stt_phrase)
         assert parsed.intent == exp_intent, stt_phrase
         assert parsed.requested_angle_deg == exp_angle, stt_phrase
+    for bare_backchannel in ("Right.", "Right?", "Left!", "Left.", "Up.", "Down.", "left..."):
+        assert rocky_brain.parse_voice_intent(bare_backchannel).intent == rocky_brain.Intent.UNKNOWN
 
     # NEON-7 / CARBON-5: CostProfile validates rates & mode; RockyBrain validates bool flag
     for bad_rate in (math.nan, math.inf, -1.0, 1e9, True):
@@ -580,23 +583,42 @@ int main() {
     require(angle_to_pwm_us(10.0f, kNan) == 1500U, "NaN center_us must fail-safe to 1500 us");
     require(angle_to_pwm_us(10.0f, 1500.0f, kNan) == 1500U, "NaN scale must fail-safe to 1500 us");
 
-    // 1b. SmoothServoAxis non-finite ctor/target and huge-dt overflow protection.
+    // 1b. SmoothServoAxis non-finite ctor/target and OPUS-R11-10 stalled-dt slew clamp.
     SmoothServoAxis bad_axis(kNan, kInf, kNan, kInf, kNan);
     bad_axis.set_target(kNan);
     float pos_bad = bad_axis.update(0.02f);
     require(std::isfinite(pos_bad), "SmoothServoAxis with bad ctor args must stay finite");
 
-    SmoothServoAxis huge_dt_axis(-60.0f, 60.0f, 0.0f, 10.0f, 180.0f);
+    SmoothServoAxis huge_dt_axis(-60.0f, 60.0f, 10.0f, 180.0f, 0.0f);
     huge_dt_axis.set_target(45.0f);
     float pos_huge = huge_dt_axis.update(1e37f);
-    require(std::isfinite(pos_huge) && approx(pos_huge, 45.0f, 1e-3f),
-            "update(1e37f) must snap cleanly to target without NaN latch");
+    require(std::isfinite(pos_huge) && std::fabs(pos_huge - 0.0f) <= 180.0f * kMaxUpdateDtSec + 1e-3f,
+            "update(1e37f) must clamp single-step slew delta without NaN latch");
     require(std::isfinite(huge_dt_axis.velocity_deg_per_sec()),
             "velocity after update(1e37f) must stay finite");
+    for (int i = 0; i < 60; ++i) {
+        pos_huge = huge_dt_axis.update(1e37f);
+    }
+    require(std::isfinite(pos_huge) && approx(pos_huge, 45.0f, 1e-2f),
+            "repeated clamped updates must converge cleanly to target");
     huge_dt_axis.set_target(-30.0f);
     float pos_after = huge_dt_axis.update(0.02f);
     require(std::isfinite(pos_after) && pos_after >= -60.0f && pos_after <= 60.0f,
             "subsequent update after huge dt must remain finite and bounded");
+
+    // OPUS-R11-10: stalled single update(0.25/0.50/1.0/1e37 s) can NEVER command a 90-120 deg jump.
+    const float stall_dts[] = {0.25f, 0.50f, 1.00f, 1e37f};
+    for (float stall_dt : stall_dts) {
+        SmoothServoAxis stall_ax(kPanMinDeg, kPanMaxDeg, kDefaultPanNaturalFreqRadS,
+                                 kDefaultPanMaxSlewDegPerSec, kPanMinDeg);
+        stall_ax.set_target(kPanMaxDeg);
+        const float p1 = stall_ax.update(stall_dt);
+        const float step_deg = std::fabs(p1 - kPanMinDeg);
+        require(std::isfinite(p1), "stalled update must stay finite");
+        require(step_deg <= kDefaultPanMaxSlewDegPerSec * kMaxUpdateDtSec + 1e-4f,
+                "stalled update exceeded max_slew * kMaxUpdateDtSec single-step bound");
+        require(step_deg > 0.1f, "stalled update must still advance toward target");
+    }
 
     // 1c. CARBON-5: wide finite bounds clamp safely to [-360, +360] with zero float32 UB/freeze.
     SmoothServoAxis wide_axis(-2e38f, 2e38f, 10.0f, 180.0f, -2e38f);
@@ -604,9 +626,14 @@ int main() {
     require(approx(wide_axis.max_deg(), 360.0f, 1e-3f), "wide max_deg clamped to +360");
     wide_axis.set_target(2e38f);
     float wide_p1 = wide_axis.update(5.0f);
-    require(std::isfinite(wide_p1) && wide_p1 > -359.0f, "wide axis must advance, not freeze");
-    float wide_p2 = wide_axis.update(1e38f);
-    require(std::isfinite(wide_p2) && approx(wide_p2, 360.0f, 1e-3f),
+    require(std::isfinite(wide_p1) && wide_p1 > -360.0f &&
+            (wide_p1 - (-360.0f)) <= 180.0f * kMaxUpdateDtSec + 1e-3f,
+            "wide axis must advance within per-step dt clamp");
+    float wide_p2 = wide_p1;
+    for (int i = 0; i < 120; ++i) {
+        wide_p2 = wide_axis.update(1e38f);
+    }
+    require(std::isfinite(wide_p2) && approx(wide_p2, 360.0f, 1e-2f),
             "wide axis update(1e38f) settles cleanly without UBSan float-cast-overflow");
 
     // 1d. RB-OPUS-6: non-finite HeadMotionController tilt gains fall back to tilt defaults (9.0 / 140.0).
@@ -961,8 +988,8 @@ def test_r7_hyphen_allowlist_unicode_dashes_and_node_budgeted_safe_repr() -> Non
         ("look-left 30 degrees", rocky_brain.Intent.LOOK_LEFT, -30.0, 0.0),
         ("tilt up", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
         ("look up-left", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
-        ("up", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
-        ("down", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0),
+        ("rocky, up", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("rocky, down", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0),
         ("wake-up", rocky_brain.Intent.WAKE, 0.0, 0.0),
         ("power-down", rocky_brain.Intent.SLEEP, 0.0, -20.0),
     ):
@@ -1175,7 +1202,7 @@ def test_r9_anchored_suffix_alphanumeric_compounds_and_predicate_diagonals_stay_
         ("look-up\u2014now", rocky_brain.Intent.LOOK_UP),
         ("all right, look-right", rocky_brain.Intent.LOOK_RIGHT),
         ("sorry\u2014wake-up", rocky_brain.Intent.WAKE),
-        ("wait\u2014up", rocky_brain.Intent.LOOK_UP),
+        ("wait\u2014look up", rocky_brain.Intent.LOOK_UP),
         # Controls
         ("glance down-left at the desk", rocky_brain.Intent.LOOK_DOWN),
         ("look down-right 15 degrees", rocky_brain.Intent.LOOK_DOWN),
@@ -1328,6 +1355,15 @@ def test_r11_degree_by_em_dash_contrast_and_self_correction_commands(
         "look what I picked up",
         "look left, it's 90 degrees outside",
         "look right-now",
+        # NEON-R11-4 & OPUS-R11-8: reported/negated self-corrections & bare conversational back-channels
+        "she told me to look left, no, right",
+        "he said not to look left, actually right",
+        "I asked him to look left, wait, right",
+        "why did he look left, no, right",
+        "Right.",
+        "Right?",
+        "Left!",
+        "look left and stop",
     ],
 )
 def test_r11_anchored_wake_sleep_and_directional_discourse_reject_ambient_speech(
@@ -1349,6 +1385,91 @@ def test_r11_anchored_wake_sleep_and_directional_discourse_reject_ambient_speech
         assert sf.state == rocky_brain.EyeState.SLEEPING.value, (phrase, allow_wake, sf)
         assert sf.sleeping_gated is True, (phrase, allow_wake, sf)
         assert sf.tilt_deg == -20.0 and sf.pan_deg == 0.0, (phrase, allow_wake, sf)
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected_intent", "expected_angle", "expected_pan", "expected_tilt"),
+    [
+        # OPUS-R11-3: unified prefix/suffix grammar restores common wake/sleep/center/look commands
+        ("hey, wake up", rocky_brain.Intent.WAKE, None, 0.0, 0.0),
+        ("ok wake up", rocky_brain.Intent.WAKE, None, 0.0, 0.0),
+        ("wake up buddy", rocky_brain.Intent.WAKE, None, 0.0, 0.0),
+        ("go back to sleep", rocky_brain.Intent.SLEEP, None, 0.0, -20.0),
+        ("okay go to sleep", rocky_brain.Intent.SLEEP, None, 0.0, -20.0),
+        ("turn your head left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("look left a bit", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("look center", rocky_brain.Intent.CENTER, None, 0.0, 0.0),
+        ("go back to center", rocky_brain.Intent.CENTER, None, 0.0, 0.0),
+        ("re-center", rocky_brain.Intent.CENTER, None, 0.0, 0.0),
+        ("back to center", rocky_brain.Intent.CENTER, None, 0.0, 0.0),
+        # OPUS-R11-7: deleted dead discourse veto restores polite comma-separated look commands
+        ("look, please, left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("look, rocky, left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("look, the left side", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        # NEON-R11-4 & CARBON-5: unspaced/spaced em-dash self-corrections, non-dir tails, leave...alone
+        ("look left\u2014no, right", rocky_brain.Intent.LOOK_RIGHT, None, 45.0, 0.0),
+        ("look left\u2014wait, right", rocky_brain.Intent.LOOK_RIGHT, None, 45.0, 0.0),
+        ("look left\u2014actually, right", rocky_brain.Intent.LOOK_RIGHT, None, 45.0, 0.0),
+        ("look left\u2014I mean right", rocky_brain.Intent.LOOK_RIGHT, None, 45.0, 0.0),
+        ("rocky, look left\u2014no, right", rocky_brain.Intent.LOOK_RIGHT, None, 45.0, 0.0),
+        ("look left \u2014 wait, 20\u00b0 right", rocky_brain.Intent.LOOK_RIGHT, 20.0, 20.0, 0.0),
+        ("look left, no wait, center", rocky_brain.Intent.CENTER, None, 0.0, 0.0),
+        ("look left, no wait, go to sleep", rocky_brain.Intent.SLEEP, None, 0.0, -20.0),
+        ("look to the left, leave the right alone", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        # OPUS-R11-9: leading-dot decimal angles parse as fractional degrees (not 100x)
+        ("look left .75 degrees", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("look up .30 degrees", rocky_brain.Intent.LOOK_UP, 0.30, 0.0, 0.30),
+        ("look right .5\u00b0", rocky_brain.Intent.LOOK_RIGHT, 0.5, 0.5, 0.0),
+    ],
+)
+def test_r12_unified_grammar_self_corrections_and_leading_dot_decimals(
+    cmd: str,
+    expected_intent: Any,
+    expected_angle: float | None,
+    expected_pan: float,
+    expected_tilt: float,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(cmd)
+    assert parsed.intent == expected_intent, (cmd, parsed)
+    assert parsed.requested_angle_deg == expected_angle, (cmd, parsed)
+    frame = rocky_brain.RockyBrain().handle_command(cmd)
+    assert frame.intent == expected_intent.value, (cmd, frame)
+    assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (cmd, frame)
+    assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
+
+
+def test_r12_look_center_recovery_non_str_neg_zero_and_redos_timing() -> None:
+    import time
+
+    # OPUS-R11-3: "look center" recovers from turned head; "hey, wake up" wakes from sleep
+    brain = rocky_brain.RockyBrain()
+    brain.handle_command("look left")
+    assert brain.pan_deg == -45.0
+    centered = brain.handle_command("look center")
+    assert centered.pan_deg == 0.0 and centered.state == rocky_brain.EyeState.IDLE.value
+    brain.handle_command("go back to sleep")
+    assert brain.state == rocky_brain.EyeState.SLEEPING
+    woken = brain.handle_command("hey, wake up")
+    assert woken.state == rocky_brain.EyeState.IDLE.value
+
+    # OPUS-R11-15: non-str inputs raise TypeError cleanly & cost report never emits "$-0.00"
+    for bad_in in (None, 1, 0, b"look left", ["look left"]):
+        with pytest.raises(TypeError, match="transcript must be a str"):
+            rocky_brain.parse_voice_intent(bad_in)  # type: ignore[arg-type]
+    neg_zero_report = rocky_brain._format_cost_report(rocky_brain.compare_cloud_vs_local(-0.0))
+    assert "$-0.00" not in neg_zero_report and "-0 turns" not in neg_zero_report
+
+    # OPUS-R11-6: 50 KB adversarial transcripts stay strictly linear-time (<50 ms)
+    for adv in (
+        "look " + "up down " * 6_250,
+        "look" + " " * 50_000 + "left",
+        "look " + "\u2014" * 50_000,
+        "look left " + "no, " * 12_500 + "right",
+    ):
+        t0 = time.perf_counter()
+        rocky_brain.parse_voice_intent(adv)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 50.0, elapsed_ms
 
 
 
