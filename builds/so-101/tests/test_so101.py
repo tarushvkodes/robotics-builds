@@ -4376,3 +4376,275 @@ def test_r17_ac_output_multiport_voltage_guards_url_decoding_and_mutant_pins(
     rep_s11 = vs.validate_bom_csv(_write_bom_csv(tmp_path / "r17_s11_asin_ok.csv", rows_s11))
     assert rep_s11.ok, rep_s11.issues
 
+
+def test_r18_url_underscore_ac_glued_hazards_usbc_shared_psu_and_mutant_kills(
+    tmp_path: Path,
+) -> None:
+    base_rows = _load_repo_bom_rows()
+
+    # NEON-R17-1, CARBON-R17-1, OPUS-R17-3, OPUS-R17-4 (S6/S7/S8): ALL AC-output PSU phrasings
+    # and underscore/%5F URL slugs fail closed, consistently across AC Adapter & AC Power Adapter.
+    for idx, ac_item in enumerate(
+        (
+            "5V 5A AC 50/60Hz Power Supply (5.5x2.1mm)",
+            "5V 5A AC 50-60Hz Transformer",
+            "5V 5A (AC) Power Supply",
+            "5V (AC) 5A Power Supply",
+            "5V 5A AC Adapter",
+            "AC Adapter 5V 5A",
+            "AC Power Adapter 5V 5A",
+            "5V 5A AC Power Adapter",
+            # OPUS-R17-4 S6/S7/S8 mutant kills (no voltage-adjacent '5V 5A AC' token):
+            "AC Power Supply 5V 5A",
+            "AC Transformer 5V 5A",
+            "AC Wall Transformer, 5V 5A",
+            "5V 5A Power Supply, output: AC",
+            "5V 5A Power Supply (output type AC)",
+            "AC output 5V 5A Power Supply",
+            "AC-output 5V 5A Power Supply",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = ac_item
+        rows[4][3] = "PSU-5V5A"
+        rows[4][12] = ""
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_ac_bad_{idx}.csv", rows))
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            ac_item,
+            rep.issues,
+        )
+
+    for idx, ac_url in enumerate(
+        (
+            "https://example.com/ac_output_5v_5a",
+            "https://example.com/ac_to_ac_5v_5a",
+            "https://example.com/5v_5a_ac_adapter",
+            "https://shop.example/AC_to_AC_5V_5A",
+            "https://shop.example/5V%5F5A%5FAC%5FTransformer",
+            "https://shop.example/Output_5V_5A_AC",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[4][8] = ac_url
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_ac_url_bad_{idx}.csv", rows))
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            ac_url,
+            rep.issues,
+        )
+
+    # NEON-R17-1 & OPUS-R17-3: valid DC-output PSUs mentioning AC mains/plug/adapter MUST PASS.
+    for idx, ok_dc in enumerate(
+        (
+            "5V 5A DC Power Supply (AC 50/60Hz) (1.5A)",
+            "5V 5A DC output, AC plug",
+            "5V 5A DC Power Supply, output DC, AC wall plug",
+            "AC Wall Adapter 5V 5A DC",
+            "AC Adapter 5V 5A DC Power Supply",
+            "AC Power Adapter 5V 5A DC",
+            "5V 5A DC AC Adapter",
+            "5V 5A DC AC Power Adapter",
+            "DC 5V 5A AC Adapter",
+            "DC 5V 5A AC Power Adapter",
+            "5V 5A DC Power Supply (NOT P12V)",
+            "5V 5A DC Power Supply (NOT S12V)",
+            "5V 5A DC Power Supply (NOT HV12V)",
+            "5V 5A DC Power Supply (shared with AmazingHand)",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = ok_dc
+        rows[4][3] = "PSU-5V5A"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_dc_ok_{idx}.csv", rows))
+        assert rep.ok, (ok_dc, rep.issues)
+
+    # NEON-R17-1 & CARBON-R17-1: underscore/%5F Waveshare SKU conflicts & 4x-encoded C047 fail closed.
+    for idx, ws_url in enumerate(
+        (
+            "https://www.waveshare.com/ws_25515.htm",
+            "https://www.waveshare.com/product_ws-25515.htm",
+            "https://www.waveshare.com/product/WS_23062.htm",
+            "https://www.waveshare.com/product/WS%5F23062.htm",
+            "https://www.waveshare.com/waveshare_WS-23062_board.htm",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[3][8] = ws_url
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_ws_url_{idx}.csv", rows))
+        assert not rep.ok and "SKU_VARIANT_CONFLICT" in {i.code for i in rep.issues}, (
+            ws_url,
+            rep.issues,
+        )
+
+    rows_4x = [list(r) for r in base_rows]
+    rows_4x[0][8] = "https://shop.example/search?q=sts3215%2525252DC047"
+    rep_4x = vs.validate_bom_csv(_write_bom_csv(tmp_path / "r18_4x_c047.csv", rows_4x))
+    assert not rep_4x.ok and "FORBIDDEN_12V_C047" in {i.code for i in rep_4x.issues}
+
+    # NEON-R17-2, CARBON-R17-1, OPUS-R17-1, OPUS-R17-4 (S1/S12/S13): glued single- & multi-letter
+    # 12V/24V rails + PVX non-hazard glued voltages fail closed.
+    for idx, bad_pn in enumerate(
+        (
+            "PSU-L12V5A",
+            "PSU-L24V5A",
+            "PSU-M24V5A",
+            "PSU-A24V5A",
+            "PSU-R24V5A",
+            "PS12V5A",
+            "SPS12V",
+            "ADP12V5A",
+            "UPS12V",
+            "HV12V",
+            "LV12V",
+            "PS24V",
+            "ADP24V",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = "5V 5A DC Power Supply"
+        rows[4][3] = bad_pn
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_pn_hazard_{idx}.csv", rows))
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            bad_pn,
+            rep.issues,
+        )
+
+    for idx, bad_psu_item in enumerate(
+        (
+            "5V 5A DC Power Supply + L12V rail",
+            "5V 5A DC Power Supply S12V",
+            "5V 5A DC Power Supply B12V",
+            "5V 5A DC Power Supply T24V",
+            "5V 5A DC Power Supply S24V",
+            "5V 5A DC Power Supply B24V",
+            # OPUS-R17-4 S12 mutant kills (single-letter PVX on non-12/24V voltages):
+            "5V 5A DC Power Supply P19V",
+            "5V 5A DC Power Supply X6V",
+            "5V 5A DC Power Supply V9V",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = bad_psu_item
+        rows[4][3] = "PSU-5V5A"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_psu_glued_{idx}.csv", rows))
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            bad_psu_item,
+            rep.issues,
+        )
+
+    for idx, (tail, exp_code) in enumerate(
+        (
+            ("L12V", "FORBIDDEN_12V_C047"),
+            ("S12V", "FORBIDDEN_12V_C047"),
+            ("H12V", "FORBIDDEN_12V_C047"),
+            ("HV12V", "FORBIDDEN_12V_C047"),
+            ("UPS12V", "FORBIDDEN_12V_C047"),
+            ("STS3215HV12V", "FORBIDDEN_12V_C047"),
+            ("S24V", "WRONG_SERVO_VOLTAGE"),
+            ("B24V", "WRONG_SERVO_VOLTAGE"),
+            ("HV24V", "WRONG_SERVO_VOLTAGE"),
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[0][2] = f"Feetech STS3215-C001 Smart Bus Servo (7.4V, 1/345) {tail}"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_act_glued_{idx}.csv", rows))
+        assert not rep.ok and exp_code in {i.code for i in rep.issues}, (tail, rep.issues)
+
+    for idx, hw_item in enumerate(("LED strip LED12V", "Fan FAN12V", "Relay RLY12V")):
+        rows = [list(r) for r in base_rows]
+        rows[6][2] = hw_item
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_hw_glued_{idx}.csv", rows))
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            hw_item,
+            rep.issues,
+        )
+
+    assert vs.normalize_variant("STS3215 C046 S12V") == "C047"
+    assert vs.normalize_variant("STS3215-C001 HV12V") == "C047"
+    assert vs.normalize_variant("STS3215-C001 L12V") == "C047"
+
+    # OPUS-R17-4 S3/S4 mutant kills: actuator URL non-7.4V & AC checks.
+    for idx, bad_act_url in enumerate(
+        (
+            "https://shop.example/STS3215-C001-24V-servo",
+            "https://shop.example/STS3215-C001-6V-servo",
+            "https://shop.example/STS3215-C001-4.8V",
+            "https://shop.example/STS3215-C001-7.4V-AC",
+            "https://shop.example/STS3215-C001-ac-output",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[0][8] = bad_act_url
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_act_url_bad_{idx}.csv", rows))
+        assert not rep.ok and "WRONG_SERVO_VOLTAGE" in {i.code for i in rep.issues}, (
+            bad_act_url,
+            rep.issues,
+        )
+
+    # OPUS-R17-3 & CARBON-R17-1: valid hyphen-decimal / 6-8.4V range / AliExpress 9-digit substring
+    # actuator URLs and hyphenated UL-94V-0 filament rows MUST PASS cleanly.
+    for idx, ok_act_url in enumerate(
+        (
+            "https://shop.example/STS3215-C001-7-4V-1-345",
+            "https://shop.example/STS3215-C001-6V-8.4V",
+            "https://shop.example/STS3215-C001-6-8-4V",
+            "https://www.aliexpress.com/item/1005001010901428.html",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[0][8] = ok_act_url
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_act_url_ok_{idx}.csv", rows))
+        assert rep.ok, (ok_act_url, rep.issues)
+
+    for idx, ul_item in enumerate(
+        (
+            "PLA+ Filament 1.75 mm (1 kg Spool, UL-94V-0)",
+            "PLA+ Filament 1.75 mm (1 kg Spool, UL 94V-0)",
+            "PLA+ Filament 1.75 mm (1 kg Spool, UL94-V0)",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[8][2] = ul_item
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_ul_ok_{idx}.csv", rows))
+        assert rep.ok, (ul_item, rep.issues)
+
+    # NEON-R17-2: passive USB-C data cable URLs NEVER bypass voltage/AC/PD-trigger checks.
+    for idx, bad_usb_url in enumerate(
+        (
+            "https://example.com/usb-c-12v-pd-trigger-cable",
+            "https://example.com/usb-c-24v-cable",
+            "https://example.com/5v-ac-output-adapter",
+            "https://example.com/usb-c-20v-pd-trigger-cable",
+            "https://example.com/usb_c_20v_pd_trigger_cable",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[5][8] = bad_usb_url
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_usb_url_bad_{idx}.csv", rows))
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            bad_usb_url,
+            rep.issues,
+        )
+
+    rows_usb_ok = [list(r) for r in base_rows]
+    rows_usb_ok[5][8] = "https://example.com/usb-c-20v-data-cable-1m"
+    rep_usb_ok = vs.validate_bom_csv(_write_bom_csv(tmp_path / "r18_usb_url_ok.csv", rows_usb_ok))
+    assert rep_usb_ok.ok, rep_usb_ok.issues
+
+    # CARBON-R17-1: shared/combined/aggregate/USB-hub PSUs fail closed even without port-count words.
+    for idx, bad_shared_psu in enumerate(
+        (
+            "5V 6A Shared Output Power Supply",
+            "Desktop Charger 5V 8A Combined Output",
+            "Powered USB Hub 5V 6A Power Supply",
+            "5V 6A Aggregate Output Power Supply",
+        )
+    ):
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = bad_shared_psu
+        rows[4][3] = "PSU-SHR"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r18_shared_bad_{idx}.csv", rows))
+        assert not rep.ok and (
+            {"INSUFFICIENT_PSU_CURRENT", "MISSING_PSU_CURRENT"} & {i.code for i in rep.issues}
+        ), (bad_shared_psu, rep.issues)
+
+

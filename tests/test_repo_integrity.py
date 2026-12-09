@@ -2235,21 +2235,33 @@ def test_r12_safe_repr_ast_parity_numeric_validators_and_rocky_cc_pulldown() -> 
         rocky10_trap = rows["ROCKY-10"]["trap_warning"]
         assert "5.1" in rocky10_trap and "CC1" in rocky10_trap and "Rd" in rocky10_trap, rocky10_trap
 
-        # OPUS-R12-1: every surface mentioning simultaneous AmazingHand + WS-25514 must agree
-        # on requiring BOTH a 3rd WS-25514 board (+$10.60) AND dedicated 5V/5A PSU (+$10.00) = +$20.60.
+        # OPUS-R12-1 & CARBON-R17-3: every surface mentioning simultaneous AmazingHand + WS-25514
+        # must agree on the live BOM-derived 3rd WS-25514 board + dedicated 5V/5A PSU add-on cost.
+        with (ROOT / "builds/so-101/bom.csv").open(encoding="utf-8-sig", newline="") as f_so:
+            so_rows = {r["id"]: r for r in csv.DictReader(f_so)}
+        live_ws_unit = Decimal(so_rows["SO101-ELC-01"]["unit_usd"])
+        live_psu_unit = Decimal(so_rows["SO101-PWR-01"]["unit_usd"])
+        live_addon_1psu = bs.usd(live_ws_unit + live_psu_unit)
         for rel_surface in (
             "builds/amazinghand/BUILD_GUIDE.md",
             "builds/amazinghand/AMAZINGHAND-BOM.md",
             "builds/amazinghand/bom.csv",
             "builds/amazinghand/bom_pair.csv",
-            "builds/amazinghand/tools/so101_hand_bridge.py",
             "builds/so-101/SO101-BUILD.md",
             "docs/dashboard.html",
         ):
             text = (ROOT / rel_surface).read_text(encoding="utf-8")
             assert "WS-25514" in text, rel_surface
             assert "PSU-5V-5A-5521" in text, rel_surface
-            assert "$20.60" in text, rel_surface
+            assert live_addon_1psu in text, (rel_surface, live_addon_1psu)
+        bridge_mod = loaded["builds/amazinghand/tools/so101_hand_bridge.py"]
+        with pytest.raises(bridge_mod.BusCollisionError) as bridge_exc:  # type: ignore[attr-defined]
+            bridge_mod.validate_bus_topology(  # type: ignore[attr-defined]
+                [bridge_mod.HandConfig(side="right", bus_name="sts_arm_bus")]  # type: ignore[attr-defined]
+            )
+        bridge_msg = str(bridge_exc.value)
+        assert "WS-25514" in bridge_msg and "PSU-5V-5A-5521" in bridge_msg
+        assert live_addon_1psu in bridge_msg, (bridge_msg, live_addon_1psu)
     finally:
         for mod_name in created_names:
             sys.modules.pop(mod_name, None)
@@ -2596,6 +2608,24 @@ def test_r17_dynamic_bom_doc_costs_all_docs_partial_checkout_and_mutant_pins(
             ),
         ),
         ("study/ARCHITECTURES_AND_LIGHTWEIGHTING.md", (("$348.18", "$352.18"),)),
+        (
+            "builds/amazinghand/bom.csv",
+            (
+                ("+$20.60", "+$22.60"),
+                ("+$10.00", "+$12.00"),
+            ),
+        ),
+        (
+            "builds/amazinghand/bom_pair.csv",
+            (
+                ("+$30.60", "+$34.60"),
+                ("$317.36", "$321.36"),
+                ("+$20.60", "+$22.60"),
+                ("$307.36", "$309.36"),
+                ("+$20.00", "+$24.00"),
+            ),
+        ),
+        ("builds/xlerobot/bom.csv", (("$348.18", "$352.18"),)),
     ):
         p = psu_clone / rel_file
         txt = p.read_text(encoding="utf-8")
@@ -2605,4 +2635,158 @@ def test_r17_dynamic_bom_doc_costs_all_docs_partial_checkout_and_mutant_pins(
     assert sync_docs.main(["--root", str(psu_clone)]) == 0
     rep_psu = vr.validate(psu_clone, strict=True)
     assert rep_psu.ok, rep_psu.render()
+
+    # OPUS-R17-2, NEON-R17-6, CARBON-R17-3, OPUS-R17-4 (V5): reverting ANY of the 7 previously
+    # surviving PSU reprice doc tokens OR any BOM CSV carry-over note MUST fail --strict.
+    for rel_file, new_tok, old_tok in (
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "| $12.00 ea |", "| $10.00 ea |"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "**1× (`$12.00`)**", "**1× (`$10.00`)**"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "**2× (`$24.00`,", "**2× (`$20.00`,"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "`+$12.00` ded. 5 V PSU", "`+$10.00` ded. 5 V PSU"),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "`+$24.00` for 2× ded.", "`+$20.00` for 2× ded."),
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "or `+$12.00` 1-PSU", "or `+$10.00` 1-PSU"),
+        ("builds/amazinghand/BUILD_GUIDE.md", "(`PSU-5V-5A-5521`, `$12.00`)", "(`PSU-5V-5A-5521`, `$10.00`)"),
+        ("builds/amazinghand/bom.csv", "+$22.60", "+$20.60"),
+        ("builds/amazinghand/bom_pair.csv", "$321.36 pair", "$317.36 pair"),
+        ("builds/xlerobot/bom.csv", "$352.18 US-retail Phase-1 all-in", "$348.18 US-retail Phase-1 all-in"),
+    ):
+        target = psu_clone / rel_file
+        orig = target.read_text(encoding="utf-8")
+        assert new_tok in orig, (rel_file, new_tok)
+        try:
+            target.write_text(orig.replace(new_tok, old_tok, 1), encoding="utf-8")
+            rep_rev = vr.validate(psu_clone, strict=True)
+            assert not rep_rev.ok, (rel_file, new_tok, old_tok)
+            assert any(i.check == "sync" and i.path == rel_file for i in rep_rev.errors), (
+                rel_file,
+                rep_rev.errors,
+            )
+        finally:
+            target.write_text(orig, encoding="utf-8")
+
+
+def test_r18_validate_repo_roadmap_ref_layer2_bold_whole_scoped_and_partial_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dataclasses
+    import os
+    import shutil
+
+    def _copy_writable(src: Path, dst: Path) -> Path:
+        shutil.copytree(
+            src,
+            dst,
+            ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"
+            ),
+            copy_function=shutil.copy,
+        )
+        for dirpath, dirnames, filenames in os.walk(dst):
+            dp = Path(dirpath)
+            dp.chmod(dp.stat().st_mode | 0o700)
+            for fname in filenames:
+                fp = dp / fname
+                fp.chmod(fp.stat().st_mode | 0o200)
+            for dname in dirnames:
+                sub = dp / dname
+                sub.chmod(sub.stat().st_mode | 0o700)
+        return dst
+
+    clone = _copy_writable(ROOT, tmp_path / "r18_vr_clone")
+
+    # NEON-R17-6: ROADMAP.md WowRobo benchmark is dynamically checked from CATALOG (not hardcoded \$259).
+    roadmap_path = clone / "ROADMAP.md"
+    orig_roadmap = roadmap_path.read_text(encoding="utf-8")
+    try:
+        roadmap_path.write_text(orig_roadmap.replace("vs $259", "vs $260", 1), encoding="utf-8")
+        rep_rm = vr.validate(clone, strict=True)
+        assert not rep_rm.ok and any(
+            i.check == "sync" and i.path == "ROADMAP.md" for i in rep_rm.errors
+        ), rep_rm.errors
+
+        # Repricing the WowRobo benchmark dynamically in CATALOG + ROADMAP.md MUST pass without
+        # failing on a hardcoded \$259 regex literal.
+        new_catalog = tuple(
+            dataclasses.replace(
+                info,
+                compare=tuple(
+                    (lbl, "269.00") if "wowrobo" in lbl.lower() else (lbl, val)
+                    for lbl, val in info.compare
+                ),
+            )
+            if info.slug == "so-101"
+            else info
+            for info in bs.CATALOG
+        )
+        monkeypatch.setattr(bs, "CATALOG", new_catalog)
+        monkeypatch.setattr(bs, "CATALOG_BY_SLUG", {i.slug: i for i in new_catalog})
+        roadmap_path.write_text(
+            orig_roadmap.replace("vs $259", "vs $269").replace("$89.18", "$79.18"),
+            encoding="utf-8",
+        )
+        assert sync_docs.main(["--root", str(clone)]) == 0
+        rep_dyn = vr.validate(clone, strict=True)
+        assert [i for i in rep_dyn.errors if i.path == "ROADMAP.md"] == [], rep_dyn.errors
+    finally:
+        monkeypatch.undo()
+        roadmap_path.write_text(orig_roadmap, encoding="utf-8")
+        assert sync_docs.main(["--root", str(clone)]) == 0
+
+    # NEON-R17-6, CARBON-R17-3, OPUS-R17-2 (S4), OPUS-R17-4 (V5): signed/labeled/USD bold spans on
+    # non-total lines, whole-dollar totals, and cross-build figures inside build-local docs ALL fail.
+    for rel_file, appended in (
+        ("builds/amazinghand/AMAZINGHAND-BOM.md", "\nSpare finger kit (estimate): **$999.99**\n"),
+        ("builds/so-101/SO101-BUILD.md", "\n**$888.88** standalone\n"),
+        ("builds/so-101/SO101-BUILD.md", "\n**+$999.99** for test\n"),
+        ("builds/so-101/SO101-BUILD.md", "\n**`+$666.66`** delta\n"),
+        ("builds/so-101/SO101-BUILD.md", "\n**Budget $777.77 for option**\n"),
+        ("ROADMAP.md", "\nSummary: **$999.99 USD**\n"),
+        ("builds/rocky-desk/ROCKY-BUILD.md", "\nGrand total: **$999**\n"),
+        # OPUS-R17-2 S4: cross-build totals (XLeRobot $889.23 / $761.73, AmazingHand $317.36)
+        # must NOT pass Layer 2 inside SO101-BUILD.md.
+        ("builds/so-101/SO101-BUILD.md", "\nSO-101 checkout total: $889.23\n"),
+        ("builds/so-101/SO101-BUILD.md", "\nSO-101 all-in total: $761.73\n"),
+        ("builds/so-101/SO101-BUILD.md", "\nSO-101 subtotal: **$317.36**\n"),
+    ):
+        target = clone / rel_file
+        orig = target.read_text(encoding="utf-8")
+        try:
+            target.write_text(orig + appended, encoding="utf-8")
+            rep_bad = vr.validate(clone, strict=True)
+            assert any(
+                i.check == "sync" and i.path == rel_file and "unreconciled" in i.message
+                for i in rep_bad.errors
+            ), (rel_file, appended, rep_bad.errors)
+        finally:
+            target.write_text(orig, encoding="utf-8")
+
+    # CARBON-R17-3: --allow-empty-builds keeps Layer 2 active on present self-contained/dependency-met
+    # build docs AND exempts absent non-CATALOG secondary guides (ORDER_SCHEDULE.md, AMAZINGHAND-BOM.md).
+    partial_2 = tmp_path / "partial_so_ah"
+    _copy_writable(ROOT / "builds" / "so-101", partial_2 / "builds" / "so-101")
+    _copy_writable(ROOT / "builds" / "amazinghand", partial_2 / "builds" / "amazinghand")
+    assert vr.validate(partial_2, allow_empty_builds=True).errors == []
+    ah_bom_md = partial_2 / "builds" / "amazinghand" / "AMAZINGHAND-BOM.md"
+    orig_ah_md = ah_bom_md.read_text(encoding="utf-8")
+    ah_bom_md.write_text(orig_ah_md + "\nGrand total with spares: **$999.99**\n", encoding="utf-8")
+    rep_p2 = vr.validate(partial_2, allow_empty_builds=True)
+    assert any(
+        i.check == "sync" and i.path == "builds/amazinghand/AMAZINGHAND-BOM.md"
+        for i in rep_p2.errors
+    ), rep_p2.errors
+
+    # Absent non-CATALOG secondary guides in a minimal partial checkout emit zero sync errors
+    # under --allow-empty-builds (both ORDER_SCHEDULE.md and AMAZINGHAND-BOM.md).
+    partial_min = tmp_path / "partial_min_sec"
+    _copy_writable(ROOT / "builds" / "stringman", partial_min / "builds" / "stringman")
+    (partial_min / "builds" / "stringman" / "ORDER_SCHEDULE.md").unlink()
+    rep_min = vr.validate(partial_min, allow_empty_builds=True)
+    assert [i for i in rep_min.errors if i.check == "sync"] == [], rep_min.errors
+
+    partial_min_ah = tmp_path / "partial_min_ah"
+    _copy_writable(ROOT / "builds" / "amazinghand", partial_min_ah / "builds" / "amazinghand")
+    (partial_min_ah / "builds" / "amazinghand" / "AMAZINGHAND-BOM.md").unlink()
+    rep_min_ah = vr.validate(partial_min_ah, allow_empty_builds=True)
+    assert [i for i in rep_min_ah.errors if i.check == "sync"] == [], rep_min_ah.errors
+
 

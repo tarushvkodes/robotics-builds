@@ -1870,6 +1870,41 @@ class Validator:
                     (
                         (
                             bom_rel,
+                            r"^\|\s*3rd Waveshare Serial Bus Servo Driver Board \(`WS-25514`\)\s*\|\s*\$([0-9,]+\.\d{2})\s*\|",
+                            (ws_unit,),
+                            "AmazingHand optional table 3rd WS-25514 price",
+                            1,
+                        ),
+                        (
+                            bom_rel,
+                            r"^\|\s*Dedicated 5 V / 5 A DC Power Adapter \(`PSU-5V-5A-5521`\)\s*\|\s*\$([0-9,]+\.\d{2})\s+ea\s*\|[^\n]*\*\*1× \(`\$([0-9,]+\.\d{2})`\)\*\*[^\n]*\*\*2× \(`\$([0-9,]+\.\d{2})`,",
+                            (psu_unit, psu_unit, ah_2psu_only),
+                            "AmazingHand optional table PSU unit / 1x / 2x prices",
+                            1,
+                        ),
+                        (
+                            bom_rel,
+                            r"add a 4th `WS-25514` at `\$([0-9,]+\.\d{2})`",
+                            (ws_unit,),
+                            "AmazingHand split-rail 4th WS-25514 price",
+                            1,
+                        ),
+                        (
+                            bom_rel,
+                            r"^\|\s*Add optional 3rd Waveshare driver board \(`WS-25514`\)\s*\|\s*`\+\$([0-9,]+\.\d{2})`\s*\|",
+                            (ws_unit,),
+                            "AmazingHand pair table 3rd WS-25514 add-on price",
+                            1,
+                        ),
+                        (
+                            bom_rel,
+                            r"^\|\s*\*\*Driver Board & PSU\*\*\s*\|[^|\n]*`\+\$([0-9,]+\.\d{2})`\s+opt\. 3rd board;\s*`\+\$([0-9,]+\.\d{2})`\s+ded\. 5 V PSU\)\s*\|[^|\n]*`\+\$([0-9,]+\.\d{2})`\s+opt\. 3rd board;\s*`\+\$([0-9,]+\.\d{2})`\s+for 2× ded\. 5 V/5 A PSUs,\s*or\s*`\+\$([0-9,]+\.\d{2})`\s+1-PSU bench-verified\)",
+                            (ws_unit, psu_unit, ws_unit, ah_2psu_only, psu_unit),
+                            "AmazingHand comparison table Driver Board & PSU add-on deltas",
+                            1,
+                        ),
+                        (
+                            bom_rel,
                             r"1 per hand — `\+\$([0-9,]+\.\d{2})`\s*=\s*\*\*\$([0-9,]+\.\d{2})\*\*,\s*or\s*`\+\$([0-9,]+\.\d{2})`\s*=\s*\*\*\$([0-9,]+\.\d{2})\*\*",
                             (ah_addon_2psu, ah_pair_2psu, ah_addon_1psu, ah_pair_1psu),
                             "AmazingHand summary pair 2-PSU & 1-PSU deltas/totals",
@@ -1943,6 +1978,13 @@ class Validator:
                             r"common `GND`,\s*`\+\$([0-9,]+\.\d{2})`\s*->\s*`\$([0-9,]+\.\d{2})`\)\*\*",
                             (ah_addon_2psu, ah_pair_2psu),
                             "AmazingHand BUILD_GUIDE Option B pair 2-PSU delta & total",
+                            1,
+                        ),
+                        (
+                            guide_rel,
+                            r"One dedicated `5 V / 5 A` \(`PSU-5V-5A-5521`,\s*`\$([0-9,]+\.\d{2})`\)",
+                            (psu_unit,),
+                            "AmazingHand BUILD_GUIDE 1-hand PSU unit price",
                             1,
                         ),
                         (
@@ -2207,9 +2249,9 @@ class Validator:
                 anchors.append(
                     (
                         roadmap_rel,
-                        r"Self-sourcing costs\s+\$([0-9,]+\.\d{2})\s+more at US-retail BOM prices\s*\(\$([0-9,]+\.\d{2})\s+vs\s+\$259",
-                        (so101_vs_wowrobo_delta, so101.total),
-                        "ROADMAP SO-101 delta & US-retail BOM total",
+                        r"Self-sourcing costs\s+\$([0-9,]+\.\d{2})\s+more at US-retail BOM prices\s*\(\$([0-9,]+\.\d{2})\s+vs\s+\$([0-9,]+(?:\.\d{2})?)",
+                        (so101_vs_wowrobo_delta, so101.total, so101_wowrobo_ref),
+                        "ROADMAP SO-101 delta, US-retail BOM total & WowRobo benchmark",
                         1,
                     )
                 )
@@ -2217,9 +2259,9 @@ class Validator:
                 anchors.append(
                     (
                         roadmap_rel,
-                        r"at US-retail BOM prices\s*\(\$([0-9,]+\.\d{2})\s+vs\s+\$259",
-                        (so101.total,),
-                        "ROADMAP SO-101 US-retail BOM total",
+                        r"at US-retail BOM prices\s*\(\$([0-9,]+\.\d{2})\s+vs\s+\$([0-9,]+(?:\.\d{2})?)",
+                        (so101.total, so101_wowrobo_ref),
+                        "ROADMAP SO-101 US-retail BOM total & WowRobo benchmark",
                         1,
                     )
                 )
@@ -2394,14 +2436,16 @@ class Validator:
         ):
             return
 
+        catalog_guides = {info.guide for info in bs.CATALOG}
         doc_texts: dict[str, str] = {}
         for rel in registered_cost_docs:
             doc_path = self.root / rel
             if not doc_path.is_file():
                 # In --allow-empty-builds partial checkouts, top-level / study docs (ROADMAP.md,
-                # README.md, study/*) and optional secondary guides may be intentionally absent.
+                # README.md, study/*) and non-CATALOG secondary guides (e.g. PRINTING.md,
+                # ORDER_SCHEDULE.md, AMAZINGHAND-BOM.md) may be intentionally absent.
                 if self.allow_empty and (
-                    not rel.startswith("builds/") or rel == "builds/so-101/PRINTING.md"
+                    not rel.startswith("builds/") or rel not in catalog_guides
                 ):
                     continue
                 self.error("sync", rel, None, "missing expected cost documentation file")
@@ -2440,60 +2484,254 @@ class Validator:
                             f"{label} states ${raw_amt}, but BOM totals {bs.usd(expected)}",
                         )
 
-        # Layer 2 safety net: across ALL registered cost docs (build guides + top-level/study docs),
-        # verify every bolded "$NNN.NN" and every exact "$NNN.NN" on a total/subtotal/all-in/
-        # cash-out/checkout line belongs to the live set of BOM-derived amounts, row prices,
-        # category/wave/subsystem subtotals, portfolio benchmarks, or catalog reference prices.
-        # In partial --allow-empty-builds checkouts where cross-referenced builds are absent,
-        # skip Layer 2 reconciliation since cross-build totals cannot be recomputed locally.
-        if self.allow_empty and any(info.slug not in by_slug for info in bs.CATALOG):
-            return
+        # Validate live cost figures embedded in BOM CSV `item` and `trap_warning` prose
+        # (propagated into docs/dashboard.html #bom-data.traps by sync_docs.py).
+        def _check_csv_prose_anchor(
+            rel_csv: str,
+            row: bs.BomRow,
+            field_text: str,
+            pattern: str,
+            expected_tuple: tuple[Decimal, ...],
+            label: str,
+        ) -> None:
+            if "$" not in field_text:
+                return
+            match = re.search(pattern, field_text)
+            if match is None:
+                exp_str = ", ".join(bs.usd(e) for e in expected_tuple)
+                self.error(
+                    "sync",
+                    rel_csv,
+                    row.line,
+                    f"missing expected {label} cost figure ({exp_str}) in BOM row {row.id}",
+                )
+                return
+            for idx, expected in enumerate(expected_tuple, start=1):
+                raw_amt = match.group(idx)
+                found = bs.parse_decimal(raw_amt.replace(",", ""))
+                if found is None or bs.to_money(found) != bs.to_money(expected):
+                    self.error(
+                        "sync",
+                        rel_csv,
+                        row.line,
+                        f"{label} in BOM row {row.id} states ${raw_amt}, but BOM totals {bs.usd(expected)}",
+                    )
 
-        allowed_amounts: set[Decimal] = {bs.ZERO}
-        priced_builds = sync_docs.priced(builds)
-        if priced_builds:
-            plan = op.build_plan(priced_builds, today=op.DEFAULT_DEADLINE)
-            allowed_amounts.update(
-                {
-                    bs.to_money(plan.cash_out),
-                    bs.to_money(plan.listed),
-                    bs.to_money(plan.standalone_total),
-                    bs.to_money(plan.savings),
-                }
-            )
-            for b in plan.builds:
-                allowed_amounts.add(bs.to_money(plan.standalone(b.slug)))
-        for build in builds:
-            allowed_amounts.add(bs.to_money(build.total))
+        if amazinghand is not None:
+            for row in amazinghand.rows:
+                if row.id in {"ah-filament-pla", "ah-filament-tpe"}:
+                    _check_csv_prose_anchor(
+                        row.source,
+                        row,
+                        row.trap_warning,
+                        r"spool checkout \(\$([0-9,]+\.\d{2});",
+                        (row.line_usd,),
+                        "AmazingHand filament checkout note",
+                    )
+                elif (
+                    row.id == "ah-driver-waveshare-carryover"
+                    and ws_unit is not None
+                    and psu_unit is not None
+                    and ah_addon_1psu is not None
+                ):
+                    _check_csv_prose_anchor(
+                        row.source,
+                        row,
+                        row.trap_warning,
+                        r"3rd WS-25514 board \(\+\$([0-9,]+\.\d{2})\) \+ dedicated 5V/5A PSU-5V-5A-5521 \(\+\$([0-9,]+\.\d{2})\) = \+\$([0-9,]+\.\d{2})",
+                        (ws_unit, psu_unit, ah_addon_1psu),
+                        "AmazingHand driver carry-over add-on note",
+                    )
+                elif (
+                    row.id == "ah-psu-5v-carryover"
+                    and ws_unit is not None
+                    and psu_unit is not None
+                    and ah_addon_1psu is not None
+                ):
+                    _check_csv_prose_anchor(
+                        row.source,
+                        row,
+                        row.trap_warning,
+                        r"dedicated 5V/5A PSU \(\+\$([0-9,]+\.\d{2})\) with the 3rd WS-25514 board \(\+\$([0-9,]+\.\d{2}), \+\$([0-9,]+\.\d{2}) total\)",
+                        (psu_unit, ws_unit, ah_addon_1psu),
+                        "AmazingHand PSU carry-over add-on note",
+                    )
+            if pair_rows:
+                for row in pair_rows:
+                    if row.id in {"ah-filament-pla", "ah-filament-tpe"}:
+                        _check_csv_prose_anchor(
+                            row.source,
+                            row,
+                            row.trap_warning,
+                            r"spool checkout \(\$([0-9,]+\.\d{2});",
+                            (row.line_usd,),
+                            "AmazingHand pair filament checkout note",
+                        )
+                    elif (
+                        row.id == "ah-driver-waveshare-carryover"
+                        and ws_unit is not None
+                        and ah_2psu_only is not None
+                        and ah_addon_2psu is not None
+                        and ah_pair_2psu is not None
+                        and ah_addon_1psu is not None
+                        and ah_pair_1psu is not None
+                    ):
+                        _check_csv_prose_anchor(
+                            row.source,
+                            row,
+                            row.trap_warning,
+                            r"3rd WS-25514 board \(\+\$([0-9,]+\.\d{2})\) \+ 2x 5V/5A PSU-5V-5A-5521 \(\+\$([0-9,]+\.\d{2}),[^)]*\) = \+\$([0-9,]+\.\d{2}) \(\$([0-9,]+\.\d{2}) pair; single-brick \+\$([0-9,]+\.\d{2}) / \$([0-9,]+\.\d{2})",
+                            (ws_unit, ah_2psu_only, ah_addon_2psu, ah_pair_2psu, ah_addon_1psu, ah_pair_1psu),
+                            "AmazingHand pair driver carry-over add-on note",
+                        )
+                    elif (
+                        row.id == "ah-psu-5v-carryover"
+                        and ah_addon_2psu is not None
+                        and ah_pair_2psu is not None
+                        and ah_pair_1psu is not None
+                    ):
+                        _check_csv_prose_anchor(
+                            row.source,
+                            row,
+                            row.trap_warning,
+                            r"\+\$([0-9,]+\.\d{2}) -> \$([0-9,]+\.\d{2}) w/ 3rd board\)[^\n]*single 5A brick at \$([0-9,]+\.\d{2})",
+                            (ah_addon_2psu, ah_pair_2psu, ah_pair_1psu),
+                            "AmazingHand pair PSU carry-over add-on note",
+                        )
+        if xlerobot is not None:
+            for row in xlerobot.rows:
+                if row.id == "XLE-00" and so101 is not None:
+                    _check_csv_prose_anchor(
+                        row.source,
+                        row,
+                        row.item,
+                        r"\$([0-9,]+\.\d{2}) US-retail Phase-1 all-in",
+                        (so101.total,),
+                        "XLeRobot carry-over SO-101 all-in item note",
+                    )
+                elif row.id == "XLE-06":
+                    _check_csv_prose_anchor(
+                        row.source,
+                        row,
+                        row.trap_warning,
+                        r"Optional \(-\$([0-9,]+\.\d{2})\)",
+                        (row.line_usd,),
+                        "XLeRobot Pi 5 optional savings note",
+                    )
+                elif row.id == "XLE-08":
+                    _check_csv_prose_anchor(
+                        row.source,
+                        row,
+                        row.trap_warning,
+                        r"2x XLE-08 \+\$([0-9,]+\.\d{2})",
+                        (row.unit_usd,),
+                        "XLeRobot 2nd wrist camera unit cost note",
+                    )
+                elif row.id == "XLE-10B" and xle_laptop_skip is not None:
+                    _check_csv_prose_anchor(
+                        row.source,
+                        row,
+                        row.trap_warning,
+                        r"Optional \(-\$([0-9,]+\.\d{2}),[^)]*-\$([0-9,]+\.\d{2}) total savings\)",
+                        (row.line_usd, xle_laptop_skip),
+                        "XLeRobot Buck #2 laptop-on-shelf savings note",
+                    )
+        if rocky is not None and rocky_no_pla is not None:
+            for row in rocky.rows:
+                if row.id == "ROCKY-11":
+                    _check_csv_prose_anchor(
+                        row.source,
+                        row,
+                        row.trap_warning,
+                        r"spool checkout \(\$([0-9,]+\.\d{2});[^)]*or \$([0-9,]+\.\d{2}) hardware-only",
+                        (row.line_usd, rocky_no_pla),
+                        "Rocky PLA+ hardware-only note",
+                    )
+        if stringman is not None:
+            for row in stringman.rows:
+                if row.id == "SM-01":
+                    _check_csv_prose_anchor(
+                        row.source,
+                        row,
+                        row.trap_warning,
+                        r"\$([0-9,]+(?:\.\d{2})?) each = \$([0-9,]+(?:\.\d{2})?)",
+                        (row.unit_usd, row.line_usd),
+                        "Stringman SM-01 unit/line cost note",
+                    )
+                elif row.id == "SM-06":
+                    _check_csv_prose_anchor(
+                        row.source,
+                        row,
+                        row.trap_warning,
+                        r"Seeed Studio \$([0-9,]+\.\d{2})/unit",
+                        (row.unit_usd,),
+                        "Stringman SM-06 unit cost note",
+                    )
+
+        # Layer 2 safety net: across ALL registered cost docs whose build dependencies are present,
+        # verify every exact "$NNN.NN" inside bold spans (**...**), every exact "$NNN.NN" on lines
+        # referencing PSU-5V-5A-5521 / WS-25514, and every exact or whole-dollar "$NNN(.NN)" on
+        # total/subtotal/all-in/cash-out/checkout lines belongs to THAT DOC'S live scoped set of
+        # BOM-derived amounts, row prices, category/wave/subsystem subtotals, or reference prices.
+        def _own_build_amounts(build: bs.Build | None) -> set[Decimal]:
+            if build is None:
+                return set()
+            vals: set[Decimal] = {bs.ZERO, bs.to_money(build.total)}
             cat_sums: dict[str, Decimal] = {}
             for row in build.rows:
-                allowed_amounts.add(bs.to_money(row.unit_usd))
-                allowed_amounts.add(bs.to_money(row.line_usd))
+                vals.add(bs.to_money(row.unit_usd))
+                vals.add(bs.to_money(row.line_usd))
                 cat_sums[row.category] = cat_sums.get(row.category, bs.ZERO) + row.line_usd
             for subtotal in cat_sums.values():
-                allowed_amounts.add(bs.to_money(subtotal))
+                vals.add(bs.to_money(subtotal))
             for _, extra_rows in build.extra_boms:
-                allowed_amounts.add(bs.to_money(sum((r.line_usd for r in extra_rows), bs.ZERO)))
+                vals.add(bs.to_money(sum((r.line_usd for r in extra_rows), bs.ZERO)))
                 for row in extra_rows:
-                    allowed_amounts.add(bs.to_money(row.unit_usd))
-                    allowed_amounts.add(bs.to_money(row.line_usd))
+                    vals.add(bs.to_money(row.unit_usd))
+                    vals.add(bs.to_money(row.line_usd))
             if build.info:
                 for _, cmp_raw in build.info.compare:
                     cmp_dec = bs.parse_decimal(cmp_raw)
                     if cmp_dec is not None:
-                        allowed_amounts.add(bs.to_money(cmp_dec))
-        for derived in (
-            pair_total,
+                        vals.add(bs.to_money(cmp_dec))
+            return vals
+
+        def _add_non_none(target_set: set[Decimal], *values: Decimal | None) -> None:
+            for val in values:
+                if val is not None:
+                    target_set.add(bs.to_money(val))
+
+        so101_allowed = _own_build_amounts(so101)
+        _add_non_none(
+            so101_allowed,
             ws_unit,
             psu_unit,
             so101_fil_unit,
             so101_official_us,
             so101_vs_wowrobo_delta,
+            ah_addon_1psu,
+            xlerobot.total if xlerobot is not None else None,
+            xle_laptop_total,
+        )
+
+        sm_allowed = _own_build_amounts(stringman)
+        _add_non_none(
+            sm_allowed,
             sm_wave0,
             sm_wave1,
             sm_rem,
             sm_pis,
             sm_vs_assembled_delta,
+        )
+        if stringman is not None:
+            sm_allowed.add(Decimal("634.05"))  # documented upstream Neufangled benchmark
+
+        ah_allowed = _own_build_amounts(amazinghand)
+        _add_non_none(
+            ah_allowed,
+            pair_total,
+            ws_unit,
+            psu_unit,
             ah_addon_1psu,
             ah_addon_2psu,
             ah_2psu_only,
@@ -2512,25 +2750,68 @@ class Validator:
             ah_cables_wrist,
             ah_shared_hw_savings,
             ah_pair_cables_wrist,
+        )
+        if amazinghand is not None:
+            ah_allowed.add(bs.to_money(amazinghand.total - ah_seeed_ref))
+            if ah_parts_1h is not None:
+                ah_allowed.add(bs.to_money(ah_parts_1h - ah_seeed_ref))
+
+        so101_vis_unit = (
+            row.unit_usd
+            if so101 is not None and (row := _row_by_id(so101, "SO101-VIS-01")) is not None
+            else None
+        )
+        xle_allowed = _own_build_amounts(xlerobot)
+        _add_non_none(
+            xle_allowed,
+            so101.total if so101 is not None else None,
+            so101_fil_unit,
+            so101_vis_unit,
             xle_laptop_skip,
             xle_laptop_total,
             xle_combined,
             xle_laptop_combined,
+        )
+        if so101 is not None and so101.info is not None:
+            for _, cmp_raw in so101.info.compare:
+                cmp_dec = bs.parse_decimal(cmp_raw)
+                if cmp_dec is not None:
+                    xle_allowed.add(bs.to_money(cmp_dec))
+
+        rocky_allowed = _own_build_amounts(rocky)
+        _add_non_none(
+            rocky_allowed,
             rocky_pla,
             rocky_no_pla,
             *rocky_subsystems.values(),
-            *hex_cat_sums.values(),
-        ):
-            if derived is not None:
-                allowed_amounts.add(bs.to_money(derived))
-        if amazinghand is not None:
-            allowed_amounts.add(bs.to_money(amazinghand.total - ah_seeed_ref))
-            if ah_parts_1h is not None:
-                allowed_amounts.add(bs.to_money(ah_parts_1h - ah_seeed_ref))
-        if stringman is not None:
-            allowed_amounts.add(Decimal("634.05"))  # documented upstream Neufangled benchmark
+            so101.total if so101 is not None else None,
+            amazinghand.total if amazinghand is not None else None,
+            stringman.total if stringman is not None else None,
+        )
         if rocky is not None and rocky_pla is not None:
-            allowed_amounts.add(bs.to_money(rocky_pla * Decimal("0.20")))  # ~200g PLA+ prorated share
+            rocky_allowed.add(bs.to_money(rocky_pla * Decimal("0.20")))  # ~200g PLA+ prorated share
+
+        hex_allowed = _own_build_amounts(hexapods)
+        _add_non_none(hex_allowed, *hex_cat_sums.values())
+
+        global_allowed: set[Decimal] = {bs.ZERO}
+        for scoped in (so101_allowed, sm_allowed, ah_allowed, xle_allowed, rocky_allowed, hex_allowed):
+            global_allowed.update(scoped)
+        priced_builds = sync_docs.priced(builds)
+        if priced_builds:
+            plan = op.build_plan(priced_builds, today=op.DEFAULT_DEADLINE)
+            global_allowed.update(
+                {
+                    bs.to_money(plan.cash_out),
+                    bs.to_money(plan.listed),
+                    bs.to_money(plan.standalone_total),
+                    bs.to_money(plan.savings),
+                }
+            )
+            for b in plan.builds:
+                global_allowed.add(bs.to_money(plan.standalone(b.slug)))
+        for build in builds:
+            global_allowed.update(_own_build_amounts(build))
 
         # Dynamically include Total Kinematics external portfolio design figures from dashboard.html
         # #portfolio-data so README.md / ROADMAP.md / study/* Layer-2 scans stay synced without drift.
@@ -2557,16 +2838,16 @@ class Validator:
                             else None
                         )
                         if cost_dec is not None:
-                            allowed_amounts.add(bs.to_money(cost_dec))
+                            global_allowed.add(bs.to_money(cost_dec))
                         for comp in design.get("compare", ()):
                             if isinstance(comp, dict) and isinstance(comp.get("usd"), str):
                                 comp_dec = bs.parse_decimal(comp["usd"])
                                 if comp_dec is not None:
-                                    allowed_amounts.add(bs.to_money(comp_dec))
+                                    global_allowed.add(bs.to_money(comp_dec))
                                     if cost_dec is not None and cost_dec > comp_dec:
-                                        allowed_amounts.add(bs.to_money(cost_dec - comp_dec))
+                                        global_allowed.add(bs.to_money(cost_dec - comp_dec))
         # Documented external vendor quotes in study/TOTAL_KINEMATICS_PORTFOLIO.md (MAD motors, etc.)
-        allowed_amounts.update(
+        global_allowed.update(
             {
                 Decimal("729.60"),  # MAD Components 12x motor university quote
                 Decimal("208.17"),  # hand1 estimated lines
@@ -2574,27 +2855,69 @@ class Validator:
             }
         )
 
-        bold_usd_re = re.compile(
-            r"\*\*`?\$([0-9,]+\.\d{2})`?\*\*(?!\s*/\s*(?:mo(?:nth)?|1M|min|hr|k)\b)",
+        all_catalog_slugs = frozenset(info.slug for info in bs.CATALOG)
+        doc_scope_map: dict[str, tuple[frozenset[str], set[Decimal]]] = {
+            "builds/so-101/SO101-BUILD.md": (frozenset({"so-101", "xlerobot"}), so101_allowed),
+            "builds/so-101/PRINTING.md": (frozenset({"so-101"}), so101_allowed),
+            "builds/stringman/STRINGMAN-BUILD.md": (frozenset({"stringman"}), sm_allowed),
+            "builds/stringman/ORDER_SCHEDULE.md": (frozenset({"stringman"}), sm_allowed),
+            "builds/amazinghand/AMAZINGHAND-BOM.md": (
+                frozenset({"amazinghand", "so-101"}),
+                ah_allowed,
+            ),
+            "builds/amazinghand/BUILD_GUIDE.md": (
+                frozenset({"amazinghand", "so-101"}),
+                ah_allowed,
+            ),
+            "builds/xlerobot/XLEROBOT-BUILD.md": (frozenset({"xlerobot", "so-101"}), xle_allowed),
+            "builds/rocky-desk/ROCKY-BUILD.md": (
+                frozenset({"rocky-desk", "so-101", "amazinghand", "stringman"}),
+                rocky_allowed,
+            ),
+            "builds/hexapods/HEXAPOD-GUIDE.md": (frozenset({"hexapods"}), hex_allowed),
+        }
+
+        bold_span_re = re.compile(r"\*\*([^*\n]+?)\*\*")
+        total_line_re = re.compile(
+            r"\b(?:total(?!\s+kinematics\b)|subtotal|all-in|cash-out|checkout)\b",
             re.IGNORECASE,
         )
-        total_line_re = re.compile(r"\b(?:total|subtotal|all-in|cash-out|checkout)\b", re.IGNORECASE)
+        key_part_line_re = re.compile(r"\b(?:PSU-5V-5A-5521|WS-25514)\b")
         exact_usd_re = re.compile(
             r"(?<![~≈])\$([0-9,]+\.\d{2})(?!\s*/\s*(?:mo(?:nth)?|1M|min|hr|k)\b)",
             re.IGNORECASE,
         )
+        whole_usd_re = re.compile(
+            r"(?<![~≈\$–—-])(?<![0-9])\$([0-9,]+)(?![0-9,.]|\s*(?:[–—-]\s*\$|/(?:mo(?:nth)?|1M|min|hr|k)\b|[kM]\b))",
+            re.IGNORECASE,
+        )
 
+        present_slugs = frozenset(by_slug)
         for rel in sorted(doc_texts):
+            req_slugs, allowed_for_doc = doc_scope_map.get(rel, (all_catalog_slugs, global_allowed))
+            if self.allow_empty and not req_slugs.issubset(present_slugs):
+                continue
             text = doc_texts[rel]
             for line_no, line in enumerate(text.splitlines(), start=1):
-                suspects: list[str] = [m.group(1) for m in bold_usd_re.finditer(line)]
+                suspects: list[str] = []
+                for span_m in bold_span_re.finditer(line):
+                    for m in exact_usd_re.finditer(span_m.group(1)):
+                        if m.group(1) not in suspects:
+                            suspects.append(m.group(1))
                 if total_line_re.search(line):
+                    for m in exact_usd_re.finditer(line):
+                        if m.group(1) not in suspects:
+                            suspects.append(m.group(1))
+                    for m in whole_usd_re.finditer(line):
+                        if m.group(1) not in suspects:
+                            suspects.append(m.group(1))
+                elif key_part_line_re.search(line):
                     for m in exact_usd_re.finditer(line):
                         if m.group(1) not in suspects:
                             suspects.append(m.group(1))
                 for raw_amt in suspects:
                     amt = bs.parse_decimal(raw_amt.replace(",", ""))
-                    if amt is None or bs.to_money(amt) not in allowed_amounts:
+                    if amt is None or bs.to_money(amt) not in allowed_for_doc:
                         self.error(
                             "sync",
                             rel,

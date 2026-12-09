@@ -2741,3 +2741,114 @@ def test_r17_uniform_numbers_real_overflow_safety_and_require_finite_pin() -> No
     assert math.isnan(hs.stability_margin([(_OverflowReal(), 0.0), (4.0, 0.0), (0.0, 4.0)]))  # type: ignore[list-item]
     assert math.isnan(hs.stability_margin([(0.0, 0.0), (4.0, 0.0), (0.0, 4.0)], (_OverflowReal(), 0.0)))  # type: ignore[arg-type]
 
+
+def test_r18_format_render_svg_overflow_real_and_nonfinite_mutant_kill() -> None:
+    import numbers
+    import xml.etree.ElementTree as ET
+    from fractions import Fraction
+
+    class _OverflowReal(numbers.Real):
+        def __init__(self, *, negative: bool = False) -> None:
+            self._neg = negative
+
+        def __float__(self) -> float:
+            raise OverflowError("int too large to convert to float")
+
+        def __trunc__(self) -> int:
+            return 0
+
+        def __floor__(self) -> int:
+            return 0
+
+        def __ceil__(self) -> int:
+            return 0
+
+        def __round__(self, ndigits: int | None = None) -> int:
+            return 0
+
+        def __add__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __radd__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __neg__(self) -> Any:
+            return _OverflowReal(negative=not self._neg)
+
+        def __pos__(self) -> Any:
+            return self
+
+        def __mul__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __rmul__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __truediv__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __rtruediv__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __floordiv__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __rfloordiv__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __mod__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __rmod__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __pow__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __rpow__(self, o: Any) -> Any:
+            return NotImplemented
+
+        def __abs__(self) -> Any:
+            return _OverflowReal(negative=False)
+
+        def __eq__(self, o: object) -> bool:
+            return False
+
+        def __lt__(self, o: Any) -> bool:
+            return self._neg
+
+        def __le__(self, o: Any) -> bool:
+            return self._neg
+
+    hp = hs.default_hexapod()
+    rep = hs.simulate_gait(hp, "tripod", steps=6)
+    assert rep.stability_ok(0.0) is True and rep.passed(0.0) is True
+
+    # OPUS-R17-4 X4 mutant kill: -inf, -(10**400), and NaN requirements MUST fail stability_ok & passed.
+    for bad_nonfinite in (-math.inf, -(10**400), math.nan, math.inf, 10**400):
+        assert rep.stability_ok(bad_nonfinite) is False, bad_nonfinite
+        assert rep.passed(bad_nonfinite) is False, bad_nonfinite
+
+    # NEON-R17-3: format_gait_report and render_svg normalize Fraction, huge int, and overflowing Real
+    # consistently with GaitReport (never leaking OverflowError or TypeError).
+    for margin_val in (
+        Fraction(500, 1),
+        10**400,
+        -(10**400),
+        _OverflowReal(negative=False),
+        _OverflowReal(negative=True),
+        math.nan,
+    ):
+        txt = hs.format_gait_report(hp, rep, required_margin_mm=margin_val)  # type: ignore[arg-type]
+        assert "-> FAIL" in txt, (margin_val, txt)
+        svg = hs.render_svg(hp, rep, required_margin_mm=margin_val)  # type: ignore[arg-type]
+        assert hs._BAD in svg, margin_val
+        ET.fromstring(svg.encode("utf-8"))
+
+    for non_real in (True, "5.0"):
+        with pytest.raises(TypeError, match="required_margin_mm"):
+            hs.format_gait_report(hp, rep, required_margin_mm=non_real)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="required_margin_mm"):
+            hs.render_svg(hp, rep, required_margin_mm=non_real)  # type: ignore[arg-type]
+
+

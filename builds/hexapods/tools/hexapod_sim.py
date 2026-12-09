@@ -2978,13 +2978,14 @@ def simulate_gait(
 def format_gait_report(
     hexapod: Hexapod, report: GaitReport, *, required_margin_mm: float = 0.0
 ) -> str:
+    req = _to_float_or_inf(required_margin_mm, name="required_margin_mm")
     leg0 = hexapod.legs[0]
     best = report.min_sample
     ranges = report.joint_ranges_deg()
     femur = report.peak_torque("femur")
     tibia = report.peak_torque("tibia")
     total = report.total_targets
-    stable = "PASS" if report.stability_ok(required_margin_mm) else "FAIL"
+    stable = "PASS" if report.stability_ok(req) else "FAIL"
     lines = [
         (
             f"Gait {report.gait}: duty factor {report.duty_factor:.3f}, "
@@ -3017,7 +3018,7 @@ def format_gait_report(
         (
             f"  Stability: min margin {best.margin_mm:.1f} mm at phi={best.phase:.3f} "
             f"(grounded {', '.join(best.contacts)}), mean {report.mean_margin_mm:.1f} mm, "
-            f"required > {required_margin_mm:g} mm -> {stable}"
+            f"required > {req:g} mm -> {stable}"
         ),
         (
             "  Static servo load: torque n/a (no statically stable sample)"
@@ -3990,10 +3991,11 @@ def render_svg(hexapod: Hexapod, report: GaitReport, required_margin_mm: float =
     circle and walking direction, and the legs posed at the minimum-margin phase.
     Deterministic output (no timestamps), so committed copies can be checked for drift.
     """
+    req = _to_float_or_inf(required_margin_mm, name="required_margin_mm")
     z_ground = -hexapod.stance_height
     workspaces = {leg.name: ground_workspace(leg, z_ground) for leg in hexapod.legs}
     best = report.min_sample
-    ok = report.passed(required_margin_mm)
+    ok = report.passed(req)
     state = _OK if ok else _BAD
     half_l, half_w = hexapod.body_length / 2.0, hexapod.body_width / 2.0
     body = [(half_l, half_w), (half_l, -half_w), (-half_l, -half_w), (-half_l, half_w)]
@@ -4065,9 +4067,11 @@ def render_svg(hexapod: Hexapod, report: GaitReport, required_margin_mm: float =
             reasons.append(f"IK fails at {phi_part} ({len(report.failures)} target failure(s))")
         if not math.isfinite(report.min_margin_mm) or report.min_margin_mm <= 0.0:
             reasons.append("CoM leaves the support polygon: not statically stable")
-        elif required_margin_mm > 0.0 and report.min_margin_mm <= required_margin_mm:
+        elif not math.isfinite(req):
+            reasons.append(f"required stability margin ({req:g} mm) is not finite")
+        elif req > 0.0 and report.min_margin_mm <= req:
             reasons.append(
-                f"margin {report.min_margin_mm:.1f} mm is below the required {required_margin_mm:g} mm"
+                f"margin {report.min_margin_mm:.1f} mm is below the required {req:g} mm"
             )
         if report.torque_status() == "FAIL":
             femur_frac = report.peak_torque("femur")[2]

@@ -1767,3 +1767,62 @@ def test_r17_runtime_voltage_guard_unhashable_bus_registry_and_16_servo_warning(
     assert len(rep16.warnings) == 1
     assert "6.4 A" in rep16.warnings[0] and "split V+" in rep16.warnings[0]
 
+
+def test_r18_immutable_hands_deepcopy_bus_registry_and_read_rail_validation() -> None:
+    import copy
+    import pickle
+    from collections.abc import Mapping
+
+    sim_bus = SimulatedSCSBus(supply_voltage_v=5.0)
+    bridge = SO101HandBridge([HandConfig(side="right", start_id=1)], bus=sim_bus)
+
+    # NEON-R17-4 & CARBON-R17-2: bridge.hands is immutable (mapping & attribute) and cannot be hijacked.
+    assert isinstance(bridge.hands, Mapping)
+    with pytest.raises(TypeError):
+        bridge.hands["right"] = HandConfig(side="right", servo_variant="C013")  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        bridge.hands = {}  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        bridge.hands.__init__({})  # type: ignore[misc]
+
+    # _BusRegistryView rejects __init__ re-mutation, attribute replacement, and supports copy/deepcopy/pickle.
+    with pytest.raises(AttributeError):
+        bridge.buses.__init__({})  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        bridge.buses = {}  # type: ignore[misc]
+    copied_view = copy.copy(bridge.buses)
+    assert dict(copied_view) == dict(bridge.buses)
+    unpickled_view = pickle.loads(pickle.dumps(bridge.buses))
+    assert list(unpickled_view.keys()) == ["scs_hand_bus"]
+    deep_bridge = copy.deepcopy(bridge)
+    assert deep_bridge.bus is not None and deep_bridge.bus is not bridge.bus
+    assert deep_bridge.buses["scs_hand_bus"] is deep_bridge.bus
+    assert deep_bridge.command_preset("open", hand_side="right").hand_side == "right"
+
+    # Even if private _hands is tampered via object.__setattr__, _validated_hand_bus blocks C013/C047,
+    # wrong type, wrong side, or drifted start_id on BOTH write and read paths with 0 packets emitted.
+    tamper_cases: tuple[tuple[object, type[Exception]], ...] = (
+        (HandConfig(side="right", servo_variant="C013", supply_voltage_v=5.0), ServoVariantError),
+        (HandConfig(side="right", servo_variant="C047", supply_voltage_v=5.0), ServoVariantError),
+        (HandConfig(side="left", start_id=9, supply_voltage_v=5.0), ValueError),
+        (HandConfig(side="right", start_id=9, supply_voltage_v=5.0), BusCollisionError),
+        ("not-a-hand", TypeError),
+    )
+    for bad_hand, exc_cls in tamper_cases:
+        t_bus = SimulatedSCSBus(supply_voltage_v=5.0)
+        t_bridge = SO101HandBridge([HandConfig(side="right", start_id=1)], bus=t_bus)
+        object.__setattr__(t_bridge, "_hands", type(t_bridge.hands)({"right": bad_hand}))
+        with pytest.raises(exc_cls):
+            t_bridge.command_preset("pinch", hand_side="right")
+        with pytest.raises(exc_cls):
+            t_bridge.read_hand_state(hand_side="right")
+        assert len(t_bus.packet_log) == 0
+
+    # NEON-R17-4: SimulatedSCSBus.read_present_positions enforces rail voltage matching write paths.
+    sim_bus.supply_voltage_v = 12.0
+    with pytest.raises(RailVoltageError):
+        sim_bus.read_present_positions([1, 2])
+    sim_bus.supply_voltage_v = 5.0
+    assert sim_bus.read_present_positions([1, 2]) == {1: 512, 2: 512}
+
+

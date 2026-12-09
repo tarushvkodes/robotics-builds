@@ -264,7 +264,7 @@ def _require_finite_number(name: str, value: object) -> float:
         raise TypeError(f"{name} must be a finite real number (got {_safe_repr(value)})")
     if not math.isfinite(fval):
         raise ValueError(f"{name} must be a finite real number (got {_safe_repr(value)})")
-    return fval
+    return 0.0 if fval == 0.0 else fval
 
 
 def _require_int_value(name: str, value: object) -> int:
@@ -881,8 +881,12 @@ _POST_DIR_PREP_TARGET = (
     r"(?:\d+\s+)?(?:(?:left|right|upper|lower|top|bottom)\s+)?"
     rf"{_POST_DIR_TARGET}(?:\s+{_POST_DIR_DESK_LOCATIVE})?"
 )
+_DESK_COMPOUND_HEAD_RE = re.compile(
+    r"\bdesk(?=\s+(?:monitor|monitors|screen|screens|shelf|corner|side)\b)",
+    re.IGNORECASE,
+)
 _NON_PRIMARY_DESK_MOD_RE = re.compile(
-    r"\bdesk(?=\s+(?:monitor|monitors|screen|screens|corner|side|shelf)\b)"
+    r"\bdesk(?=\s+(?:monitor|monitors|screen|screens|shelf)\b)"
     r"|\b(?:on|above|over|by|near|beside)\s+(?:the|my|your|our)\s+desk\b",
     re.IGNORECASE,
 )
@@ -1013,6 +1017,8 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
                 prefix,
             ):
                 continue
+            if tok.group(0) == "desk" and _DESK_COMPOUND_HEAD_RE.match(after, tok.start()):
+                continue
             after_tok = after[tok.end() :]
             raw_after = after_tok.strip()
             clean_after = re.sub(
@@ -1041,6 +1047,9 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
             if tok.lastgroup == "down" and verb in _TILT_VERBS:
                 return Intent.LOOK_DOWN, 1.0
 
+    clean_bare = re.sub(
+        r"\s+", " ", _NEGATED_CONTRAST_CLAUSE_RE.sub(" ", dir_norm)
+    ).strip()
     for intent, tok_dir, patterns in _BARE_DIRECTION_PATTERNS:
         for pattern in patterns:
             m = re.search(pattern, dir_norm)
@@ -1048,6 +1057,12 @@ def _resolve_directional_intent(dir_norm: str) -> tuple[Intent, float] | None:
                 if _has_conflicting_spatial_cue(tok_dir, dir_norm):
                     continue
                 return intent, 0.9
+            if clean_bare != dir_norm:
+                m_clean = re.search(pattern, clean_bare)
+                if m_clean and not _PRE_TOKEN_CONTRAST_RE.search(clean_bare[: m_clean.start()]):
+                    if _has_conflicting_spatial_cue(tok_dir, clean_bare):
+                        continue
+                    return intent, 0.9
     return None
 
 
@@ -1449,7 +1464,7 @@ def render_ascii_face(frame: HeadFrame) -> str:
     pose_row = (
         f"| [{eye}] [{eye}] |  pan={_format_ascii_deg(frame.pan_deg)}"
         f"  tilt={_format_ascii_deg(frame.tilt_deg)}"
-        f"  lids={frame.eyelid_openness:.2f}"
+        f"  lids={_normalize_zero(round(frame.eyelid_openness, 2)):.2f}"
     )
     lines = [
         "+-----------------+",

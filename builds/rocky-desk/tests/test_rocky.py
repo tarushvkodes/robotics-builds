@@ -1897,3 +1897,71 @@ def test_r17_render_ascii_face_never_prints_negative_zero_and_sub_005_speech() -
     assert fr_tiny.spoken_reply == "Looking left (0 deg).", fr_tiny.spoken_reply
     assert "-0 deg" not in fr_tiny.spoken_reply and "+0 deg" not in fr_tiny.spoken_reply
 
+
+@pytest.mark.parametrize(
+    ("cmd", "expected_intent", "expected_pan", "expected_tilt"),
+    [
+        # NEON-R17-5: compound desk phrases never misclassify as LOOK_DOWN (-20 deg)
+        ("look at my desk monitor", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("look at my desk screen", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("look at the desk shelf", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("look at my desk corner", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("look at my desk side", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("look at my desk", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0),
+        # OPUS-R17-4 K5 mutant kill: elevated desk compounds allow LOOK_UP
+        ("look up at the desk monitor", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("look up at my desk monitor", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("look up at my desk shelf", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("look up at the desk screens", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("rocky, tilt up to the desk shelf", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("Rocky, up at my desk monitor", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        # CARBON-R17-4: desk corner / desk side stay on desk plane (contradict LOOK_UP, never LOOK_DOWN)
+        ("look up at my desk corner", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("look up at the desk side", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("Rocky, up at my desk corner", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("look left at my desk corner", rocky_brain.Intent.LOOK_LEFT, -45.0, 0.0),
+        ("look right at the desk side", rocky_brain.Intent.LOOK_RIGHT, 45.0, 0.0),
+        ("look down at my desk corner", rocky_brain.Intent.LOOK_DOWN, 0.0, -20.0),
+        # CARBON-R17-4: bare vocatives with negated contrasts resolve cleanly
+        ("Rocky, left, not right", rocky_brain.Intent.LOOK_LEFT, -45.0, 0.0),
+        ("Rocky, not right, left", rocky_brain.Intent.LOOK_LEFT, -45.0, 0.0),
+        ("Rocky, up, not down", rocky_brain.Intent.LOOK_UP, 0.0, 25.0),
+        ("Rocky, please, left, but not right", rocky_brain.Intent.LOOK_LEFT, -45.0, 0.0),
+        ("Rocky, left 20, not right 40", rocky_brain.Intent.LOOK_LEFT, -20.0, 0.0),
+        ("Rocky, not left", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+        ("Rocky, left, not right, right", rocky_brain.Intent.UNKNOWN, 0.0, 0.0),
+    ],
+)
+def test_r18_desk_compound_primary_guard_vocative_contrasts_and_k5_mutant_kill(
+    cmd: str,
+    expected_intent: Any,
+    expected_pan: float,
+    expected_tilt: float,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(cmd)
+    assert parsed.intent == expected_intent, (cmd, parsed)
+    frame = rocky_brain.RockyBrain().handle_command(cmd)
+    assert frame.intent == expected_intent.value, (cmd, frame)
+    assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (cmd, frame)
+    assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
+
+
+def test_r18_headframe_direct_construction_normalizes_negative_zero() -> None:
+    hf = rocky_brain.HeadFrame(
+        "rocky.head.v1", "center", "IDLE", -0.0, -0.0, -0.0, -0.0, -0.0, False, "ok"
+    )
+    for field_name in ("pan_deg", "tilt_deg", "pupil_x", "pupil_y", "eyelid_openness"):
+        val = getattr(hf, field_name)
+        assert val == 0.0 and math.copysign(1.0, val) > 0.0, (field_name, val)
+    raw_json = hf.to_esp32_json()
+    assert "-0.0" not in raw_json, raw_json
+    ascii_face = rocky_brain.render_ascii_face(hf)
+    assert "lids=0.00" in ascii_face and "-0.00" not in ascii_face, ascii_face
+
+    hf_tiny_neg = rocky_brain.HeadFrame(
+        "rocky.head.v1", "center", "IDLE", 0.0, 0.0, 0.0, 0.0, -0.001, False, "ok"
+    )
+    ascii_tiny = rocky_brain.render_ascii_face(hf_tiny_neg)
+    assert "lids=0.00" in ascii_tiny and "-0.00" not in ascii_tiny, ascii_tiny
+
+

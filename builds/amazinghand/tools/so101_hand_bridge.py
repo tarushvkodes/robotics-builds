@@ -22,13 +22,16 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
 import json
 import math
 import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
@@ -236,10 +239,15 @@ class _FrozenMapping(Mapping[Any, Any]):
     def __reduce__(self) -> tuple[Any, ...]:
         return (_FrozenMapping, (tuple(self._data.items()),))
 
+    def __copy__(self) -> _FrozenMapping:
+        return _FrozenMapping(self._data)
+
     def __deepcopy__(self, memo: dict[int, Any]) -> _FrozenMapping:
-        return _FrozenMapping(
+        dup = _FrozenMapping(
             (copy.deepcopy(k, memo), copy.deepcopy(v, memo)) for k, v in self._data.items()
         )
+        memo[id(self)] = dup
+        return dup
 
 
 class _BusRegistryView(Mapping[str, Any]):
@@ -249,6 +257,8 @@ class _BusRegistryView(Mapping[str, Any]):
     __hash__ = None  # type: ignore[assignment]
 
     def __init__(self, buses: Mapping[str, Any]) -> None:
+        if hasattr(self, "_data"):
+            raise AttributeError("_BusRegistryView is immutable")
         object.__setattr__(self, "_data", MappingProxyType(dict(buses)))
 
     def __getitem__(self, key: str) -> Any:
@@ -278,6 +288,15 @@ class _BusRegistryView(Mapping[str, Any]):
 
     def __delattr__(self, name: str) -> None:
         raise AttributeError("_BusRegistryView is immutable")
+
+    def __copy__(self) -> _BusRegistryView:
+        return _BusRegistryView(self._data)
+
+    def __reduce_ex__(self, protocol: Any) -> tuple[Any, ...]:
+        return (_BusRegistryView, (dict(self._data),))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_BusRegistryView, (dict(self._data),))
 
 
 def _require_finite_float(
@@ -818,6 +837,76 @@ def allocate_hand_ids(
     return allocation
 
 
+def _load_bom_remediation_costs() -> tuple[Decimal, Decimal, Decimal] | None:
+    """Derive live WS-25514 unit, PSU-5V-5A-5521 unit, and pair BOM total from sibling CSVs."""
+    try:
+        builds_dir = Path(__file__).resolve().parents[2]
+        so101_bom = builds_dir / "so-101" / "bom.csv"
+        pair_bom = builds_dir / "amazinghand" / "bom_pair.csv"
+        if not (so101_bom.is_file() and pair_bom.is_file()):
+            return None
+        ws_unit: Decimal | None = None
+        psu_unit: Decimal | None = None
+        with so101_bom.open("r", encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                rid = (row.get("id") or "").strip()
+                raw_unit = (row.get("unit_usd") or "").strip()
+                if rid == "SO101-ELC-01":
+                    ws_unit = Decimal(raw_unit)
+                elif rid == "SO101-PWR-01":
+                    psu_unit = Decimal(raw_unit)
+        if ws_unit is None or psu_unit is None:
+            return None
+        pair_total = Decimal("0.00")
+        with pair_bom.open("r", encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                pair_total += Decimal((row.get("line_usd") or "0").strip())
+        return ws_unit, psu_unit, pair_total
+    except (OSError, InvalidOperation, IndexError, KeyError):
+        return None
+
+
+def _format_psu_remediation(*, dual_hand: bool) -> str:
+    """Build hardware-accurate PSU/driver remediation guidance with live BOM costs when available."""
+    costs = _load_bom_remediation_costs()
+    if dual_hand:
+        if costs is not None:
+            ws_u, psu_u, pair_tot = costs
+            two_psu = psu_u * 2
+            addon_2 = ws_u + two_psu
+            addon_1 = ws_u + psu_u
+            pair_2 = pair_tot + addon_2
+            pair_1 = pair_tot + addon_1
+            return (
+                f"dedicated 3rd Waveshare driver board (${ws_u:.2f}, WS-25514) + "
+                f"2x dedicated 5 V / 5 A PSUs (${two_psu:.2f}, 2x PSU-5V-5A-5521, one per hand on separate "
+                "split V+ rails with shared common GND — never tied together in parallel / no back-feed; "
+                f"+${addon_2:.2f} total -> ${pair_2:.2f} baseline for 16x SCS0009 ~6.4 A rated draw; "
+                "or a single regulated 5 V / 10 A+ rail with bench-verified board input current; "
+                f"downgrade to 1x PSU-5V-5A-5521 at +${addon_1:.2f} / ${pair_1:.2f} only if inline bench ammeter "
+                "testing confirms < 4.0 A)"
+            )
+        return (
+            "dedicated 3rd Waveshare driver board (WS-25514) + "
+            "2x dedicated 5 V / 5 A PSUs (2x PSU-5V-5A-5521, one per hand on separate "
+            "split V+ rails with shared common GND — never tied together in parallel / no back-feed; "
+            "baseline for 16x SCS0009 ~6.4 A rated draw; "
+            "or a single regulated 5 V / 10 A+ rail with bench-verified board input current; "
+            "downgrade to 1x PSU-5V-5A-5521 only if inline bench ammeter testing confirms < 4.0 A)"
+        )
+    if costs is not None:
+        ws_u, psu_u, _ = costs
+        addon_1 = ws_u + psu_u
+        return (
+            f"dedicated 3rd Waveshare driver board (${ws_u:.2f}, WS-25514) + "
+            f"dedicated 5 V / 5 A PSU (${psu_u:.2f}, PSU-5V-5A-5521; +${addon_1:.2f} total)"
+        )
+    return (
+        "dedicated 3rd Waveshare driver board (WS-25514) + "
+        "dedicated 5 V / 5 A PSU (PSU-5V-5A-5521)"
+    )
+
+
 def validate_bus_topology(
     hands: Sequence[HandConfig],
     *,
@@ -849,21 +938,7 @@ def validate_bus_topology(
         for h in hand_list
         if shared_physical_bus or (_require_bus_name("hand.bus_name", h.bus_name) == safe_arm_bus)
     )
-    if hands_sharing_arm_bus > 1:
-        psu_remediation = (
-            "dedicated 3rd Waveshare driver board ($10.60, WS-25514) + "
-            "2x dedicated 5 V / 5 A PSUs ($20.00, 2x PSU-5V-5A-5521, one per hand on separate "
-            "split V+ rails with shared common GND — never tied together in parallel / no back-feed; "
-            "+$30.60 total -> $317.36 baseline for 16x SCS0009 ~6.4 A rated draw; "
-            "or a single regulated 5 V / 10 A+ rail with bench-verified board input current; "
-            "downgrade to 1x PSU-5V-5A-5521 at +$20.60 / $307.36 only if inline bench ammeter "
-            "testing confirms < 4.0 A)"
-        )
-    else:
-        psu_remediation = (
-            "dedicated 3rd Waveshare driver board ($10.60, WS-25514) + "
-            "dedicated 5 V / 5 A PSU ($10.00, PSU-5V-5A-5521; +$20.60 total)"
-        )
+    psu_remediation = _format_psu_remediation(dual_hand=hands_sharing_arm_bus > 1)
 
     warnings: list[str] = []
     warned_buses: set[str] = set()
@@ -1219,6 +1294,7 @@ class SimulatedSCSBus:
         return frames
 
     def read_present_positions(self, servo_ids: Sequence[int]) -> dict[int, int]:
+        self.supply_voltage_v = validate_supply_voltage(self.supply_voltage_v)
         return {sid: self.positions.get(sid, SCS0009_CENTER_TICK) for sid in servo_ids}
 
 
@@ -1328,13 +1404,23 @@ class SO101HandBridge:
                 bound_buses[eff_bus] = bus
                 hand_buses[hand.side] = bus
 
-        self.hands: dict[HandSide, HandConfig] = {h.side: h for h in hand_list}
-        self.buses: Mapping[str, SCSBusAdapter] = _BusRegistryView(bound_buses)
+        self._hands: Mapping[HandSide, HandConfig] = _FrozenMapping({h.side: h for h in hand_list})
+        self._buses: Mapping[str, SCSBusAdapter] = _BusRegistryView(bound_buses)
         self._hand_buses: dict[HandSide, SCSBusAdapter] = hand_buses
         self.bus: SCSBusAdapter | None = (
             next(iter(bound_buses.values())) if len(bound_buses) == 1 else None
         )
         self.kinematics = kinematics or DifferentialKinematicsParams()
+
+    @property
+    def hands(self) -> Mapping[HandSide, HandConfig]:
+        """Immutable read-only view of validated HandConfig registrations."""
+        return self._hands
+
+    @property
+    def buses(self) -> Mapping[str, SCSBusAdapter]:
+        """Immutable read-only view of bound SCSBusAdapter instances."""
+        return self._buses
 
     def _require_hand(self, hand_side: HandSide) -> dict[FingerName, tuple[int, int]]:
         if not isinstance(hand_side, str) or hand_side not in self.report.allocations:
@@ -1345,9 +1431,24 @@ class SO101HandBridge:
         return self.report.allocations[hand_side]
 
     def _validated_hand_bus(self, hand_side: HandSide) -> SCSBusAdapter:
-        """Re-validate adapter and hand rail voltage invariants at every runtime bus I/O."""
+        """Re-validate adapter, hand config, variant, ID allocation, and rail voltage at every bus I/O."""
         adapter = self._hand_buses[hand_side]
-        hand = self.hands[hand_side]
+        hand = self._hands[hand_side]
+        if not isinstance(hand, HandConfig):
+            raise TypeError(
+                f"Registered hand for '{hand_side}' must be a HandConfig, got {_safe_repr(hand)}."
+            )
+        if hand.side != hand_side:
+            raise ValueError(
+                f"Registered hand side mismatch: expected '{hand_side}', got {hand.side!r}."
+            )
+        validate_servo_variant(hand.servo_variant)
+        expected_alloc = allocate_hand_ids(hand.side, hand.resolved_start_id())
+        if expected_alloc != dict(self.report.allocations[hand_side]):
+            raise BusCollisionError(
+                f"Registered hand ID allocation drift for '{hand_side}': "
+                f"HandConfig maps to {expected_alloc}, report allocated {dict(self.report.allocations[hand_side])}."
+            )
         bus_v = validate_supply_voltage(adapter.supply_voltage_v)
         hand_v = validate_supply_voltage(hand.supply_voltage_v)
         if not math.isclose(hand_v, bus_v, abs_tol=1e-6):
