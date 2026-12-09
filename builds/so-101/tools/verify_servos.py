@@ -69,7 +69,7 @@ EXPECTED_BOM_HEADERS: tuple[str, ...] = (
 )
 
 _DEC_NUM = (
-    r"(?:(?<!\d[.,·])(?<![\d.])(?:[1-9]\d{0,2}(?:,\d{3})+|\d+(?:[.,·]\d+)?)"
+    r"(?:(?<!\d[.,·])(?:(?<![\d.])|(?<=\.\.))(?:[1-9]\d{0,2}(?:,\d{3})+|\d+(?:[.,·]\d+)?)"
     r"|(?<![\d.,·])\.\d+|(?<![A-Za-z0-9.,·\)\]])[,·]\d+)(?![.,·]\d)"
 )
 _ELECTRICAL_V_PREFIXES: tuple[str, ...] = (
@@ -293,7 +293,7 @@ _AC_MAINS_VOLT_RE = re.compile(
     re.IGNORECASE,
 )
 _AC_MAINS_FREQ_WITH_DC_RE = re.compile(
-    rf"(?:^|(?<=[(,;\[|]\s)|(?<=[(,;\[|]))AC\s+(?:47|50)\s*[-–~/]\s*(?:60|63)\s*Hz"
+    rf"(?<![A-Za-z0-9])AC\s+(?:(?:47|50)\s*[-–~/]\s*(?:60|63)|50|60)\s*Hz"
     rf"(?:\s*\))?(?![\s_-]*transformer\b){_AC_MAINS_AMP_TAIL}",
     re.IGNORECASE,
 )
@@ -459,6 +459,90 @@ _UNICODE_DASH_TRANS = str.maketrans(
         "\u2015": "-",  # HORIZONTAL BAR
     }
 )
+_UNICODE_CONFUSABLE_TRANS = str.maketrans(
+    {
+        # Non-Pd lookalike dashes (all Pd dash punctuation is also mapped to '-')
+        "\u2212": "-",  # MINUS SIGN
+        "\u2796": "-",  # HEAVY MINUS SIGN
+        "\u02d7": "-",  # MODIFIER LETTER MINUS SIGN
+        "\u2043": "-",  # HYPHEN BULLET
+        "\u2500": "-",  # BOX DRAWINGS LIGHT HORIZONTAL
+        "\u2501": "-",  # BOX DRAWINGS HEAVY HORIZONTAL
+        "\u23af": "-",  # HORIZONTAL LINE EXTENSION
+        "\u30fc": "-",  # KATAKANA-HIRAGANA PROLONGED SOUND MARK
+        # Fraction / division slashes and ratio colons
+        "\u2044": "/",  # FRACTION SLASH
+        "\u2215": "/",  # DIVISION SLASH
+        "\u29f8": "/",  # BIG SOLIDUS
+        "\u2236": ":",  # RATIO
+        "\u02d0": ":",  # MODIFIER LETTER TRIANGULAR COLON
+        # Cyrillic Latin-lookalike homoglyphs
+        "\u0410": "A",
+        "\u0430": "a",
+        "\u0412": "B",
+        "\u0421": "C",
+        "\u0441": "c",
+        "\u0415": "E",
+        "\u0435": "e",
+        "\u041d": "H",
+        "\u04bb": "h",
+        "\u0406": "I",
+        "\u0456": "i",
+        "\u0408": "J",
+        "\u0458": "j",
+        "\u041a": "K",
+        "\u041c": "M",
+        "\u041e": "O",
+        "\u043e": "o",
+        "\u0420": "P",
+        "\u0440": "p",
+        "\u0405": "S",
+        "\u0455": "s",
+        "\u0422": "T",
+        "\u0474": "V",
+        "\u0475": "v",
+        "\u0425": "X",
+        "\u0445": "x",
+        "\u04ae": "Y",
+        "\u04af": "y",
+        "\u0423": "Y",
+        "\u0443": "y",
+        "\u051a": "Q",
+        "\u051b": "q",
+        "\u051c": "W",
+        "\u051d": "w",
+        "\u0501": "d",
+        "\u0261": "g",
+        # Greek Latin-lookalike homoglyphs
+        "\u0391": "A",
+        "\u03b1": "a",
+        "\u0392": "B",
+        "\u0395": "E",
+        "\u03b5": "e",
+        "\u0396": "Z",
+        "\u0397": "H",
+        "\u0399": "I",
+        "\u03b9": "i",
+        "\u039a": "K",
+        "\u03ba": "k",
+        "\u039c": "M",
+        "\u03fa": "M",
+        "\u039d": "N",
+        "\u039f": "O",
+        "\u03bf": "o",
+        "\u03a1": "P",
+        "\u03c1": "p",
+        "\u03a4": "T",
+        "\u03a5": "Y",
+        "\u03c5": "u",
+        "\u03a7": "X",
+        "\u03c7": "x",
+        "\u03bd": "v",
+        "\u03f9": "C",
+        "\u03f2": "c",
+        "\u03c2": "c",
+    }
+)
 _PROTOCOL_VER_OR_COUNT_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"(?P<proto>usb|gen|pd|qc)[-_\s]?(?P<maj>[1234])[-._](?P<min>[012])"
@@ -503,12 +587,13 @@ _RANGE_LO_A = (
     rf"(?:(?<![A-Za-z0-9.,·_-]){_DEC_NUM}"
     r"|(?<![A-Za-z0-9.,·])(?:[1-9]\d?|(?<!\d[-_])0)(?:[.,·]\d+)?(?![.,·]\d))"
 )
+_ELEC_LIST_SEP = r"(?:\s*[-–~/_]\s*|\s*,\s+|\s*\.\.\s*|\s+(?:to|or|and)\s+)"
 _TWELVE_V_RE = re.compile(
     rf"(?<!\d[.,·])(?<![\d.])12(?:[.,·]0+)?\s*-?\s*V(?:DC|AC|OUT|OLTS?)?{_V_END_GUARD}",
     re.IGNORECASE,
 )
 _VOLT_RE = re.compile(
-    rf"(?:({_RANGE_LO_V})\s*[-–~/_]\s*)?{_V_LEAD_GUARD}({_DEC_NUM})\s*-?\s*V(?:DC|AC|OUT|OLTS?)?{_V_END_GUARD}"
+    rf"(?:({_RANGE_LO_V}){_ELEC_LIST_SEP})?{_V_LEAD_GUARD}({_DEC_NUM})\s*-?\s*V(?:DC|AC|OUT|OLTS?)?{_V_END_GUARD}"
     rf"|(?<!\d[.,·])(?<![\d.])((?:12|24)(?:[.,·]0+)?)\s*-?\s*V(?:DC|AC|OUT|OLTS?)?{_V_END_GUARD}",
     re.IGNORECASE,
 )
@@ -542,6 +627,11 @@ _EXPLICIT_DC_OUTPUT_RE = re.compile(
     rf")",
     re.IGNORECASE,
 )
+_NEGATED_DC_OUTPUT_RE = re.compile(
+    r"\b(?:(?:is|are)\s+)?(?:not|no|non|without|w/o)[-\s]+(?:an?\s+|any\s+)?"
+    r"(?:(?:fixed|regulated)\s+)?DC\b[^,;()\[\]]*",
+    re.IGNORECASE,
+)
 _AC_GLUED_VOLT_RE = re.compile(
     rf"(?:"
     rf"{_V_LEAD_GUARD}{_DEC_NUM}\s*-?\s*V(?:OLTS?)?(?:\s*AC(?!\s*[-/]\s*DC\b){_V_END_GUARD}|{_AC_OPT_POWER}\s*~(?!\s*{_DEC_NUM}\s*-?\s*V))"
@@ -557,7 +647,7 @@ _AC_STANDALONE_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 _AMP_RE = re.compile(
-    rf"(?:({_RANGE_LO_A})(?:\s*[-–~/_]\s*|\s+to\s+))?({_DEC_NUM})\s*-?\s*(mA|A)(?:MP(?:S|ERES?)?)?(?![A-Z])",
+    rf"(?:({_RANGE_LO_A}){_ELEC_LIST_SEP})?({_DEC_NUM})\s*-?\s*(mA|A)(?:MP(?:S|ERES?)?)?(?![A-Z])",
     re.IGNORECASE,
 )
 _GEAR_RATIO_RE = re.compile(
@@ -589,6 +679,11 @@ _PSU_CONTENT_RE = re.compile(
 _DRIVER_BOARD_PART_RE = re.compile(r"\bWS[-\s]?25514\b", re.IGNORECASE)
 _DRIVER_BOARD_NAME_PHRASE_RE = re.compile(
     r"\b(?:serial\s+)?(?:bus\s+servo|servo\s+bus|bus|uart)\s+adapter(?:\s*\([a-z]\))?\b",
+    re.IGNORECASE,
+)
+_DRIVER_BOARD_REV_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:bus[\s_-]+servo|servo[\s_-]+bus)[\s_-]+adapter"
+    r"(?:[\s_-]*\(([a-z])\)|[\s_-]+([a-z])(?![A-Za-z0-9]))",
     re.IGNORECASE,
 )
 _DRIVER_PSU_KIT_RE = re.compile(
@@ -907,18 +1002,30 @@ _USB_PD_TRIGGER_HAZARD_PATTERN = (
     r"zy12pd\w*|ch22[14]\w*|husb\d+\w*|ip27\d+\w*|stusb\d*\w*|fusb\d*\w*|"
     r"ap337\d+\w*|cypd\d+\w*|tps(?:659|257)\d+\w*|wt66\d+\w*|ldr60\d+\w*|sw23\d+\w*|sc20\d+\w*|"
     r"trig|(?:pd|qc|pps)?triggers?|"
-    r"(?:pd|qc|fast[\s_-]*charge)[\s_-]*(?:sinks?|negotiators?|emulators?|modules?|boards?|adapters?)|"
+    r"(?:pd|qc|pps|fast[\s_-]*charge|power[\s_-]*delivery)[\s_-]*(?:sinks?|negotiators?|emulators?|modules?|boards?|adapters?)|"
     r"(?:pd)?decoy\w*|spoof\w*|emulators?|negotiators?"
     r")(?![A-Za-z0-9])"
 )
 _USB_PD_TRIGGER_HAZARD_RE = re.compile(_USB_PD_TRIGGER_HAZARD_PATTERN, re.IGNORECASE)
 _NEGATED_TRIGGER_RE = re.compile(
-    r"(?:(?:\b(?:(?:do\s+)?not(?:\s+(?:use|need|require|include|have|contain))?|"
-    r"no|without|w/o|zero)\s+)|\bnon[-\s]+)"
-    r"(?:(?:a|an|any|the)\s+)?"
-    r"(?:(?:usb[-\s]?c|type[-\s]?c|pd|qc|fast[-\s]?charge)\s+){0,2}"
+    r"(?:(?:\b(?:(?:do(?:es)?[-\s]+)?not(?:[-\s]+(?:use|need|require|include|have|contain))?|"
+    r"no|without|w/o|zero)[-\s]+)|\bnon[-\s]+)"
+    r"(?:(?:a|an|any|the)[-\s]+)?"
+    r"(?:(?:usb[-\s]?c|type[-\s]?c|pd|qc|pps|fast[-\s]?charge)[-\s]+){0,2}"
     r"(?:triggers?|decoys?|spoofers?|negotiators?|emulators?)"
-    r"(?:\s+(?:needed|required|circuit|chip|ic|board|module|included|used|present))?\b",
+    r"(?:[-\s]+(?:needed|required|circuit|chip|ic|board|module|included|used|present|"
+    r"cables?|cords?|leads?|pigtails?))?\b",
+    re.IGNORECASE,
+)
+_TRIGGER_CLAUSE_SPLIT_RE = re.compile(r"([()\[\];,.?!])")
+_TRIGGER_CLAUSE_REQUIRES_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"useless|worthless|inoperable|dead|fails?(?:[-\s]+to)?|"
+    r"won'?t|will[-\s]+not|can(?:'?t|not)|unable[-\s]+to|"
+    r"do(?:n'?t|[-\s]+not)[-\s]+(?:use|work|operate|output|power|run|function)|"
+    r"only[-\s]+(?:works?|outputs?|powers?|runs?|functions?)|"
+    r"requires?|needs?|must|unless|until|removed"
+    r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _USB_GENERIC_TOKEN_RE = re.compile(
@@ -963,6 +1070,17 @@ _USBC_ROW_NAME_RE = re.compile(
 )
 _USBC_CABLE_NOUN_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:cables?|cords?|leads?|pigtails?|harnesses?|wires?)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_NON_CABLE_AFTER_NOUN_RE = re.compile(
+    r"^[\s_-]+(?:testers?|clips?|ties?|straps?|sleeves?|holders?|anchors?|mounts?|"
+    r"management|organi[sz]ers?|combs?|trays?|channels?|guides?|locks?|protectors?|guards?)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_NON_CABLE_DEVICE_HEAD_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:webcams?|cameras?|hubs?|docks?|testers?|monitors?|displays?|"
+    r"keyboards?|mice|mouse|microphones?|speakers?|scanners?|readers?|enclosures?|"
+    r"brackets?|clamps?|clips?|organi[sz]ers?)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _USBC_SINK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])sinks?(?![A-Za-z0-9])", re.IGNORECASE)
@@ -1047,6 +1165,7 @@ _ACTUATOR_VARIANT_SKU_RE = re.compile(r"\b(?:101090141|101090142)\b", re.IGNOREC
 
 _MAX_MANIFEST_BYTES = 10_000_000
 _MAX_BOM_FIELD_CHARS = 512
+_MAX_BOM_URL_CHARS = 2048
 _MAX_JSON_DEPTH = 64
 _MAX_SANE_COUNT = 1_000
 REQUIRED_SERVO_VOLTAGE_V = 7.4
@@ -1068,6 +1187,12 @@ _PSU_PASSIVE_ACCESSORY_EXCLUDE = (
     "y-cord",
     "extension cord",
     "extension cable",
+    "power cable",
+    "power cord",
+    "barrel cable",
+    "power lead",
+    "dc cable",
+    "dc cord",
     "pigtail",
     "wire harness",
     "wiring harness",
@@ -1583,12 +1708,17 @@ def _strip_negated_voltages(text: str) -> str:
     return clean
 
 
+def _has_explicit_dc_output(text: str) -> bool:
+    """Return True iff text declares positive (non-negated) DC output."""
+    return _EXPLICIT_DC_OUTPUT_RE.search(_NEGATED_DC_OUTPUT_RE.sub(" ", text)) is not None
+
+
 def _strip_ac_mains_voltages(text: str) -> str:
     """Remove universal AC mains input specs (e.g. 'AC 100-240V', '120V AC') before DC voltage checks."""
     clean = _normalize_unicode_text(_collapse_ws(text))
     if not _AC_MAINS_TRIGGER_RE.search(clean):
         return clean
-    if _EXPLICIT_DC_OUTPUT_RE.search(clean) is not None:
+    if _has_explicit_dc_output(clean):
         clean = _AC_MAINS_FREQ_WITH_DC_RE.sub("", clean)
     return _AC_MAINS_VOLT_RE.sub("", clean)
 
@@ -1602,10 +1732,25 @@ def _strip_negated_ratios(text: str) -> str:
 
 
 def _strip_negated_pd_triggers(text: str) -> str:
-    """Remove explicit negations like 'no trigger needed' or 'without PD trigger'."""
+    """Remove explicit disclaimers ('no trigger needed', 'no USB-C PD trigger') per clause.
+
+    Never strips inside clauses expressing requirement or double-negation ('useless without a PD
+    trigger', 'do not use without trigger', 'will not output w/o trigger', 'no PD trigger? ...').
+    """
     if not _NEG_PREFIX_TRIGGER_RE.search(text) and "without" not in text.lower() and "w/o" not in text.lower():
         return text
-    return _NEGATED_TRIGGER_RE.sub(" ", text)
+    parts = _TRIGGER_CLAUSE_SPLIT_RE.split(text)
+    out: list[str] = []
+    for idx in range(0, len(parts), 2):
+        clause = parts[idx]
+        delim = parts[idx + 1] if idx + 1 < len(parts) else ""
+        if delim == "?" or _TRIGGER_CLAUSE_REQUIRES_RE.search(clause) is not None:
+            out.append(clause)
+        else:
+            out.append(_NEGATED_TRIGGER_RE.sub(" ", clause))
+        if delim:
+            out.append(delim)
+    return "".join(out)
 
 
 def _format_ratio_denom(raw_denom: str) -> str:
@@ -1694,10 +1839,17 @@ _SAFE_VOLT_BANDS: tuple[tuple[float, float], ...] = (
 
 
 def _normalize_unicode_text(text: str) -> str:
-    """Apply NFKC folding, strip Unicode Cf format chars (ZWSP/SHY/BOM), and map dashes to ASCII '-'."""
-    folded = unicodedata.normalize("NFKC", text)
-    stripped = "".join(ch for ch in folded if unicodedata.category(ch) != "Cf")
-    return stripped.translate(_UNICODE_DASH_TRANS)
+    """Apply NFKD folding, strip Cf/Mn/Mc/Me chars, map Pd/lookalike dashes, slashes, colons & confusables."""
+    if text.isascii():
+        return text
+    folded = unicodedata.normalize("NFKD", text.translate(_UNICODE_CONFUSABLE_TRANS))
+    out: list[str] = []
+    for ch in folded:
+        cat = unicodedata.category(ch)
+        if cat in {"Cf", "Mn", "Mc", "Me"}:
+            continue
+        out.append("-" if cat == "Pd" else ch)
+    return "".join(out).translate(_UNICODE_CONFUSABLE_TRANS)
 
 
 def _protect_protocol_tokens(match: re.Match[str]) -> str:
@@ -1709,9 +1861,19 @@ def _protect_protocol_tokens(match: re.Match[str]) -> str:
 
 
 def _normalize_electrical_text(text: str) -> str:
-    """Single front-end electrical normalizer: NFKC/Cf/Unicode dashes, protocol tokens, fail-closed decimal/range handling."""
+    """Single front-end electrical normalizer: NFKD/Cf/Mn/confusables, protocol tokens, fail-closed decimal/range handling."""
     clean = _normalize_unicode_text(text)
     clean = _PROTOCOL_VER_OR_COUNT_RE.sub(_protect_protocol_tokens, clean)
+
+    def _sep_pfx(pfx: str, *, keep_fuse_glued: bool = False) -> str:
+        if not pfx:
+            return ""
+        low = pfx.lower()
+        if keep_fuse_glued and low in {"f", "t"}:
+            return pfx
+        if low in {"dc", "ac"}:
+            return f"{pfx} "
+        return f"{pfx}|"
 
     def _fold_volt(match: re.Match[str]) -> str:
         pfx = match.group("pfx") or ""
@@ -1721,7 +1883,7 @@ def _normalize_electrical_text(text: str) -> str:
             match.group("b"),
             match.group("unit"),
         )
-        pfx_out = f"{pfx} " if pfx else ""
+        pfx_out = _sep_pfx(pfx)
         a_val = int(a_str)
         b_val = int(b_str)
         if b_val == 0 or a_val == 0 or a_val == b_val or (a_val == 7 and b_val == 4):
@@ -1738,7 +1900,7 @@ def _normalize_electrical_text(text: str) -> str:
     def _fold_amp(match: re.Match[str]) -> str:
         pfx = match.group("pfx") or ""
         a_str, b_str, unit = match.group("a"), match.group("b"), match.group("unit")
-        pfx_out = pfx if pfx.lower() in {"f", "t"} else (f"{pfx} " if pfx else "")
+        pfx_out = _sep_pfx(pfx, keep_fuse_glued=True)
         a_val = int(a_str)
         b_val = int(b_str)
         if b_val == 0 or a_val == 0 or unit.lower().startswith("ma") or a_val < REQUIRED_PSU_MIN_AMPS:
@@ -1747,12 +1909,13 @@ def _normalize_electrical_text(text: str) -> str:
 
     def _fold_underscore_range(match: re.Match[str]) -> str:
         pfx = match.group("pfx") or ""
-        pfx_out = f"{pfx} " if pfx else ""
+        pfx_out = _sep_pfx(pfx)
         return f"{pfx_out}{match.group('lo')}-{match.group('hi')}{match.group('unit')}"
 
     def _split_glued_range(match: re.Match[str]) -> str:
+        pfx_out = _sep_pfx(match.group("pfx"))
         return (
-            f"{match.group('pfx')} {match.group('lo')}"
+            f"{pfx_out}{match.group('lo')}"
             f"{match.group('sep')}{match.group('hi')}{match.group('unit')}"
         )
 
@@ -1814,6 +1977,19 @@ def _find_passive_usbc_url_hazard(url_or_text: str) -> str | None:
         if (match := pat.search(spaced)) is not None:
             return match.group(0)
     return None
+
+
+def _has_excessive_url_encoding(url: str, max_passes: int = 8) -> bool:
+    """Return True iff iterative percent-decoding fails to stabilize within max_passes."""
+    if "%" not in url:
+        return False
+    current = url
+    for _ in range(max_passes):
+        decoded = unquote(current)
+        if decoded == current:
+            return False
+        current = decoded
+    return unquote(current) != current
 
 
 def _unquote_url(url: str) -> str:
@@ -2569,7 +2745,7 @@ def _find_ac_output(text: str) -> str | None:
     neutralized = _AC_BENIGN_ALWAYS_RE.sub(" ", clean)
     if (glued_hit := _AC_GLUED_VOLT_RE.search(neutralized)) is not None:
         return glued_hit.group(0)
-    if _EXPLICIT_DC_OUTPUT_RE.search(neutralized) is not None:
+    if _has_explicit_dc_output(neutralized):
         neutralized = _AC_BENIGN_WITH_DC_RE.sub(" ", neutralized)
     match = _AC_STANDALONE_TOKEN_RE.search(neutralized)
     return match.group(0) if match is not None else None
@@ -3000,12 +3176,33 @@ def _is_usbc_wiring_row(item: str, part_number: str, norm_url: str) -> bool:
     )
 
 
+def _has_head_usbc_cable_noun(item: str, part_number: str, norm_url: str) -> bool:
+    """Return True iff a non-wiring row names an actual cable (not a webcam/tester/clip mentioning 'cable')."""
+    norm_item = _normalize_unicode_text(item)
+    item_head = re.split(r"[\(\[]", norm_item, maxsplit=1)[0]
+    if _NON_CABLE_DEVICE_HEAD_RE.search(item_head) is not None:
+        return False
+    for match in _USBC_CABLE_NOUN_RE.finditer(item_head):
+        if _NON_CABLE_AFTER_NOUN_RE.match(item_head[match.end() :]) is None:
+            return True
+    norm_pn = _normalize_unicode_text(part_number)
+    if norm_pn and _NON_CABLE_DEVICE_HEAD_RE.search(norm_pn) is None:
+        for match in _USBC_CABLE_NOUN_RE.finditer(norm_pn):
+            if _NON_CABLE_AFTER_NOUN_RE.match(norm_pn[match.end() :]) is None:
+                return True
+    if norm_url and _NON_CABLE_DEVICE_HEAD_RE.search(norm_url) is None:
+        for match in _USBC_CABLE_NOUN_RE.finditer(norm_url):
+            if _NON_CABLE_AFTER_NOUN_RE.match(norm_url[match.end() :]) is None:
+                return True
+    return False
+
+
 def _is_usbc_non_wiring_cable_or_hazard(
     item: str, part_number: str, raw_url: str, norm_url: str
 ) -> bool:
     """Detect USB-C cables, cords, leads, PD triggers, barrel leads, or non-data hazards in ANY BOM category."""
     norm_comb = _normalize_unicode_text(f"{part_number} {item}".strip())
-    if _USBC_CABLE_NOUN_RE.search(norm_comb) or (norm_url and _USBC_CABLE_NOUN_RE.search(norm_url)):
+    if _has_head_usbc_cable_noun(item, part_number, norm_url):
         return True
     if _PASSIVE_USBC_SHARED_HAZARD_RE.search(norm_comb) or (
         norm_url and _PASSIVE_USBC_SHARED_HAZARD_RE.search(norm_url)
@@ -3022,51 +3219,51 @@ def _is_usbc_non_wiring_cable_or_hazard(
 
 
 def _find_psu_pd_trigger_hazard(
-    item: str, part_number: str, raw_url: str, norm_url: str
+    item: str,
+    part_number: str,
+    raw_url: str,
+    norm_url: str,
+    *,
+    check_usbc_cable_noun: bool = True,
 ) -> str | None:
-    """Detect active USB-C PD triggers, decoys, spoofers, or USB-to-barrel/cable hazards."""
+    """Detect active USB-C PD triggers, decoys, spoofers, or cross-field USB-to-barrel/cable hazards."""
     norm_comb = _strip_negated_pd_triggers(
         _normalize_unicode_text(f"{part_number} {item}".strip())
     )
+    url_no_neg = _strip_negated_pd_triggers(norm_url) if norm_url else ""
+    decoded_url = _decode_url_for_scan(raw_url) if raw_url else ""
+    decoded_url_no_neg = _strip_negated_pd_triggers(decoded_url) if decoded_url else ""
+
     if (hit := _USB_PD_TRIGGER_HAZARD_RE.search(norm_comb)) is not None:
         return hit.group(0)
-    if norm_url:
-        url_no_neg = _strip_negated_pd_triggers(norm_url)
-        if (url_hit := _USB_PD_TRIGGER_HAZARD_RE.search(url_no_neg)) is not None:
-            return url_hit.group(0)
-    decoded_url = _decode_url_for_scan(raw_url) if raw_url else ""
-    comb_has_usbc = bool(
-        _USBC_ROW_NAME_RE.search(_normalize_unicode_text(item))
-        or _USBC_ROW_NAME_RE.search(_normalize_unicode_text(part_number))
+    if url_no_neg and (url_hit := _USB_PD_TRIGGER_HAZARD_RE.search(url_no_neg)) is not None:
+        return url_hit.group(0)
+
+    has_usbc = bool(
+        _USBC_ROW_NAME_RE.search(norm_comb)
+        or (url_no_neg and _USBC_ROW_NAME_RE.search(url_no_neg))
     )
-    url_has_usbc = bool(norm_url and _USBC_ROW_NAME_RE.search(norm_url))
-    if comb_has_usbc or url_has_usbc:
-        if (cable_hit := _USBC_CABLE_NOUN_RE.search(norm_comb)) is not None:
-            return cable_hit.group(0)
-        if norm_url and (url_cable := _USBC_CABLE_NOUN_RE.search(norm_url)) is not None:
-            return url_cable.group(0)
+    if has_usbc:
+        if check_usbc_cable_noun:
+            if (cable_hit := _USBC_CABLE_NOUN_RE.search(norm_comb)) is not None:
+                return cable_hit.group(0)
+            if url_no_neg and (url_cable := _USBC_CABLE_NOUN_RE.search(url_no_neg)) is not None:
+                return url_cable.group(0)
         if (sink_hit := _USBC_SINK_TOKEN_RE.search(norm_comb)) is not None:
             return sink_hit.group(0)
-        if norm_url and (url_sink := _USBC_SINK_TOKEN_RE.search(norm_url)) is not None:
+        if url_no_neg and (url_sink := _USBC_SINK_TOKEN_RE.search(url_no_neg)) is not None:
             return url_sink.group(0)
-        if comb_has_usbc and (barrel_hit := _USB_EXPLICIT_BARREL_RE.search(norm_comb)) is not None:
+
+    has_any_usb = has_usbc or bool(
+        _USB_GENERIC_TOKEN_RE.search(norm_comb)
+        or (decoded_url_no_neg and _USB_GENERIC_TOKEN_RE.search(decoded_url_no_neg))
+    )
+    if has_any_usb:
+        if (barrel_hit := _USB_EXPLICIT_BARREL_RE.search(norm_comb)) is not None:
             return barrel_hit.group(0)
         if (
-            url_has_usbc
-            and decoded_url
-            and (url_barrel := _USB_EXPLICIT_BARREL_RE.search(decoded_url)) is not None
-        ):
-            return url_barrel.group(0)
-    else:
-        if (
-            _USB_GENERIC_TOKEN_RE.search(norm_comb)
-            and (barrel_hit := _USB_EXPLICIT_BARREL_RE.search(norm_comb)) is not None
-        ):
-            return barrel_hit.group(0)
-        if (
-            decoded_url
-            and _USB_GENERIC_TOKEN_RE.search(decoded_url)
-            and (url_barrel := _USB_EXPLICIT_BARREL_RE.search(decoded_url)) is not None
+            decoded_url_no_neg
+            and (url_barrel := _USB_EXPLICIT_BARREL_RE.search(decoded_url_no_neg)) is not None
         ):
             return url_barrel.group(0)
     return None
@@ -3188,15 +3385,33 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
             url = (row.get("url") or "").strip()
             raw_qty = (row.get("qty") or "").strip()
 
-            if len(item) > _MAX_BOM_FIELD_CHARS or len(part_number) > _MAX_BOM_FIELD_CHARS:
+            if (
+                len(item) > _MAX_BOM_FIELD_CHARS
+                or len(part_number) > _MAX_BOM_FIELD_CHARS
+                or len(url) > _MAX_BOM_URL_CHARS
+            ):
                 _add_issue(
                     bom_issues,
                     "ERROR",
                     "FIELD_TOO_LONG",
                     row_loc,
                     (
-                        f"BOM row {row_id!r} exceeds maximum field length ({_MAX_BOM_FIELD_CHARS} chars; "
-                        f"item={len(item)}, part_number={len(part_number)})."
+                        f"BOM row {row_id!r} exceeds maximum field length "
+                        f"(item={len(item)}/{_MAX_BOM_FIELD_CHARS}, "
+                        f"part_number={len(part_number)}/{_MAX_BOM_FIELD_CHARS}, "
+                        f"url={len(url)}/{_MAX_BOM_URL_CHARS} chars)."
+                    ),
+                )
+                continue
+            if url and _has_excessive_url_encoding(url):
+                _add_issue(
+                    bom_issues,
+                    "ERROR",
+                    "EXCESSIVE_URL_ENCODING",
+                    row_loc,
+                    (
+                        f"BOM row {row_id!r} URL failed to stabilize after 8 percent-decoding passes; "
+                        "deeply nested percent-encoding is rejected fail-closed."
                     ),
                 )
                 continue
@@ -3234,18 +3449,17 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
 
             if _is_driver_board_row(item, part_number):
                 driver_boards += qty
+                drv_text = _normalize_unicode_text(f"{part_number} {item}".strip())
                 _check_forbidden_variants_on_row(
                     bom_issues,
-                    "",
+                    drv_text.upper(),
                     row_id,
                     category,
                     row_loc,
                     url=url,
                 )
                 norm_drv_url = _normalize_url_for_scan(url)
-                drv_pd_comb = _strip_negated_pd_triggers(
-                    _normalize_unicode_text(f"{part_number} {item}".strip())
-                )
+                drv_pd_comb = _strip_negated_pd_triggers(drv_text)
                 drv_pd_hit = _USB_PD_TRIGGER_HAZARD_RE.search(drv_pd_comb) or (
                     _USB_PD_TRIGGER_HAZARD_RE.search(_strip_negated_pd_triggers(norm_drv_url))
                     if norm_drv_url
@@ -3260,6 +3474,42 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                         (
                             f"Driver board row {row_id!r} contains active USB PD trigger/sink token "
                             f"{drv_pd_hit.group(0)!r}; SO-101 requires fixed 5 V DC supplies."
+                        ),
+                    )
+                bad_ws_skus = [
+                    sku
+                    for src in (drv_text, norm_drv_url)
+                    if src
+                    for sku in _WAVESHARE_SKU_RE.findall(src)
+                    if sku != "25514"
+                ]
+                if bad_ws_skus:
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "SKU_VARIANT_CONFLICT",
+                        row_loc,
+                        (
+                            f"Driver board row {row_id!r} references conflicting Waveshare "
+                            f"SKU WS-{bad_ws_skus[0]}; expected WS-25514."
+                        ),
+                    )
+                bad_drv_revs = [
+                    (m.group(1) or m.group(2)).upper()
+                    for src in (drv_text, norm_drv_url)
+                    if src
+                    for m in _DRIVER_BOARD_REV_RE.finditer(src)
+                    if (m.group(1) or m.group(2)).upper() != "A"
+                ]
+                if bad_drv_revs:
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "SKU_VARIANT_CONFLICT",
+                        row_loc,
+                        (
+                            f"Driver board row {row_id!r} references conflicting Bus Servo Adapter "
+                            f"revision ({bad_drv_revs[0]}); expected Bus Servo Adapter (A) / WS-25514."
                         ),
                     )
                 if norm_drv_url:
@@ -3291,20 +3541,6 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                             (
                                 f"Driver board row {row_id!r} URL specifies AC rating {drv_url_ac!r}; "
                                 "SO-101 requires 5 V DC."
-                            ),
-                        )
-                    bad_ws_skus = [
-                        sku for sku in _WAVESHARE_SKU_RE.findall(norm_drv_url) if sku != "25514"
-                    ]
-                    if bad_ws_skus:
-                        _add_issue(
-                            bom_issues,
-                            "ERROR",
-                            "SKU_VARIANT_CONFLICT",
-                            row_loc,
-                            (
-                                f"Driver board row {row_id!r} URL references conflicting Waveshare "
-                                f"SKU WS-{bad_ws_skus[0]}; expected WS-25514."
                             ),
                         )
                 if category != "electronics":
@@ -3464,8 +3700,14 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                             ),
                         )
             elif category == "power" or _is_psu_row(item, part_number):
-                is_passive_power_acc = (
-                    category == "power" and _is_passive_wiring_accessory(item, part_number)
+                norm_pwr_meta = _normalize_unicode_text(f"{part_number} {item}".strip())
+                is_passive_power_acc = category == "power" and (
+                    _is_passive_wiring_accessory(item, part_number)
+                    or (
+                        _PSU_CONTENT_RE.search(norm_pwr_meta) is None
+                        and _PSU_EXTRA_ADAPTER_RE.search(norm_pwr_meta) is None
+                        and any(excl in norm_pwr_meta.lower() for excl in _PSU_BARE_VOLT_EXCLUDE)
+                    )
                 )
                 if category != "power":
                     _add_issue(
@@ -3781,7 +4023,7 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                     other_volts = item_other_volts + url_other_volts
                     other_ac_output = item_other_ac if item_other_ac is not None else url_other_ac
                     other_pd_hazard = _find_psu_pd_trigger_hazard(
-                        item, part_number, url, norm_other_url
+                        item, part_number, url, norm_other_url, check_usbc_cable_noun=False
                     )
                     other_bad_volts = [
                         v

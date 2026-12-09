@@ -463,7 +463,7 @@ class Leg:
 
     @property
     def yaw(self) -> float:
-        return math.radians(self.mount_yaw_deg)
+        return _deg_to_rad(self.mount_yaw_deg)
 
     @property
     def max_reach(self) -> float:
@@ -1300,6 +1300,12 @@ def _leg_target_for_progress(
     return Vec3(n.x + along * ux, n.y + along * uy, n.z + rise)
 
 
+def _deg_to_rad(deg: float) -> float:
+    """Convert degrees to radians after exact modulo-360 reduction (sign-preserving on (-360, 360))."""
+    rem = math.fmod(deg, 360.0)
+    return math.radians(0.0 if rem == 0.0 else rem)
+
+
 def foot_targets(
     hexapod: Hexapod,
     gait: Gait,
@@ -1318,7 +1324,8 @@ def foot_targets(
     stride = _require_non_negative("stride_mm", stride_mm)
     lift = _require_non_negative("lift_mm", lift_mm)
     heading = _require_finite("heading_deg", heading_deg)
-    ux, uy = math.cos(math.radians(heading)), math.sin(math.radians(heading))
+    heading_rad = _deg_to_rad(heading)
+    ux, uy = math.cos(heading_rad), math.sin(heading_rad)
     out: dict[str, FootTarget] = {}
     for leg in hexapod.legs:
         contact, progress = leg_phase(gait, leg.name, phase)
@@ -1672,14 +1679,26 @@ def vertical_load_share(
     leg compliance. Raises ValueError if feet are collinear or if no non-negative
     static equilibrium exists (CoM outside the convex support polygon).
     """
+    if isinstance(
+        feet_xy, (str, bytes, bytearray, memoryview, range, Mapping, set, frozenset)
+    ) or not isinstance(feet_xy, Sequence):
+        raise TypeError(f"feet_xy must be a sequence of 2-D foot coordinates, got {_safe_repr(feet_xy)}")
     if len(feet_xy) < 3:
         raise ValueError("need at least three grounded feet")
     w = _require_positive("weight_n", weight_n)
+    if not _is_coord_pair(com_xy, exact_len=True):
+        raise TypeError(
+            f"com_xy must be a 2-element sequence of finite coordinates, got {_safe_repr(com_xy)}"
+        )
     cx = _require_finite("com_xy[0]", com_xy[0])
     cy = _require_finite("com_xy[1]", com_xy[1])
     xs: list[float] = []
     ys: list[float] = []
     for idx, p in enumerate(feet_xy):
+        if not _is_coord_pair(p, exact_len=True):
+            raise TypeError(
+                f"feet_xy[{idx}] must be a 2-element sequence of finite coordinates, got {_safe_repr(p)}"
+            )
         px = _require_finite(f"feet_xy[{idx}][0]", p[0])
         py = _require_finite(f"feet_xy[{idx}][1]", p[1])
         xs.append(px - cx)
@@ -2107,7 +2126,8 @@ def _foot_targets_left_limit(
     heading_deg: float,
 ) -> dict[str, FootTarget]:
     """Exact analytical zero-epsilon left-limit foot targets and contacts as phi -> event_phi^-."""
-    ux, uy = math.cos(math.radians(heading_deg)), math.sin(math.radians(heading_deg))
+    heading_rad = _deg_to_rad(heading_deg)
+    ux, uy = math.cos(heading_rad), math.sin(heading_rad)
     swing = gait.swing_fraction
     out: dict[str, FootTarget] = {}
     for leg in hexapod.legs:
@@ -2360,7 +2380,8 @@ def _refine_leg_cycle_extrema(
     heading_deg: float,
 ) -> list[tuple[float, Vec3]]:
     """Find exact continuous swing/stance extrema (rho, reach/tibia, coxa, femur) for one leg."""
-    ux, uy = math.cos(math.radians(heading_deg)), math.sin(math.radians(heading_deg))
+    heading_rad = _deg_to_rad(heading_deg)
+    ux, uy = math.cos(heading_rad), math.sin(heading_rad)
     extrema: list[tuple[float, Vec3]] = []
     lift_phi = float(gait.swing_start[leg.name])
     swing_frac = float(gait.swing_fraction)
@@ -2521,7 +2542,8 @@ def _refine_cycle_peak_torques(
     com: tuple[float, float],
 ) -> list[tuple[str, float, str, float]]:
     """Refine continuous femur/tibia peak static torques over each smooth stance interval."""
-    ux, uy = math.cos(math.radians(heading_deg)), math.sin(math.radians(heading_deg))
+    heading_rad = _deg_to_rad(heading_deg)
+    ux, uy = math.cos(heading_rad), math.sin(heading_rad)
     ev = list(event_phases) if event_phases else [Fraction(0)]
     intervals: list[tuple[Fraction, Fraction]] = []
     for idx in range(len(ev) - 1):
@@ -4102,7 +4124,8 @@ def render_svg(hexapod: Hexapod, report: GaitReport, required_margin_mm: float =
         if len(poly) >= 3:
             _el(plan, "polygon", points=points(poly), fill="none", stroke=_WORKSPACE_EDGE,
                 stroke_width=0.8, stroke_dasharray="4 3")
-    hx, hy = math.cos(math.radians(report.heading_deg)), math.sin(math.radians(report.heading_deg))
+    heading_rad = _deg_to_rad(report.heading_deg)
+    hx, hy = math.cos(heading_rad), math.sin(heading_rad)
     for leg in hexapod.legs:
         n = hexapod.neutral_foot(leg)
         a = (n.x + hx * report.stride_mm / 2.0, n.y + hy * report.stride_mm / 2.0)

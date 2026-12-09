@@ -3356,6 +3356,146 @@ def test_r22_remaining_doc_anchors_portfolio_matrix_and_r21_mutant_kills(tmp_pat
         rocky_md.write_text(orig_rocky, encoding="utf-8")
 
 
+def test_r23_unicode_confusables_url_bounds_so101_wiring_pct_eq_and_opus7_anchors(
+    tmp_path: Path,
+) -> None:
+    import os
+    import shutil
+
+    def _copy_writable(src: Path, dst: Path) -> Path:
+        shutil.copytree(
+            src,
+            dst,
+            ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"
+            ),
+            copy_function=shutil.copy,
+        )
+        for dirpath, dirnames, filenames in os.walk(dst):
+            dp = Path(dirpath)
+            dp.chmod(dp.stat().st_mode | 0o700)
+            for fname in filenames:
+                fp = dp / fname
+                fp.chmod(fp.stat().st_mode | 0o200)
+            for dname in dirnames:
+                sub = dp / dname
+                sub.chmod(sub.stat().st_mode | 0o700)
+        return dst
+
+    # CARBON-2: bom_schema.high_risk_labels canonicalizes fullwidth, Cyrillic, combining marks & dashes.
+    assert bs.high_risk_labels("Feetech \uff33\uff34\uff33\uff13\uff12\uff11\uff15 Servo") == ("STS3215",)
+    assert bs.high_risk_labels("Feetech \u0405\u0422\u04053215 Servo") == ("STS3215",)
+    assert bs.high_risk_labels("Feetech S\u0300TS3215 Servo") == ("STS3215",)
+    assert bs.high_risk_labels("Damiao DM\u30fcH6215 Motor") == ("DM-H6215",)
+
+    # CARBON-4: bom_schema.parse_bom rejects >2048-char URLs and >8-pass percent-encoded URLs.
+    long_bom = tmp_path / "long_url_bom.csv"
+    long_bom.write_text(
+        bom_text(make_row(url="https://example.com/" + "a" * 2100)), encoding="utf-8"
+    )
+    _, long_issues = bs.parse_bom(long_bom, tmp_path, "demo")
+    assert any("exceeds maximum" in i.message for i in long_issues), long_issues
+
+    enc = "12V-C047"
+    for _ in range(9):
+        enc = enc.replace("%", "%25") if "%" in enc else "".join(f"%{ord(c):02X}" for c in enc)
+    enc_bom = tmp_path / "enc_url_bom.csv"
+    enc_bom.write_text(
+        bom_text(make_row(url=f"https://example.com/{enc}")), encoding="utf-8"
+    )
+    _, enc_issues = bs.parse_bom(enc_bom, tmp_path, "demo")
+    assert any("excessive nested percent-encoding" in i.message for i in enc_issues), enc_issues
+
+    clone = _copy_writable(ROOT, tmp_path / "r23_clone")
+
+    # NEON-5: Layer-2 pct_of_eq_re reconciles its $ operands against allowed_for_doc.
+    rocky_md = clone / "builds/rocky-desk/ROCKY-BUILD.md"
+    orig_rocky = rocky_md.read_text(encoding="utf-8")
+    try:
+        rocky_md.write_text(
+            orig_rocky + "\n- Unreconciled self-consistent equation: 50% of $1,000.00 = $500.00\n",
+            encoding="utf-8",
+        )
+        rep_eq = vr.validate(clone, strict=True)
+        assert not rep_eq.ok and any(
+            i.check == "sync"
+            and i.path == "builds/rocky-desk/ROCKY-BUILD.md"
+            and "unreconciled cost figure" in i.message
+            for i in rep_eq.errors
+        ), rep_eq.errors
+    finally:
+        rocky_md.write_text(orig_rocky, encoding="utf-8")
+
+    # OPUS-7: PCBWay quotes (portfolio:93, :116, ROADMAP:58) and SM-06 AliExpress ref (STRINGMAN-BUILD:47).
+    for rel_file, line_no, old_tok, new_tok in (
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 93, "(**`$618`**)", "(**`$619`**)"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 93, "(**`$730`**)", "(**`$731`**)"),
+        (
+            "study/TOTAL_KINEMATICS_PORTFOLIO.md",
+            93,
+            "**up to `$200` in account credit**",
+            "**up to `$250` in account credit**",
+        ),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 93, "`$200` credit cap", "`$250` credit cap"),
+        ("study/TOTAL_KINEMATICS_PORTFOLIO.md", 116, "`$618` CNC", "`$619` CNC"),
+        ("ROADMAP.md", 58, "($618 quote)", "($619 quote)"),
+        ("builds/stringman/STRINGMAN-BUILD.md", 47, "vs $21.55 AliExpress", "vs $21.65 AliExpress"),
+    ):
+        target = clone / rel_file
+        orig = target.read_text(encoding="utf-8")
+        lines = orig.splitlines(keepends=True)
+        assert old_tok in lines[line_no - 1], (rel_file, line_no, lines[line_no - 1])
+        lines[line_no - 1] = lines[line_no - 1].replace(old_tok, new_tok, 1)
+        try:
+            target.write_text("".join(lines), encoding="utf-8")
+            rep = vr.validate(clone, strict=True)
+            assert not rep.ok, (rel_file, line_no, old_tok, new_tok)
+            assert any(
+                i.check == "sync" and i.path == rel_file and i.line == line_no
+                for i in rep.errors
+            ), (rel_file, line_no, rep.errors)
+        finally:
+            target.write_text(orig, encoding="utf-8")
+
+    # Coordinated drift of $618 -> $619 across all 3 PCBWay locations without updating $1,348 sum fails at :93.
+    pf_p = clone / "study/TOTAL_KINEMATICS_PORTFOLIO.md"
+    rm_p = clone / "ROADMAP.md"
+    orig_pf, orig_rm = pf_p.read_text(encoding="utf-8"), rm_p.read_text(encoding="utf-8")
+    try:
+        pf_p.write_text(orig_pf.replace("$618", "$619"), encoding="utf-8")
+        rm_p.write_text(orig_rm.replace("$618", "$619"), encoding="utf-8")
+        rep_sum = vr.validate(clone, strict=True)
+        assert not rep_sum.ok and any(
+            i.check == "sync"
+            and i.path == "study/TOTAL_KINEMATICS_PORTFOLIO.md"
+            and i.line == 93
+            and "do not sum" in i.message
+            for i in rep_sum.errors
+        ), rep_sum.errors
+    finally:
+        pf_p.write_text(orig_pf, encoding="utf-8")
+        rm_p.write_text(orig_rm, encoding="utf-8")
+
+    # CARBON-2 #3: validate_repo.validate(..., strict=True) enforces verify_servos on builds/so-101/bom.csv.
+    so101_bom = clone / "builds/so-101/bom.csv"
+    orig_so101 = so101_bom.read_text(encoding="utf-8")
+    for old_s, new_s in (
+        (",STS3215-C001,", ",STS3215-\u0421047,"),
+        (",WS-25514,", ",WS-25515,"),
+        (',"5V 5A DC Power Supply', ',"12\u0300V 5V 5A DC Power Supply'),
+    ):
+        assert old_s in orig_so101
+        try:
+            so101_bom.write_text(orig_so101.replace(old_s, new_s, 1), encoding="utf-8")
+            rep_so = vr.validate(clone, strict=True)
+            assert not rep_so.ok and any(
+                i.check == "trap" and i.path == "builds/so-101/bom.csv"
+                for i in rep_so.errors
+            ), (new_s, rep_so.errors)
+        finally:
+            so101_bom.write_text(orig_so101, encoding="utf-8")
+
+
 
 
 

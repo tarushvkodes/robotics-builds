@@ -3554,6 +3554,7 @@ def test_r14_tight_vx_multiport_usb_compat_bundles_glued_c013_and_psu_edges(
         rows = [list(r) for r in base_rows]
         rows[4][2] = ok_item
         rows[4][3] = pn
+        rows[4][8] = "https://example.com/psu-5v-5a"
         rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r14_usb_ok_{idx}.csv", rows))
         assert rep.ok, (ok_item, rep.issues)
 
@@ -3788,6 +3789,7 @@ def test_r15_glued_12v_port_topology_asins_compat_bundles_and_uniform_forbidden_
         rows = [list(r) for r in base_rows]
         rows[4][2] = ok_psu
         rows[4][3] = "PSU-OK"
+        rows[4][8] = "https://example.com/psu-5v-5a"
         rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r15_psu_ok_{idx}.csv", rows))
         assert rep.ok, (ok_psu, rep.issues)
 
@@ -5283,6 +5285,9 @@ def test_r20_inverted_usbc_guard_front_end_normalizer_sku_and_structural_ac(
         )
     ):
         rows = [list(r) for r in base_rows]
+        if row_idx == 4 and "usb" in ok_proto_url:
+            rows[4][2] = "5V 5A DC Power Supply"
+            rows[4][3] = "PSU-5V-5A"
         rows[row_idx][8] = ok_proto_url
         rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r20_proto_ok_{idx}.csv", rows))
         assert rep.ok, (row_idx, ok_proto_url, rep.issues)
@@ -6015,6 +6020,416 @@ def test_r22_unicode_cf_schemeless_url_prefixes_pd_sink_ac_and_mutant_kills(
         rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r22_ac_bad_{idx}.csv", rows))
         assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
             bad_ac,
+            rep.issues,
+        )
+
+
+def test_r23_prefix_clause_negation_unicode_lists_crossfield_driver_url_and_mutants(
+    tmp_path: Path,
+) -> None:
+    base_rows = _load_repo_bom_rows()
+
+    def _run_row(tag: str, idx: int, **updates: str) -> vs.ValidationReport:
+        col_map = {"cat": 1, "item": 2, "pn": 3, "url": 8, "trap": 12}
+        rows = [list(r) for r in base_rows]
+        for key, val in updates.items():
+            rows[idx][col_map[key]] = val
+        return vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r23_{tag}.csv", rows))
+
+    # 1. NEON-1 & VS25: generic prefix splitting NEVER synthesizes English negations/qualifiers.
+    for idx, (col, val) in enumerate(
+        (
+            ("pn", "STS3215-C001-NO12-0V"),
+            ("pn", "STS3215-C001-NO12_0V"),
+            ("pn", "STS3215-C001-NOT12-0V"),
+            ("pn", "STS3215-C001-NON12-0V"),
+            ("url", "https://example.com/sts3215-c001-no12-0v"),
+        )
+    ):
+        rep = _run_row(f"act_pfx_{idx}", 0, **{col: val})
+        assert not rep.ok and "FORBIDDEN_12V_C047" in {i.code for i in rep.issues}, (val, rep.issues)
+
+    for idx, (col, val) in enumerate(
+        (
+            ("pn", "PSU-5V-NO12-0V"),
+            ("pn", "PSU-5V-NOT12_0V"),
+            ("pn", "PSU-5V-NO5-12V"),
+            ("url", "https://example.com/psu-5v-5a-no12-0v"),
+        )
+    ):
+        rep = _run_row(f"psu_vpfx_{idx}", 4, **{col: val})
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (val, rep.issues)
+
+    for idx, tok in enumerate(("NO2-0A", "PEAK2-0A", "FUSE2-0A")):
+        rep = _run_row(f"psu_apfx_{idx}", 4, pn=f"PSU-5V-{tok}")
+        assert not rep.ok and "INSUFFICIENT_PSU_CURRENT" in {i.code for i in rep.issues}, (
+            tok,
+            rep.issues,
+        )
+
+    # VS25 kill: benign glued voltage prefixes ("OUT5_2V", "DC5_1V") + spaced "(NOT 12-0V)" PASS.
+    for idx, ok_item in enumerate(
+        (
+            "OUT5_2V 5A DC Power Supply",
+            "DC5_1V 5A DC Power Supply",
+            "5V 5A DC Power Supply (NOT 12-0V)",
+        )
+    ):
+        rep = _run_row(f"vs25_ok_{idx}", 4, item=ok_item, pn="PSU-5V-5A-5521", trap="")
+        assert rep.ok, (ok_item, rep.issues)
+
+    # 2. OPUS-1 & CARBON-1: clause-aware PD-trigger negation & negated-DC AC handling.
+    for idx, bad_trig in enumerate(
+        (
+            "5V 5A DC Power Supply (useless without a PD trigger board)",
+            "5V 5A DC Power Supply; do not use without trigger",
+            "5V 5A DC Power Supply (will not output 5V w/o a PD trigger)",
+            "5V 5A DC Power Supply (cannot power servos without a QC trigger module)",
+            "5V 5A DC Power Supply (no PD trigger? servos will not move)",
+            "5V 5A DC Power Supply (only works with no decoy removed)",
+        )
+    ):
+        rep = _run_row(f"trig_req_{idx}", 4, item=bad_trig, pn="PSU-5V-5A-5521", trap="")
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            bad_trig,
+            rep.issues,
+        )
+
+    rep_trig_url = _run_row(
+        "trig_req_url",
+        4,
+        url="https://www.amazon.com/s?k=5V+5A+DC+power+supply+useless+without+pd+trigger+board",
+    )
+    assert not rep_trig_url.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep_trig_url.issues}
+
+    for idx, bad_ac in enumerate(
+        (
+            "5V 5A AC Power Supply, not a DC supply",
+            "5V 5A AC Adapter (not DC output)",
+            "5V 5A AC Adapter (no DC output)",
+        )
+    ):
+        rep = _run_row(f"neg_dc_ac_{idx}", 4, item=bad_ac, pn="PSU-5V-5A-5521", trap="")
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            bad_ac,
+            rep.issues,
+        )
+
+    for idx, (it, u) in enumerate(
+        (
+            ("5V 5A DC Power Supply (no-trigger design)", base_rows[4][8]),
+            (
+                "5V 5A DC Power Supply (5.5x2.1mm center-positive barrel, no USB-C PD trigger)",
+                "https://www.amazon.com/dp/B07XJ8C8F5",
+            ),
+            (
+                "5V 5A DC Power Supply (5.5x2.1mm barrel)",
+                "https://example.com/5V-5A-DC-PSU-no-USB-C-PD-trigger-5521",
+            ),
+        )
+    ):
+        rep = _run_row(f"ok_disc_{idx}", 4, item=it, pn="PSU-5V-5A-5521", url=u, trap="")
+        assert rep.ok, (it, u, rep.issues)
+
+    # 3. NEON-2 & CARBON-1: cross-field USB/USB-C + barrel monotonicity, PD/PPS sinks & passive cords.
+    for idx, (it, pn, u) in enumerate(
+        (
+            (
+                "5V 5A DC Power Supply (5.5x2.1mm barrel)",
+                "PSU-5V-5A-5521",
+                "https://shop.example/usb-c-5v-5a-power-supply",
+            ),
+            (
+                "USB-C 5V 5A DC Power Supply",
+                "PSU-5V-5A",
+                "https://shop.example/dc-5521-5v-5a-supply",
+            ),
+            (
+                "USB 5V 5A DC Power Supply",
+                "PSU-5V-5A",
+                "https://shop.example/dc-5521-5v-5a-supply",
+            ),
+            (
+                "5V 5A USB-C Power Supply",
+                "PSU-5V-5A",
+                "https://www.amazon.com/USB-to-5.5x2.1mm-5V-5A-Power/dp/B000000001",
+            ),
+            (
+                "5V 5A DC Power Supply (5.5x2.1mm barrel)",
+                "PSU-5V-5A-5521",
+                "https://www.amazon.com/USB-C-5V-5A-Adapter/dp/B07XJ8C8F5",
+            ),
+            (
+                "Type-C 5V 5A DC Power Supply",
+                "PSU-5V-5A",
+                "https://shop.example/dc-5521-5v-5a-supply",
+            ),
+            (
+                "5V 5A Power Delivery Sink Module",
+                "MOD-5V-5A",
+                "https://example.com/mod-5v-5a",
+            ),
+            (
+                "5V 5A PPS Sink Module",
+                "MOD-5V-5A",
+                "https://example.com/mod-5v-5a",
+            ),
+        )
+    ):
+        rep = _run_row(f"cross_pd_{idx}", 4, item=it, pn=pn, url=u, trap="")
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            it,
+            u,
+            rep.issues,
+        )
+
+    for idx, (it, pn) in enumerate(
+        (
+            ("USB 5V 5A Power Cable", "CBL-5V-5A"),
+            ("5V 5A DC Power Cord (5.5x2.1mm)", "CORD-5V-5A"),
+            ("5V 5A 5.5x2.1mm Barrel Cable", "CBL-5521-5V-5A"),
+            ("5V 5A Power Lead", "LEAD-5V-5A"),
+            ("5V 5A Barrel Cord", "CORD-5521"),
+        )
+    ):
+        rep = _run_row(
+            f"passive_cord_{idx}", 4, item=it, pn=pn, url="https://example.com/cord", trap=""
+        )
+        assert not rep.ok and "MISSING_POWER_SUPPLY" in {i.code for i in rep.issues}, (
+            it,
+            rep.issues,
+        )
+
+    # 4. OPUS-2, CARBON-2 & NEON-6: combining marks, 10 dashes, fraction slashes, Cyrillic/Greek confusables.
+    for cp in (0x30FC, 0x2796, 0x02D7, 0x2043, 0x2E3A, 0x2500, 0x2E3B, 0x23AF, 0x058A, 0x1806):
+        rep = _run_row(
+            f"dash_{cp:04x}", 4, item=f"12{chr(cp)}5V 5A DC Power Supply", pn="PSU-5V-5A-5521", trap=""
+        )
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            hex(cp),
+            rep.issues,
+        )
+
+    for idx, mark in enumerate(("\u0300", "\u034f", "\ufe0f")):
+        rep = _run_row(
+            f"mn_12v_{idx}",
+            4,
+            item=f"5V / 12{mark}V 5A DC Power Supply (5.5x2.1mm)",
+            pn="PSU-5V-5A-5521",
+            trap="",
+        )
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            repr(mark),
+            rep.issues,
+        )
+
+    # Precomposed accented Greek Alpha-with-tonos (U+0386 -> NFKD U+0391 + U+0301 -> 'A') caught post-NFKD.
+    assert vs._normalize_unicode_text("5V 2\u0386") == "5V 2A"
+    rep_tonos = _run_row(
+        "tonos_2a",
+        4,
+        item="5V 5A / 2\u0386 DC Power Supply (5.5x2.1mm)",
+        pn="PSU-5V-5A-5521",
+        trap="",
+    )
+    assert not rep_tonos.ok and "INSUFFICIENT_PSU_CURRENT" in {i.code for i in rep_tonos.issues}, (
+        rep_tonos.issues
+    )
+
+    for idx, updates in enumerate(
+        (
+            {"pn": "STS3215-C\u0300047"},
+            {"pn": "STS3215-\u0421047"},
+            {"item": "Feetech STS3215-\u0421047 Smart Bus Servo (7.4V, 1/345, Follower J1-J6)"},
+            {"item": "Feetech STS3215-\u03f9047 Smart Bus Servo (7.4V, 1/345, Follower J1-J6)"},
+            {"url": "https://www.seeedstudio.com/STS3215-C%CC%80047.html"},
+            {"url": "https://www.seeedstudio.com/STS3215-%D0%A1047.html"},
+        )
+    ):
+        rep = _run_row(f"conf_c047_{idx}", 0, **updates)
+        assert not rep.ok and "FORBIDDEN_12V_C047" in {i.code for i in rep.issues}, (
+            updates,
+            rep.issues,
+        )
+
+    for idx, bad_ratio in enumerate(("1\u2044147", "1\u2215147", "147\u22361")):
+        rep = _run_row(
+            f"conf_ratio_{idx}",
+            0,
+            item=f"Feetech STS3215-C001 Smart Bus Servo (7.4V, {bad_ratio}, Follower J1-J6)",
+        )
+        assert not rep.ok and "GEAR_RATIO_MISMATCH" in {i.code for i in rep.issues}, (
+            bad_ratio,
+            rep.issues,
+        )
+
+    rows_comb_wir = [list(r) for r in base_rows] + [
+        [
+            "SO101-WIR-02",
+            "wiring",
+            "USB\u0300-C Cable (charge only, no data)",
+            "CBL-1",
+            "1",
+            "5.00",
+            "5.00",
+            "Shop",
+            "https://example.com/cbl",
+            "3",
+            "not_ordered",
+            "",
+            "",
+        ]
+    ]
+    rep_comb_wir = vs.validate_bom_csv(_write_bom_csv(tmp_path / "r23_comb_wir.csv", rows_comb_wir))
+    assert not rep_comb_wir.ok and "NON_DATA_USB_CABLE" in {i.code for i in rep_comb_wir.issues}
+
+    # 5. OPUS-3: single-unit voltage & amp lists ("12 to 5V", "Selectable 12 or 5V", "12, 5V", "12..5V", "12 and 5V").
+    for idx, v_list in enumerate(
+        (
+            "12 to 5V 5A DC Power Supply",
+            "Selectable 12 or 5V 5A DC Power Supply",
+            "12 or 5V 5A DC Power Supply",
+            "12, 5V 5A DC Power Supply",
+            "12..5V 5A DC Power Supply",
+            "12 and 5V 5A DC Power Supply",
+        )
+    ):
+        rep = _run_row(f"vlist_{idx}", 4, item=v_list, pn="PSU-5V-5A-5521", trap="")
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            v_list,
+            rep.issues,
+        )
+
+    for idx, a_list in enumerate(
+        (
+            "5V 1 or 5A DC Power Supply",
+            "5V 2, 5A DC Power Supply",
+            "5V 1..5A DC Power Supply",
+            "5V 2 and 5A DC Power Supply",
+        )
+    ):
+        rep = _run_row(f"alist_{idx}", 4, item=a_list, pn="PSU-5V-5521", trap="")
+        assert not rep.ok and "INSUFFICIENT_PSU_CURRENT" in {i.code for i in rep.issues}, (
+            a_list,
+            rep.issues,
+        )
+
+    rep_eu_ok = _run_row("eu_comma_ok", 4, item="5,0V 5,000mA DC Power Supply", pn="PSU-5V-5521", trap="")
+    assert rep_eu_ok.ok, rep_eu_ok.issues
+
+    # 6. OPUS-4: benign USB-C accessories pass; real non-wiring USB-C cables fail.
+    for tag, r_idx, it in (
+        ("usbc_cam", 9, "1080p USB-C UVC Webcam (30 fps, 2 m cable)"),
+        ("usbc_tester", 7, "USB-C Cable Tester"),
+        ("usbc_clips", 6, "USB-C cable management clips (10-pack)"),
+    ):
+        rep = _run_row(tag, r_idx, item=it)
+        assert rep.ok, (tag, it, rep.issues)
+
+    rep_hrd_cbl = _run_row("hrd_charge_cbl", 6, item="USB-C charge-only cable")
+    assert not rep_hrd_cbl.ok and "NON_DATA_USB_CABLE" in {i.code for i in rep_hrd_cbl.issues}
+
+    # 7. CARBON-3: driver-board WS-xxxxx SKU & Bus Servo Adapter (B) checks in item, PN, and URL.
+    for idx, updates in enumerate(
+        (
+            {"item": "Waveshare Bus Servo Adapter (B)", "pn": "WS-25515"},
+            {"item": "Waveshare Serial Bus Servo Driver Board", "pn": "WS-19767"},
+            {"item": "Waveshare Bus Servo Adapter (B)", "pn": "WS-25514"},
+            {"url": "https://www.waveshare.com/bus-servo-adapter-b.htm"},
+        )
+    ):
+        rep = _run_row(f"drv_sku_{idx}", 3, **updates)
+        assert not rep.ok and "SKU_VARIANT_CONFLICT" in {i.code for i in rep.issues}, (
+            updates,
+            rep.issues,
+        )
+
+    # 8. CARBON-4: URL length bound & >8-pass percent-encoded URL fail-closed.
+    rep_long_url = _run_row("long_url", 4, url="https://example.com/" + "a" * 3000)
+    assert not rep_long_url.ok and "FIELD_TOO_LONG" in {i.code for i in rep_long_url.issues}
+
+    enc = "12V-C047"
+    for _ in range(9):
+        enc = enc.replace("%", "%25") if "%" in enc else "".join(f"%{ord(c):02X}" for c in enc)
+    rep_9pass = _run_row("9pass_url", 0, url=f"https://www.seeedstudio.com/{enc}")
+    assert not rep_9pass.ok and "EXCESSIVE_URL_ENCODING" in {i.code for i in rep_9pass.issues}
+
+    # 9. OPUS-5 R22 survivor kills: VS12, VS14, VS15, VS17, VS21, VS23.
+    # VS12: schemeless tracking URLs strip ref_/tag cleanly.
+    rep_vs12_wir = _run_row("vs12_wir", 5, url="www.amazon.com/dp/B0ABCDEFGH?ref_=ac_md_1&th=1")
+    assert rep_vs12_wir.ok, rep_vs12_wir.issues
+    rep_vs12_psu = _run_row("vs12_psu", 4, url="www.amazon.com/dp/B0ABCDEFGH?tag=12v-20")
+    assert rep_vs12_psu.ok, rep_vs12_psu.issues
+
+    # VS14: every PD-sink IC family in _USB_PD_TRIGGER_HAZARD_PATTERN fails closed.
+    for ic in (
+        "zy12pdn",
+        "ch221k",
+        "ch224k",
+        "husb238",
+        "ip2721",
+        "stusb4500",
+        "fusb302",
+        "ap33772",
+        "cypd3177",
+        "tps65987",
+        "tps25750",
+        "wt6615",
+        "ldr6015",
+        "sw2303",
+        "sc2021",
+    ):
+        rep_ic = _run_row(f"vs14_{ic}", 6, item=f"Table C-Clamps with {ic.upper()}")
+        assert not rep_ic.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep_ic.issues}, (
+            ic,
+            rep_ic.issues,
+        )
+
+    # VS15: driver-board row PD trigger/sink tokens fail closed in item, PN, and URL.
+    for idx, updates in enumerate(
+        (
+            {"pn": "WS-25514 ZY12PDN"},
+            {"item": base_rows[3][2] + " + CH224K sink"},
+            {"url": "https://example.com/bus-servo-driver-pd-trigger"},
+        )
+    ):
+        rep = _run_row(f"vs15_{idx}", 3, **updates)
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            updates,
+            rep.issues,
+        )
+
+    # VS17: fullwidth C001 in item+pn normalizes cleanly to C001 -> OK.
+    rep_vs17 = _run_row(
+        "vs17_fw",
+        0,
+        item="Feetech STS3215-\uff23\uff10\uff10\uff11 Smart Bus Servo (7.4V, 1/345, Follower J1-J6 + Leader J2)",
+        pn="STS3215-\uff23\uff10\uff10\uff11",
+    )
+    assert rep_vs17.ok, rep_vs17.issues
+
+    # VS21: AC mains frequency with explicit DC output (50/60Hz, 50Hz, 60 Hz) passes.
+    for idx, ok_ac_freq in enumerate(
+        (
+            "5V 5A DC Power Supply (AC 50/60Hz)",
+            "5V 5A DC Output Adapter AC 50Hz",
+            "5V DC 5A PSU (AC 60 Hz)",
+        )
+    ):
+        rep = _run_row(f"vs21_{idx}", 4, item=ok_ac_freq, pn="PSU-5V-5A-5521", trap="")
+        assert rep.ok, (ok_ac_freq, rep.issues)
+
+    # VS23: QC / Fast Charge sink/adapter phrases fail closed across categories.
+    for idx, (r_idx, it) in enumerate(
+        (
+            (6, "QC Sink Module"),
+            (6, "Fast Charge Sink Board"),
+            (4, "5V 5A DC Power Supply (QC adapter)"),
+        )
+    ):
+        rep = _run_row(f"vs23_{idx}", r_idx, item=it, trap="")
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            it,
             rep.issues,
         )
 

@@ -329,7 +329,7 @@ class RoomSpec:
                     "ceiling_fan_blade_z_m must be above the floor and at or below the ceiling"
                 )
             object.__setattr__(self, "ceiling_fan_blade_z_m", blade_f)
-        if self.anchor_z_m - self.gripper_rod_m < MIN_WORKSPACE_HEIGHT_M:
+        if self.anchor_z_m - self.gripper_rod_m < MIN_WORKSPACE_HEIGHT_M - 1e-9:
             raise ValueError(
                 f"anchor height {self.anchor_z_m:.2f} m leaves less than "
                 f"{MIN_WORKSPACE_HEIGHT_M:g} m clearance above the "
@@ -608,9 +608,32 @@ def nullspace_vector(columns: Sequence[Sequence[float]]) -> Quad:
     return (raw[0] / scale, raw[1] / scale, raw[2] / scale, raw[3] / scale)
 
 
+def _check_gram_conditioning(gram: Sequence[Sequence[float]]) -> None:
+    """Reject ill-conditioned 3 x 3 symmetric PSD Gram matrices via diagonal-pivoted LDL^T."""
+    a = [[float(gram[r][c]) for c in range(3)] for r in range(3)]
+    max_diag = max(a[0][0], a[1][1], a[2][2])
+    if not math.isfinite(max_diag) or max_diag <= 0.0:
+        raise ValueError("singular 3 x 3 system: line directions do not span 3-D")
+    piv_tol = MIN_GRAM_PIVOT_REL * max_diag
+    for k in range(3):
+        pivot = max(range(k, 3), key=lambda r: a[r][r])
+        if pivot != k:
+            a[k], a[pivot] = a[pivot], a[k]
+            for r in range(3):
+                a[r][k], a[r][pivot] = a[r][pivot], a[r][k]
+        diag = a[k][k]
+        if not math.isfinite(diag) or diag <= piv_tol:
+            raise ValueError("singular 3 x 3 system: line directions do not span 3-D")
+        for r in range(k + 1, 3):
+            factor = a[r][k] / diag
+            for c in range(k + 1, 3):
+                a[r][c] -= factor * a[k][c]
+
+
 def min_norm_solution(columns: Sequence[Sequence[float]], rhs: Sequence[float]) -> Quad:
-    """T_p = A^T (A A^T)^-1 rhs with one step of iterative refinement."""
+    """T_p = A^T (A A^T)^-1 rhs with symmetric Gram conditioning and one step of iterative refinement."""
     gram = [[sum(c[r] * c[k] for c in columns) for k in range(3)] for r in range(3)]
+    _check_gram_conditioning(gram)
     y = _solve3(gram, rhs)
     t = [_dot(c, y) for c in columns]
     correction = _solve3(gram, _sub(rhs, columns_times(columns, t)))
@@ -624,6 +647,12 @@ def alpha_interval(
     tension_limit_n: float = math.inf,
 ) -> tuple[float, float]:
     """Exact [alpha_lo, alpha_hi] with min <= T_p + alpha * n <= limit. Empty when lo > hi."""
+    tol = 1e-11 * max(
+        1.0,
+        abs(min_tension_n),
+        abs(tension_limit_n) if math.isfinite(tension_limit_n) else 0.0,
+        max((abs(t) for t in particular), default=0.0),
+    )
     lo, hi = -math.inf, math.inf
     for t, n in zip(particular, nullspace):
         if n > 0.0:
@@ -632,7 +661,7 @@ def alpha_interval(
         elif n < 0.0:
             hi = min(hi, (min_tension_n - t) / n)
             lo = max(lo, (tension_limit_n - t) / n)
-        elif not min_tension_n <= t <= tension_limit_n:
+        elif not (min_tension_n - tol <= t <= tension_limit_n + tol):
             return (math.inf, -math.inf)
     return (lo, hi)
 
@@ -732,31 +761,35 @@ def solve_statics(
     alpha_lo, alpha_hi = alpha_interval(tp, n, min_t_f, limit_t_f)
     status: str | None = None
     alpha_star = 0.0
-    if taut_lo <= taut_hi + PULL_INTERVAL_TOL:
+    scale_ref = max(1.0, limit_t_f, weight_f)
+    interval_tol = max(PULL_INTERVAL_TOL, 1e-11 * scale_ref)
+    limit_tol = max(1e-9, 1e-11 * scale_ref)
+    if taut_lo <= taut_hi + interval_tol:
         if taut_lo > taut_hi:
             alpha_taut = 0.5 * (taut_lo + taut_hi)
         else:
             alpha_taut = minimax_alpha(tp, n, taut_lo, taut_hi)
         peak_taut = max(tp[i] + alpha_taut * n[i] for i in range(4))
-        if alpha_lo <= alpha_hi + PULL_INTERVAL_TOL and peak_taut <= limit_t_f + 1e-9:
+        if alpha_lo <= alpha_hi + interval_tol and peak_taut <= limit_t_f + limit_tol:
             alpha_star = alpha_taut
             status = STATUS_OK
     if status is None:
         pull_lo, pull_hi = alpha_interval(tp, n, 0.0)
-        if pull_lo <= pull_hi + PULL_INTERVAL_TOL:
+        if pull_lo <= pull_hi + interval_tol:
             if pull_lo > pull_hi:
                 alpha_star = 0.5 * (pull_lo + pull_hi)
             else:
                 alpha_star = minimax_alpha(tp, n, pull_lo, pull_hi)
             raw_t = [tp[i] + alpha_star * n[i] for i in range(4)]
             peak_pull = max(raw_t)
-            status = STATUS_OVER_LIMIT if peak_pull > limit_t_f + 1e-9 else STATUS_SLACK
+            status = STATUS_OVER_LIMIT if peak_pull > limit_t_f + limit_tol else STATUS_SLACK
         else:
             alpha_star = minimax_alpha(tp, n)
             status = STATUS_UNREACHABLE
     raw_tensions = tuple(tp[i] + alpha_star * n[i] for i in range(4))
+    zero_clamp_tol = 1e-11 * max(1.0, weight_f)
     tensions: Quad = tuple(
-        0.0 if -1e-11 <= t < 0.0 else t for t in raw_tensions
+        0.0 if -zero_clamp_tol <= t < 0.0 else t for t in raw_tensions
     )  # type: ignore[assignment]
     residual = _norm(_sub(columns_times(columns, tensions), wrench))
     res_tol = max(RESIDUAL_TOLERANCE_N, 1e-11 * weight_f)
@@ -814,6 +847,7 @@ def max_supported_weight_n(
         constraints.append((t, v, limit_t_f))
         constraints.append((-t, -v, -min_t_f))
     best: float | None = None
+    best_alpha = 0.0
     for i, (a1, b1, c1) in enumerate(constraints):
         for a2, b2, c2 in constraints[i + 1 :]:
             det = a1 * b2 - a2 * b1
@@ -821,13 +855,29 @@ def max_supported_weight_n(
                 continue
             weight = (c1 * b2 - c2 * b1) / det
             alpha = (a1 * c2 - a2 * c1) / det
-            if not (math.isfinite(weight) and math.isfinite(alpha)):
-                continue
             feasible = all(
-                a * weight + b * alpha <= c + 1e-9 * max(1.0, abs(c)) for a, b, c in constraints
+                a * weight + b * alpha <= c + max(1e-9, 1e-11 * abs(c)) for a, b, c in constraints
             )
             if feasible and (best is None or weight > best):
                 best = weight
+                best_alpha = alpha
+    check_w = best if (best is not None and best > 0.0) else 1.0
+    check_t = (
+        tuple(best * t + best_alpha * v for t, v in zip(unit, n))
+        if (best is not None and best > 0.0)
+        else unit
+    )
+    residual = _norm(_sub(columns_times(columns, check_t), (0.0, 0.0, check_w)))
+    res_tol = max(RESIDUAL_TOLERANCE_N, 1e-11 * check_w)
+    if (
+        not all(math.isfinite(t) for t in check_t)
+        or not math.isfinite(residual)
+        or residual > res_tol
+    ):
+        raise ValueError(
+            f"ill-conditioned statics geometry: force residual {residual:.3e} N exceeds "
+            f"tolerance {res_tol:.3e} N"
+        )
     return best
 
 
@@ -1002,9 +1052,8 @@ def hub_levels(spec: RoomSpec, count: int) -> tuple[float, ...]:
         raise TypeError(f"spec must be a RoomSpec instance, got {_safe_repr(spec)}")
     n = _require_int_in_range("count", count, 1, MAX_GRID_COUNT)
     lo, hi = spec.floor_reach_z_m, spec.anchor_z_m
-    hi_cap = math.nextafter(hi, -math.inf)
     step = (hi - lo) / n
-    return tuple(min(lo + k * step, hi_cap) for k in range(n))
+    return tuple(lo + k * step for k in range(n))
 
 
 def _sample(spec: RoomSpec, x: float, y: float, z: float) -> Sample:
@@ -1033,8 +1082,7 @@ def evaluate_section(spec: RoomSpec, nx: int = 24, nz: int = 24) -> Section:
     nx = _require_grid_count("nx", nx)
     nz = _require_grid_count("nz", nz)
     lo, hi = spec.floor_reach_z_m, spec.anchor_z_m
-    hi_cap = math.nextafter(hi, -math.inf)
-    zs = tuple(min(lo + (k + 0.5) * (hi - lo) / nz, hi_cap) for k in range(nz))
+    zs = tuple(lo + (k + 0.5) * (hi - lo) / nz for k in range(nz))
     y = spec.width_m / 2.0
     samples = tuple(_sample(spec, x, y, z) for z in zs for x in cell_centers(spec.length_m, nx))
     return Section(nx, nz, lo, hi, samples)

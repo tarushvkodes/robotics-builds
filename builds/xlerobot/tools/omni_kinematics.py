@@ -303,7 +303,9 @@ class SaturationResult:
     def __post_init__(self) -> None:
         for field_name in ("wheel_rad_s", "raw_wheel_rad_s"):
             raw_seq = getattr(self, field_name)
-            if isinstance(raw_seq, (str, bytes)) or not isinstance(raw_seq, Sequence):
+            if isinstance(raw_seq, (str, bytes, bytearray, memoryview)) or not isinstance(
+                raw_seq, Sequence
+            ):
                 raise TypeError(f"{field_name} must be a 3-element sequence of finite speeds.")
             if len(raw_seq) != 3:
                 raise ValueError(f"{field_name} must contain exactly 3 wheel speeds.")
@@ -386,7 +388,7 @@ class OmniBaseGeometry:
                 f"max_wheel_rad_s={_safe_repr(self.max_wheel_rad_s)} rad/s exceeds maximum supported "
                 f"limit {_MAX_SUPPORTED_WHEEL_RAD_S:.1f} rad/s."
             )
-        if isinstance(self.wheel_azimuths_rad, (str, bytes)) or not isinstance(
+        if isinstance(self.wheel_azimuths_rad, (str, bytes, bytearray, memoryview)) or not isinstance(
             self.wheel_azimuths_rad, Sequence
         ):
             raise TypeError("wheel_azimuths_rad must be a 3-element sequence of finite angles.")
@@ -436,7 +438,7 @@ class OmniBaseGeometry:
         max_wheel_rpm: float = DEFAULT_MAX_WHEEL_RPM,
     ) -> OmniBaseGeometry:
         """Construct an OmniBaseGeometry using degree azimuths and RPM limits."""
-        if isinstance(wheel_azimuths_deg, (str, bytes)) or not isinstance(
+        if isinstance(wheel_azimuths_deg, (str, bytes, bytearray, memoryview)) or not isinstance(
             wheel_azimuths_deg, Sequence
         ):
             raise TypeError("wheel_azimuths_deg must be a 3-element sequence of finite angles.")
@@ -609,7 +611,9 @@ def forward_kinematics(
     geometry: OmniBaseGeometry | None = None,
 ) -> ChassisTwist:
     """Compute chassis twist (vx, vy, omega) from 3 wheel angular velocities (rad/s)."""
-    if isinstance(wheel_rad_s, (str, bytes)) or not isinstance(wheel_rad_s, Sequence):
+    if isinstance(wheel_rad_s, (str, bytes, bytearray, memoryview)) or not isinstance(
+        wheel_rad_s, Sequence
+    ):
         raise TypeError("wheel_rad_s must be a 3-element sequence of finite wheel speeds.")
     if len(wheel_rad_s) != 3:
         raise ValueError("wheel_rad_s must contain exactly 3 wheel speeds.")
@@ -652,8 +656,6 @@ def saturate_wheel_speeds(
 
     if peak > geom.max_wheel_rad_s:
         scale = geom.max_wheel_rad_s / peak
-        if not math.isfinite(scale) or scale <= 0.0:
-            raise ValueError("Saturation scale underflowed; refusing to zero out heading.")
         max_w = geom.max_wheel_rad_s
         scaled = (
             0.0 if raw[0] == 0.0 else math.copysign(min(abs(raw[0] * scale), max_w), raw[0]),
@@ -1015,6 +1017,7 @@ class PowerBudgetReport:
     warnings: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "profile_name", _plain_str("profile_name", self.profile_name))
         if not isinstance(self.subsystem_load_w, Mapping):
             raise TypeError(
                 f"subsystem_load_w must be a mapping (got {_safe_repr(self.subsystem_load_w)})."
@@ -1024,7 +1027,27 @@ class PowerBudgetReport:
             for k, v in self.subsystem_load_w.items()
         )
         object.__setattr__(self, "subsystem_load_w", frozen_loads)
-        if isinstance(self.warnings, (str, bytes)) or not isinstance(self.warnings, Sequence):
+        for field_name in (
+            "total_load_w",
+            "battery_avg_power_w",
+            "battery_avg_current_a",
+            "servo_rail_avg_current_a",
+            "servo_rail_peak_current_a",
+            "logic_rail_avg_current_a",
+            "logic_rail_peak_current_a",
+            "servo_branch_peak_current_a",
+            "logic_branch_peak_current_a",
+            "battery_peak_current_a",
+            "stall_servo_current_a",
+            "stall_battery_current_a",
+            "usable_energy_wh",
+            "estimated_runtime_hours",
+            "estimated_runtime_minutes",
+        ):
+            object.__setattr__(self, field_name, _require_finite(field_name, getattr(self, field_name)))
+        if isinstance(self.warnings, (str, bytes, bytearray, memoryview)) or not isinstance(
+            self.warnings, Sequence
+        ):
             raise TypeError(f"warnings must be a sequence of strings (got {_safe_repr(self.warnings)}).")
         object.__setattr__(
             self,

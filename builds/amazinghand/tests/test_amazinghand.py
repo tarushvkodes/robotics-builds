@@ -17,11 +17,14 @@ from ..tools.so101_hand_bridge import (
     DEFAULT_RIGHT_START_ID,
     FINGER_NAMES,
     PRESET_POSES,
+    BridgeCommandResult,
     BusCollisionError,
+    BusValidationReport,
     DifferentialKinematicsParams,
     FingerPose,
     HandConfig,
     RailVoltageError,
+    ServoPairAngles,
     ServoVariantError,
     SimulatedSCSBus,
     SO101HandBridge,
@@ -2207,6 +2210,27 @@ def test_r21_cost_rounding_ragged_csv_and_duplicate_pair_id_guards(tmp_path: Pat
         assert costs is None, (name, costs)
         assert "$" not in rem_1 and "WS-25514" in rem_1, (name, rem_1)
         assert "$" not in rem_2 and "WS-25514" in rem_2, (name, rem_2)
+
+
+def test_r23_strict_bool_guards_on_bridge_dataclasses() -> None:
+    # NEON-6: ServoPairAngles, BusValidationReport, and BridgeCommandResult enforce strict bool.
+    for bad_bool in ("false", "true", 0, 1, None):
+        with pytest.raises(TypeError, match="clamped must be a bool"):
+            ServoPairAngles(servo_a_deg=0.0, servo_b_deg=0.0, clamped=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="valid must be a bool"):
+            BusValidationReport(valid=bad_bool, allocations={}, servo_count=8)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="any_clamped must be a bool"):
+            BridgeCommandResult(
+                hand_side="right",
+                finger_poses={},
+                servo_angles_deg={},
+                servo_ticks={},
+                packets={},
+                any_clamped=bad_bool,  # type: ignore[arg-type]
+            )
+    assert ServoPairAngles(0.0, 0.0, clamped=False).clamped is False
+    assert BusValidationReport(valid=True, allocations={}, servo_count=8).valid is True
+    assert BridgeCommandResult("right", {}, {}, {}, {}, any_clamped=True).any_clamped is True
 
 
 

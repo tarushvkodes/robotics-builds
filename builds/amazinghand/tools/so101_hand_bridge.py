@@ -624,7 +624,8 @@ class ServoPairAngles:
     def __post_init__(self) -> None:
         object.__setattr__(self, "servo_a_deg", _require_finite_float("servo_a_deg", self.servo_a_deg))
         object.__setattr__(self, "servo_b_deg", _require_finite_float("servo_b_deg", self.servo_b_deg))
-        object.__setattr__(self, "clamped", bool(self.clamped))
+        if not isinstance(self.clamped, bool):
+            raise TypeError(f"clamped must be a bool, got {_safe_repr(self.clamped)}.")
 
 
 @dataclass(frozen=True)
@@ -669,6 +670,8 @@ class BusValidationReport:
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.valid, bool):
+            raise TypeError(f"valid must be a bool, got {_safe_repr(self.valid)}.")
         frozen_allocs = _FrozenMapping(
             {
                 side: (fmap if isinstance(fmap, _FrozenMapping) else _FrozenMapping(fmap))
@@ -702,6 +705,8 @@ class BridgeCommandResult:
     any_clamped: bool
 
     def __post_init__(self) -> None:
+        if not isinstance(self.any_clamped, bool):
+            raise TypeError(f"any_clamped must be a bool, got {_safe_repr(self.any_clamped)}.")
         for attr in ("finger_poses", "servo_angles_deg", "servo_ticks", "packets"):
             val = getattr(self, attr)
             if not isinstance(val, _FrozenMapping):

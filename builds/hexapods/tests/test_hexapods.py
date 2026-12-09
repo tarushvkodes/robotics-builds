@@ -2930,4 +2930,48 @@ def test_r20_to_dict_clamped_req_and_render_svg_nonfinite_and_ties() -> None:
     assert f"margin {tie_req:g} mm does not exceed required {tie_req:g} mm" in svg_tie
 
 
+def test_r23_degree_reduction_and_vertical_load_share_strict_validation() -> None:
+    # NEON-4: exact 360-degree multiples produce zero FK / gait stability drift.
+    base_hp = hs.default_hexapod()
+    base_leg = dataclasses.replace(base_hp.legs[0], mount_yaw_deg=0.0)
+    base_angles = hs.JointAngles(0.1, -0.2, -1.0)
+    ref_foot = hs.forward_kinematics(base_leg, base_angles)
+    ref_gait = hs.simulate_gait(base_hp, "tripod", steps=12, heading_deg=0.0)
+    ref_svg = hs.render_svg(base_hp, ref_gait)
+
+    for big_deg in (3.6e14, 3.6e16, 3.6e17, -3.6e17):
+        shifted_leg = dataclasses.replace(base_leg, mount_yaw_deg=big_deg)
+        shifted_foot = hs.forward_kinematics(shifted_leg, base_angles)
+        dist = math.hypot(
+            shifted_foot.x - ref_foot.x,
+            shifted_foot.y - ref_foot.y,
+            shifted_foot.z - ref_foot.z,
+        )
+        assert dist < 1e-12, (big_deg, dist)
+
+        g_big = hs.simulate_gait(base_hp, "tripod", steps=12, heading_deg=big_deg)
+        assert abs(g_big.min_margin_mm - ref_gait.min_margin_mm) < 1e-12, (
+            big_deg,
+            g_big.min_margin_mm,
+            ref_gait.min_margin_mm,
+        )
+        assert hs.render_svg(base_hp, g_big) == ref_svg
+
+    # NEON-4: vertical_load_share rejects bytearray, memoryview, sets, and 3-tuples.
+    good_feet = [(0.0, 0.0), (100.0, 0.0), (50.0, 100.0)]
+    good_com = (50.0, 30.0)
+    assert len(hs.vertical_load_share(good_feet, good_com, 10.0)) == 3
+    for bad_com in (bytearray([50, 30]), memoryview(b"\x32\x1e"), (50.0, 30.0, 0.0), {50.0, 30.0}):
+        with pytest.raises(TypeError):
+            hs.vertical_load_share(good_feet, bad_com, 10.0)  # type: ignore[arg-type]
+    for bad_feet in (
+        [bytearray([0, 0]), (100.0, 0.0), (50.0, 100.0)],
+        [(0.0, 0.0, 1.0), (100.0, 0.0), (50.0, 100.0)],
+        set(good_feet),
+        bytearray([1, 2, 3]),
+    ):
+        with pytest.raises(TypeError):
+            hs.vertical_load_share(bad_feet, good_com, 10.0)  # type: ignore[arg-type]
+
+
 

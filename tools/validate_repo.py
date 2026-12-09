@@ -10,7 +10,7 @@
   link    relative Markdown links and #anchors resolve, repo-wide
   html    HTML pages load nothing from the network; their references resolve
   leak    no text file contains a local filesystem path
-  sync    the README build matrix and the dashboard data match the BOMs
+  sync    the README, dashboard, and guide/portfolio figures match the BOMs
 
 Strict by default: every catalog build must be present. --allow-empty-builds is
 for partial checkouts and unit tests; missing catalog builds, and links into
@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import html
+import importlib.util
 import json
 import os
 import re
@@ -36,6 +37,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
 
 if __package__:
@@ -56,10 +58,30 @@ CHECKS: dict[str, str] = {
     "link": "relative Markdown links and anchors resolve",
     "html": "HTML pages are self-contained and their references resolve",
     "leak": "no local filesystem paths in text files",
-    "sync": "README matrix and dashboard data match the BOMs",
+    "sync": "README, dashboard, and guide/portfolio figures match the BOMs",
 }
 ROW_CHECKS = frozenset({"schema", "price"})
 _STRINGMAN_UPSTREAM_BENCHMARK = Decimal("634.05")
+_VERIFY_SERVOS_MOD: Any = None
+
+
+def _load_verify_servos() -> Any:
+    """Lazily load builds/so-101/tools/verify_servos.py relative to this validator module."""
+    global _VERIFY_SERVOS_MOD
+    if _VERIFY_SERVOS_MOD is not None:
+        return _VERIFY_SERVOS_MOD
+    vs_path = Path(__file__).resolve().parent.parent / "builds/so-101/tools/verify_servos.py"
+    if not vs_path.is_file():
+        return None
+    mod_name = "_rb_validate_verify_servos"
+    spec = importlib.util.spec_from_file_location(mod_name, vs_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    _VERIFY_SERVOS_MOD = mod
+    return mod
 
 # Built by concatenation so that this file does not trip its own scan.
 LEAK_NEEDLES: tuple[str, ...] = (
@@ -529,6 +551,7 @@ class Validator:
         plan = op.build_plan(builds, today=op.DEFAULT_DEADLINE) if builds else None
         self.check_builds(builds)
         self.check_refs(builds, plan)
+        self.check_so101_bom(load_issues)
         files = bs.repo_files(self.root)
         for path in files:
             suffix = path.suffix.lower()
@@ -595,6 +618,33 @@ class Validator:
                     "not in the build catalog (tools/bom_schema.py CATALOG); the README and "
                     "dashboard list it without a guide or tool link",
                 )
+
+    def check_so101_bom(self, load_issues: Sequence[bs.Issue]) -> None:
+        """Run SO-101 electrical/variant/PD/SKU/USB-C hardware-trap validation when present."""
+        so101_bom = self.root / "builds/so-101/bom.csv"
+        so101_tool = self.root / "builds/so-101/tools/verify_servos.py"
+        if not so101_bom.is_file() or not so101_tool.is_file():
+            return
+        if any(i.level == "error" and i.path == "builds/so-101/bom.csv" for i in load_issues):
+            return
+        tool_text = bs.read_text(so101_tool)
+        if tool_text is None or "def validate_bom_csv(" not in tool_text:
+            return
+        vs_mod = _load_verify_servos()
+        if vs_mod is None:
+            return
+        rep = vs_mod.validate_bom_csv(so101_bom)
+        for issue in rep.issues:
+            if issue.severity != "ERROR":
+                continue
+            row_m = re.search(r"bom\.row\[(\d+)\]", issue.location)
+            line_no = int(row_m.group(1)) if row_m is not None else None
+            self.error(
+                "trap",
+                "builds/so-101/bom.csv",
+                line_no,
+                f"[{issue.code}] {issue.message}",
+            )
 
     def check_refs(self, builds: Sequence[bs.Build], plan: op.Plan | None) -> None:
         loaded = {b.slug for b in builds}
@@ -1260,6 +1310,14 @@ class Validator:
         sm_sd_row = _row_by_id(stringman, "SM-08") if stringman is not None else None
         sm_servo_unit = sm_servo_row.unit_usd if sm_servo_row is not None else None
         sm_servo_line = sm_servo_row.line_usd if sm_servo_row is not None else None
+        sm_servo_ali_ref: Decimal | None = None
+        if sm_servo_row is not None:
+            ali_m = re.search(
+                r"vs\s+\$([0-9,]+\.\d{2})\s*/\s*\d+-day\s+upstream\s+AliExpress\s+quote",
+                sm_servo_row.trap_warning,
+            )
+            if ali_m is not None:
+                sm_servo_ali_ref = bs.parse_decimal(ali_m.group(1).replace(",", ""))
         sm_petg_unit = (
             row.unit_usd
             if stringman is not None and (row := _row_by_id(stringman, "SM-13")) is not None
@@ -1689,15 +1747,26 @@ class Validator:
                     )
                 )
             if sm_servo_unit is not None and sm_servo_line is not None:
-                anchors.append(
-                    (
-                        rel,
-                        r"^\|\s*STS3215-C001 gripper servos[^\n]*unified\s+\$([0-9,]+\.\d{2})\s+vs\s+\$[0-9,]+\.\d{2}\s+AliExpress ref\)\s*\|\s*SM-06\s*\|\s*\$([0-9,]+\.\d{2})\s*\|",
-                        (sm_servo_unit, sm_servo_line),
-                        "Stringman BOM table SM-06 unified unit price & line total",
-                        1,
+                if sm_servo_ali_ref is not None:
+                    anchors.append(
+                        (
+                            rel,
+                            r"^\|\s*STS3215-C001 gripper servos[^\n]*unified\s+\$([0-9,]+\.\d{2})\s+vs\s+\$([0-9,]+\.\d{2})\s+AliExpress ref\)\s*\|\s*SM-06\s*\|\s*\$([0-9,]+\.\d{2})\s*\|",
+                            (sm_servo_unit, sm_servo_ali_ref, sm_servo_line),
+                            "Stringman BOM table SM-06 unified unit price, AliExpress ref & line total",
+                            1,
+                        )
                     )
-                )
+                else:
+                    anchors.append(
+                        (
+                            rel,
+                            r"^\|\s*STS3215-C001 gripper servos[^\n]*unified\s+\$([0-9,]+\.\d{2})\s+vs\s+\$[0-9,]+\.\d{2}\s+AliExpress ref\)\s*\|\s*SM-06\s*\|\s*\$([0-9,]+\.\d{2})\s*\|",
+                            (sm_servo_unit, sm_servo_line),
+                            "Stringman BOM table SM-06 unified unit price & line total",
+                            1,
+                        )
+                    )
             if sm_pis is not None and sm_pis > bs.ZERO:
                 anchors.append(
                     (
@@ -3113,6 +3182,8 @@ class Validator:
         )
         if stringman is not None:
             sm_allowed.add(bs.to_money(sm_upstream_ref))  # documented upstream Neufangled benchmark
+            if sm_servo_ali_ref is not None:
+                sm_allowed.add(bs.to_money(sm_servo_ali_ref))
 
         ah_allowed = _own_build_amounts(amazinghand)
         _add_non_none(
@@ -3244,6 +3315,130 @@ class Validator:
             }
         )
 
+        # Cross-anchor PCBWay Future Innovators quotes across TOTAL_KINEMATICS_PORTFOLIO.md (:93, :116)
+        # and ROADMAP.md (:58): CNC + sheet-metal quotes must sum to the anchored total and all three
+        # occurrences of (CNC, sheet-metal, credit cap) must agree verbatim.
+        pcbway_records: list[tuple[str, int, tuple[Decimal, Decimal, Decimal]]] = []
+        pf_doc_text = doc_texts.get(portfolio_rel)
+        if pf_doc_text is not None:
+            p93_m = re.search(
+                r"^\|\s*\*\*PCBWay\b[^\n]*CNC quote\s*\(\*\*`\$([0-9,]+(?:\.\d{2})?)`\*\*\)\s*"
+                r"and sheet-metal quote\s*\(\*\*`\$([0-9,]+(?:\.\d{2})?)`\*\*\),\s*"
+                r"\*\*up to `\$([0-9,]+(?:\.\d{2})?)` in account credit\*\*[^\n]*"
+                r"`\$([0-9,]+(?:\.\d{2})?)`\s+credit cap[^\n]*"
+                r"`50%`\s+of\s+`?\$([0-9,]+(?:\.\d{2})?)`?\s*=\s*`?\$([0-9,]+(?:\.\d{2})?)`?",
+                pf_doc_text,
+                flags=re.MULTILINE,
+            )
+            if p93_m is None:
+                self.error(
+                    "sync",
+                    portfolio_rel,
+                    None,
+                    "missing expected PCBWay Future Innovators CNC/sheet-metal/credit quote anchor",
+                )
+            else:
+                p93_line = pf_doc_text.count("\n", 0, p93_m.start()) + 1
+                p93_vals = [bs.parse_decimal(p93_m.group(i).replace(",", "")) for i in range(1, 7)]
+                if all(v is not None for v in p93_vals):
+                    cnc_93, sheet_93, cap_93, cap_note_93, sum_93, half_93 = (
+                        bs.to_money(v) for v in p93_vals if v is not None
+                    )
+                    pcbway_records.append((portfolio_rel, p93_line, (cnc_93, sheet_93, cap_93)))
+                    if cap_note_93 != cap_93:
+                        self.error(
+                            "sync",
+                            portfolio_rel,
+                            p93_line,
+                            f"PCBWay credit cap note states ${cap_note_93:.0f}, expected ${cap_93:.0f}",
+                        )
+                    if cnc_93 + sheet_93 != sum_93:
+                        self.error(
+                            "sync",
+                            portfolio_rel,
+                            p93_line,
+                            f"PCBWay quotes (${cnc_93:.0f} CNC + ${sheet_93:.0f} sheet metal = "
+                            f"${cnc_93 + sheet_93:.0f}) do not sum to stated ${sum_93:.0f}",
+                        )
+                    else:
+                        expected_half = bs.to_money(sum_93 / Decimal(2))
+                        global_allowed.add(sum_93)
+                        global_allowed.add(expected_half)
+                        if half_93 != expected_half:
+                            self.error(
+                                "sync",
+                                portfolio_rel,
+                                p93_line,
+                                f"PCBWay 50% discount states ${half_93:.0f}, expected "
+                                f"${expected_half:.0f}",
+                            )
+            p116_m = re.search(
+                r"PCBWay Future Innovators\*\*\s+credit\s*\(`50%`\s+off\s+"
+                r"`\$([0-9,]+(?:\.\d{2})?)`\s+CNC\s*/\s*`\$([0-9,]+(?:\.\d{2})?)`\s+sheet metal,\s*"
+                r"up to\s+`\$([0-9,]+(?:\.\d{2})?)`\s+credit\)",
+                pf_doc_text,
+                flags=re.MULTILINE,
+            )
+            if p116_m is None:
+                self.error(
+                    "sync",
+                    portfolio_rel,
+                    None,
+                    "missing expected PCBWay Future Innovators execution-gate quote anchor",
+                )
+            else:
+                p116_line = pf_doc_text.count("\n", 0, p116_m.start()) + 1
+                p116_vals = [bs.parse_decimal(p116_m.group(i).replace(",", "")) for i in range(1, 4)]
+                if all(v is not None for v in p116_vals):
+                    pcbway_records.append(
+                        (
+                            portfolio_rel,
+                            p116_line,
+                            tuple(bs.to_money(v) for v in p116_vals if v is not None),  # type: ignore[arg-type]
+                        )
+                    )
+        rm_doc_text = doc_texts.get("ROADMAP.md")
+        if rm_doc_text is not None:
+            rm_m = re.search(
+                r"^\|\s*PCBWay,\s*Future Innovators Program\s*\|[^\n]*"
+                r"CNC work\s*\(\$([0-9,]+(?:\.\d{2})?)\s+quote\)\s+and sheet-metal work\s*"
+                r"\(\$([0-9,]+(?:\.\d{2})?)\s+quote\),\s*plus up to\s*\$([0-9,]+(?:\.\d{2})?)\s+in account credit",
+                rm_doc_text,
+                flags=re.MULTILINE,
+            )
+            if rm_m is None:
+                self.error(
+                    "sync",
+                    "ROADMAP.md",
+                    None,
+                    "missing expected PCBWay Future Innovators quote anchor",
+                )
+            else:
+                rm_line = rm_doc_text.count("\n", 0, rm_m.start()) + 1
+                rm_vals = [bs.parse_decimal(rm_m.group(i).replace(",", "")) for i in range(1, 4)]
+                if all(v is not None for v in rm_vals):
+                    pcbway_records.append(
+                        (
+                            "ROADMAP.md",
+                            rm_line,
+                            tuple(bs.to_money(v) for v in rm_vals if v is not None),  # type: ignore[arg-type]
+                        )
+                    )
+        if len(pcbway_records) >= 2:
+            triple_counts = Counter(rec[2] for rec in pcbway_records)
+            if len(triple_counts) > 1:
+                consensus, top_count = triple_counts.most_common(1)[0]
+                for rec_rel, rec_line, rec_triple in pcbway_records:
+                    if top_count > 1 and rec_triple == consensus:
+                        continue
+                    self.error(
+                        "sync",
+                        rec_rel,
+                        rec_line,
+                        f"PCBWay quote tuple {tuple(str(v) for v in rec_triple)} drifts from "
+                        f"cross-document consensus {tuple(str(v) for v in consensus)}",
+                    )
+
         all_catalog_slugs = frozenset(info.slug for info in bs.CATALOG)
         doc_scope_map: dict[str, tuple[frozenset[str], set[Decimal]]] = {
             "builds/so-101/SO101-BUILD.md": (frozenset({"so-101", "xlerobot"}), so101_allowed),
@@ -3357,6 +3552,9 @@ class Validator:
                         or den_dec <= bs.ZERO
                     ):
                         continue
+                    for amt_tok in (den_raw, res_raw):
+                        if amt_tok not in suspects:
+                            suspects.append(amt_tok)
                     decimals = len(res_raw.split(".", 1)[1]) if "." in res_raw else 0
                     quant = Decimal(1).scaleb(-decimals)
                     expected_res = ((pct_dec * den_dec) / Decimal(100)).quantize(

@@ -12,11 +12,13 @@ import io
 import os
 import re
 import subprocess
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
+from urllib.parse import unquote
 
 BOM_COLUMNS: tuple[str, ...] = (
     "id",
@@ -49,7 +51,93 @@ STATUS_LABELS = {
 CARRY_STATUS_RE = re.compile(r"^reused(?:_from_(?P<source>[a-z0-9][a-z0-9_-]*))?$")
 MONEY_RE = re.compile(r"^\d+\.\d{2}$")
 URL_RE = re.compile(r"^https?://[^\s\"'<>]+$")
+MAX_BOM_URL_CHARS = 2048
 LEAD_RE = re.compile(r"^(\d+)(?:\s*-\s*(\d+))?$")
+
+_UNICODE_CONFUSABLE_TRANS = str.maketrans(
+    {
+        # Non-Pd lookalike dashes (all Pd dash punctuation is also mapped to '-')
+        "\u2212": "-",  # MINUS SIGN
+        "\u2796": "-",  # HEAVY MINUS SIGN
+        "\u02d7": "-",  # MODIFIER LETTER MINUS SIGN
+        "\u2043": "-",  # HYPHEN BULLET
+        "\u2500": "-",  # BOX DRAWINGS LIGHT HORIZONTAL
+        "\u2501": "-",  # BOX DRAWINGS HEAVY HORIZONTAL
+        "\u23af": "-",  # HORIZONTAL LINE EXTENSION
+        "\u30fc": "-",  # KATAKANA-HIRAGANA PROLONGED SOUND MARK
+        # Fraction / division slashes and ratio colons
+        "\u2044": "/",  # FRACTION SLASH
+        "\u2215": "/",  # DIVISION SLASH
+        "\u29f8": "/",  # BIG SOLIDUS
+        "\u2236": ":",  # RATIO
+        "\u02d0": ":",  # MODIFIER LETTER TRIANGULAR COLON
+        # Cyrillic Latin-lookalike homoglyphs
+        "\u0410": "A",
+        "\u0430": "a",
+        "\u0412": "B",
+        "\u0421": "C",
+        "\u0441": "c",
+        "\u0415": "E",
+        "\u0435": "e",
+        "\u041d": "H",
+        "\u04bb": "h",
+        "\u0406": "I",
+        "\u0456": "i",
+        "\u0408": "J",
+        "\u0458": "j",
+        "\u041a": "K",
+        "\u041c": "M",
+        "\u041e": "O",
+        "\u043e": "o",
+        "\u0420": "P",
+        "\u0440": "p",
+        "\u0405": "S",
+        "\u0455": "s",
+        "\u0422": "T",
+        "\u0474": "V",
+        "\u0475": "v",
+        "\u0425": "X",
+        "\u0445": "x",
+        "\u04ae": "Y",
+        "\u04af": "y",
+        "\u0423": "Y",
+        "\u0443": "y",
+        "\u051a": "Q",
+        "\u051b": "q",
+        "\u051c": "W",
+        "\u051d": "w",
+        "\u0501": "d",
+        "\u0261": "g",
+        # Greek Latin-lookalike homoglyphs
+        "\u0391": "A",
+        "\u03b1": "a",
+        "\u0392": "B",
+        "\u0395": "E",
+        "\u03b5": "e",
+        "\u0396": "Z",
+        "\u0397": "H",
+        "\u0399": "I",
+        "\u03b9": "i",
+        "\u039a": "K",
+        "\u03ba": "k",
+        "\u039c": "M",
+        "\u03fa": "M",
+        "\u039d": "N",
+        "\u039f": "O",
+        "\u03bf": "o",
+        "\u03a1": "P",
+        "\u03c1": "p",
+        "\u03a4": "T",
+        "\u03a5": "Y",
+        "\u03c5": "u",
+        "\u03a7": "X",
+        "\u03c7": "x",
+        "\u03bd": "v",
+        "\u03f9": "C",
+        "\u03f2": "c",
+        "\u03c2": "c",
+    }
+)
 
 # Parts with a documented ordering trap. Keys are matched against the item and
 # part number with everything except letters and digits removed, so "DM-H6215",
@@ -319,13 +407,40 @@ def summarize_statuses(rows: Sequence[BomRow]) -> str:
     return ", ".join(parts)
 
 
+def normalize_unicode_text(text: str) -> str:
+    """Canonicalize Unicode text: NFKD, strip Cf/Mn/Mc/Me, map Pd/lookalike dashes, slashes, colons, and confusables."""
+    if text.isascii():
+        return text
+    folded = unicodedata.normalize("NFKD", text.translate(_UNICODE_CONFUSABLE_TRANS))
+    out: list[str] = []
+    for ch in folded:
+        cat = unicodedata.category(ch)
+        if cat in {"Cf", "Mn", "Mc", "Me"}:
+            continue
+        out.append("-" if cat == "Pd" else ch)
+    return "".join(out).translate(_UNICODE_CONFUSABLE_TRANS)
+
+
+def has_excessive_url_encoding(url: str, max_passes: int = 8) -> bool:
+    """Return True iff iterative percent-decoding fails to stabilize within max_passes."""
+    if "%" not in url:
+        return False
+    current = url
+    for _ in range(max_passes):
+        decoded = unquote(current)
+        if decoded == current:
+            return False
+        current = decoded
+    return unquote(current) != current
+
+
 def compact(text: str) -> str:
-    """Uppercase letters and digits only: 'DM-H6215 motor' -> 'DMH6215MOTOR'."""
-    return re.sub(r"[^A-Z0-9]", "", text.upper())
+    """Uppercase canonical ASCII letters and digits only: 'DM-H6215 motor' -> 'DMH6215MOTOR'."""
+    return re.sub(r"[^A-Z0-9]", "", normalize_unicode_text(text).upper())
 
 
 def slug_key(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", text.lower())
+    return re.sub(r"[^a-z0-9]", "", normalize_unicode_text(text).lower())
 
 
 def high_risk_labels(*texts: str) -> tuple[str, ...]:
@@ -553,8 +668,13 @@ def _parse_row(
         report(f"{row_id}: lead_time_days is empty")
 
     url = data["url"]
-    if url and not URL_RE.match(url):
-        report(f"{row_id}: url {url!r} is not an http(s) URL")
+    if url:
+        if len(url) > MAX_BOM_URL_CHARS:
+            report(f"{row_id}: url length ({len(url)}) exceeds maximum {MAX_BOM_URL_CHARS} chars")
+        elif not URL_RE.match(url):
+            report(f"{row_id}: url {url!r} is not an http(s) URL")
+        elif has_excessive_url_encoding(url):
+            report(f"{row_id}: url has excessive nested percent-encoding (>8 passes)")
 
     risky = high_risk_labels(data["item"], data["part_number"])
     if risky and not data["trap_warning"]:

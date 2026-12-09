@@ -1321,6 +1321,68 @@ def test_r22_rank_tolerance_clearance_svg_precision_ordered_inputs_and_shared_wi
         assert slug in petg_line, (slug, petg_line)
 
 
+def test_r23_gram_conditioning_alpha_tol_large_scale_clearance_and_mutant_kills() -> None:
+    # NEON-3 #1: off-diagonal Gram pivot bypass rejected consistently by symmetric LDL^T conditioning.
+    for eps in (1e-9, 1e-8, 1e-7):
+        exits_nc = [(0.0, 0.0, 2.0), (1.0, 0.0, 2.0), (2.0, eps, 2.0), (3.0, 0.0, 2.0)]
+        with pytest.raises(ValueError, match="singular|degenerate"):
+            rc.solve_statics((1.5, 0.0, 1.0), exits_nc, 10.0, 0.0, 100.0)
+        with pytest.raises(ValueError, match="singular|degenerate"):
+            rc.max_supported_weight_n((1.5, 0.0, 1.0), exits_nc, 0.0, 100.0)
+
+    # NEON-3 #1b: zero-tolerance alpha_interval jitter on zero-minor feasible poses never returns unreachable.
+    for eps in (1e-5, 0.01, 0.1, 2.0):
+        exits_ok = [(0.0, 0.0, 2.0), (1.0, 0.0, 2.0), (2.0, eps, 2.0), (3.0, 0.0, 2.0)]
+        sol = rc.solve_statics((1.5, 0.0, 1.0), exits_ok, 10.0, 0.0, 100.0)
+        assert sol.status == rc.STATUS_OK, (eps, sol)
+        assert sol.residual_n <= rc.RESIDUAL_TOLERANCE_N
+    lo, hi = rc.alpha_interval((2.71, 5.86, -3.944e-31, 5.86), (0.5, -0.5, -0.0, 0.5), 0.0, 100.0)
+    assert lo <= hi
+
+    # NEON-3 #2: tilted near-coplanar exits & ill-conditioned shallow pose raise in max_supported_weight_n.
+    tilted = [(0.0, 0.0, 2.0), (1.0, 1.0, 2.0), (2.0 - 1e-9, 2.0 + 1e-9, 2.0), (3.0, 3.0, 2.0)]
+    with pytest.raises(ValueError, match="singular|degenerate|ill-conditioned"):
+        rc.solve_statics((1.5, 1.5, 1.0), tilted, 10.0)
+    with pytest.raises(ValueError, match="singular|degenerate|ill-conditioned"):
+        rc.max_supported_weight_n((1.5, 1.5, 1.0), tilted)
+
+    sq = ((0.0, 0.0, 2.0), (4.0, 0.0, 2.0), (4.0, 4.0, 2.0), (0.0, 4.0, 2.0))
+    # RM03 kill + max_supported_weight_n force-residual guard kill.
+    with pytest.raises(ValueError, match="force residual"):
+        rc.solve_statics((3.9, 0.1, 2.0 - 2.8e-7), sq, 100.0, 0.0, 1e15)
+    with pytest.raises(ValueError, match="force residual"):
+        rc.max_supported_weight_n((3.9, 0.1, 2.0 - 2.8e-7), sq, 0.0, 1e15)
+
+    # NEON-3 #3: max_supported_weight_n & solve_statics stay aligned at 1e200 tension limit.
+    for hub in ((2.0, 2.0, 1.0), (1.0, 1.0, 1.0)):
+        mw = rc.max_supported_weight_n(hub, sq, 0.0, 1e200)
+        assert mw is not None and math.isfinite(mw)
+        sol_big = rc.solve_statics(hub, sq, mw, 0.0, 1e200)
+        assert sol_big.status == rc.STATUS_OK, (hub, mw, sol_big)
+
+    # OPUS-6: exact 5 cm decimal clearances accepted; 4.9 cm rejected.
+    for h, rod in ((3.13, 2.95), (2.57, 2.39), (2.63, 2.45)):
+        spec_5cm = rc.RoomSpec(length_m=4.0, width_m=4.0, height_m=h, gripper_rod_m=rod)
+        assert spec_5cm.anchor_z_m - spec_5cm.gripper_rod_m == pytest.approx(0.05, abs=1e-12)
+    with pytest.raises(ValueError, match="clearance"):
+        rc.RoomSpec(length_m=4.0, width_m=4.0, height_m=3.13, gripper_rod_m=2.951)
+
+    # OPUS-5 RM13 kill: non-finite _solve3 output raises explicit non-finite solution error.
+    with pytest.raises(ValueError, match="non-finite solution"):
+        rc.solve_statics((2.0, 2.0, 1.0), sq, 1.7e308, 0.0, 1.7e308)
+
+    # OPUS-5 RM14 kill: 1e-200-scaled geometry uses math.hypot without underflow.
+    ex_ref = ((0.0, 0.0, 2.5), (4.0, 0.0, 2.5), (4.0, 4.0, 2.5), (0.0, 4.0, 2.5))
+    scale = 1e-200
+    dirs_ref = rc.line_directions((2.0, 2.0, 1.0), ex_ref)
+    dirs_tiny = rc.line_directions(
+        (2.0 * scale, 2.0 * scale, 1.0 * scale),
+        tuple(tuple(c * scale for c in pt) for pt in ex_ref),
+    )
+    for d_ref, d_tiny in zip(dirs_ref, dirs_tiny):
+        assert d_tiny == pytest.approx(d_ref, abs=1e-12)
+
+
 
 
 

@@ -1335,6 +1335,48 @@ def test_r22_azimuth_reduction_type_guards_per_branch_avg_asdict_json_and_subnor
     assert isinstance(sat_frozen.wheel_rad_s, tuple) and sat_frozen.wheel_rad_s[0] != 999.0
 
 
+def test_r23_bytearray_power_report_finiteness_and_mutant_kills() -> None:
+    import dataclasses
+
+    # NEON-6: reject bytearray and memoryview across all 5 sequence validators.
+    sat = saturate_wheel_speeds(ChassisTwist(0.5, 0.0, 0.0))
+    rep = estimate_power_budget("chore_teleop")
+    for raw_buf in (bytearray([1, 2, 3]), memoryview(b"\x01\x02\x03")):
+        with pytest.raises(TypeError):
+            forward_kinematics(raw_buf)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            OmniBaseGeometry.from_degrees(wheel_azimuths_deg=raw_buf)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            OmniBaseGeometry(wheel_azimuths_rad=raw_buf)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            dataclasses.replace(sat, wheel_rad_s=raw_buf)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            dataclasses.replace(rep, warnings=raw_buf)  # type: ignore[arg-type]
+
+    # NEON-6: PowerBudgetReport validates finiteness on numeric fields and str on profile_name.
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            dataclasses.replace(rep, total_load_w=bad_val)
+        with pytest.raises(ValueError, match="finite"):
+            dataclasses.replace(rep, estimated_runtime_minutes=bad_val)
+    with pytest.raises(TypeError):
+        dataclasses.replace(rep, total_load_w=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        dataclasses.replace(rep, profile_name=123)  # type: ignore[arg-type]
+
+    # OPUS-5 OM09 kill: _FrozenMapping blocks in-place |= union.
+    with pytest.raises(TypeError):
+        rep.subsystem_load_w |= {"extra": 1.0}  # type: ignore[operator]
+
+    # OPUS-5 OM11 & OM12 kills: SaturationResult enforces strict bool & finite positive scale.
+    with pytest.raises(TypeError, match="saturated must be a bool"):
+        dataclasses.replace(sat, saturated=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="scale"):
+        dataclasses.replace(sat, scale=float("nan"))
+    with pytest.raises(ValueError, match="scale"):
+        dataclasses.replace(sat, scale=-1.0)
+
+
 
 
 
