@@ -2042,14 +2042,17 @@ def test_r9_all_six_build_tools_safe_repr_contract() -> None:
         rc = loaded["builds/stringman/tools/room_calculator.py"]
         with pytest.raises(ValueError, match="<_BadList>"):
             rc.RoomSpec(length_m=_BadList([1]), width_m=3.0, height_m=2.5)
-        with pytest.raises(ValueError, match="<_BadFloat>"):
+        with pytest.raises(ValueError, match="999.0"):
             rc.RoomSpec(length_m=_BadFloat(999.0), width_m=3.0, height_m=2.5)
+        with pytest.raises(ValueError, match="<_BadFloat>"):
+            rc.RoomSpec(length_m=_BadFloat("nan"), width_m=3.0, height_m=2.5)
 
         ah = loaded["builds/amazinghand/tools/so101_hand_bridge.py"]
         with pytest.raises(ah.RailVoltageError, match="<_BadList>"):
             ah.validate_supply_voltage(_BadList([1]))
-        with pytest.raises(ValueError, match="<_BadInt>"):
+        with pytest.raises(ValueError, match="1000000000"):
             ah.scs_ticks_to_deg(_BadInt(10**9))
+        assert ah._safe_repr(_BadInt(10**9)) == "<_BadInt>"
 
         ok = loaded["builds/xlerobot/tools/omni_kinematics.py"]
         with pytest.raises(ValueError, match="<_BadFloat>"):
@@ -2137,19 +2140,49 @@ def test_r12_safe_repr_ast_parity_numeric_validators_and_rocky_cc_pulldown() -> 
             spec.loader.exec_module(mod)
             loaded[rel_path] = mod
 
-        # Identical runtime output for 2**70 and 2**2000 across all 6 tools
+        # Identical runtime output for 2**70, 2**2000, and bounded megabyte strings across all 6 tools
         r70 = {loaded[p]._safe_repr(2**70) for p in tool_paths}  # type: ignore[attr-defined]
         r2000 = {loaded[p]._safe_repr(2**2000) for p in tool_paths}  # type: ignore[attr-defined]
         assert len(r70) == 1 and r70 == {str(2**70)}
         assert len(r2000) == 1 and next(iter(r2000)).startswith("<int (~")
 
-        # NEON-R11-7: numeric validators reject Mock(spec=int/float), spoofed __class__, and raising float
+        # OPUS-R12-6: _safe_repr bounds megabyte strings, bytes, custom reprs, and containers identically
+        class _Loud:
+            def __repr__(self) -> str:
+                return "L" * 300_000
+
+        for sample in ("A" * 1_000_000, b"B" * 1_000_000, _Loud(), ["C" * 50_000] * 40):
+            outs = {loaded[p]._safe_repr(sample) for p in tool_paths}  # type: ignore[attr-defined]
+            assert len(outs) == 1, (type(sample), len(outs))
+            out = next(iter(outs))
+            assert len(out) <= 240 and "...(+" in out, (type(sample), len(out))
+
+        # CARBON-R12-4: zero unused private top-level functions across all 6 build tools
+        for rel_path in tool_paths:
+            tree = ast.parse((ROOT / rel_path).read_text(encoding="utf-8"))
+            loads = {
+                n.id
+                for n in ast.walk(tree)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+            }
+            dead = [
+                n.name
+                for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name.startswith("_") and n.name not in loads
+            ]
+            assert dead == [], (rel_path, dead)
+
+        # NEON-R11-7 & OPUS-R12-3: numeric validators reject mocks/spoofs and return plain builtins
         class _BadFloat(float):
             def __float__(self) -> float:
                 raise RuntimeError("boom __float__")
 
             def __repr__(self) -> str:
                 raise RuntimeError("boom __repr__")
+
+        class _LieInt(int):
+            def __lt__(self, other: object) -> bool:
+                return False
 
         class _FakeFloat:
             __class__ = float  # type: ignore[assignment]
@@ -2158,11 +2191,12 @@ def test_r12_safe_repr_ast_parity_numeric_validators_and_rocky_cc_pulldown() -> 
             __class__ = int  # type: ignore[assignment]
 
         rc = loaded["builds/stringman/tools/room_calculator.py"]
-        assert rc._is_finite_real(Mock(spec=int)) is False  # type: ignore[attr-defined]
-        assert rc._is_finite_real(Mock(spec=float)) is False  # type: ignore[attr-defined]
-        assert rc._is_finite_real(_FakeFloat()) is False  # type: ignore[attr-defined]
-        assert rc._is_finite_real(_FakeInt()) is False  # type: ignore[attr-defined]
-        assert rc._is_finite_real(_BadFloat(4.0)) is True  # type: ignore[attr-defined]
+        assert rc._as_finite_float(Mock(spec=int)) is None  # type: ignore[attr-defined]
+        assert rc._as_finite_float(Mock(spec=float)) is None  # type: ignore[attr-defined]
+        assert rc._as_finite_float(_FakeFloat()) is None  # type: ignore[attr-defined]
+        assert rc._as_finite_float(_FakeInt()) is None  # type: ignore[attr-defined]
+        bf_rc = rc._as_finite_float(_BadFloat(4.0))  # type: ignore[attr-defined]
+        assert type(bf_rc) is float and bf_rc == 4.0
         with pytest.raises(ValueError):
             rc.RoomSpec(Mock(spec=int), 3.0, 2.5)  # type: ignore[attr-defined]
 
@@ -2171,6 +2205,11 @@ def test_r12_safe_repr_ast_parity_numeric_validators_and_rocky_cc_pulldown() -> 
             with pytest.raises(ah.RailVoltageError):  # type: ignore[attr-defined]
                 ah.validate_supply_voltage(bad_v)  # type: ignore[attr-defined]
         assert ah.validate_supply_voltage(_BadFloat(5.0)) == 5.0  # type: ignore[attr-defined]
+        for bad_i in (Mock(spec=int), _FakeInt(), True):
+            with pytest.raises(TypeError):
+                ah._require_int("x", bad_i)  # type: ignore[attr-defined]
+        coerced_i = ah._require_int("x", _LieInt(5))  # type: ignore[attr-defined]
+        assert type(coerced_i) is int and coerced_i == 5
 
         rb = loaded["builds/rocky-desk/host/rocky_brain.py"]
         for bad_ang in (Mock(spec=int), Mock(spec=float), _FakeFloat(), _FakeInt()):
@@ -2195,6 +2234,22 @@ def test_r12_safe_repr_ast_parity_numeric_validators_and_rocky_cc_pulldown() -> 
             rows = {r["id"]: r for r in csv.DictReader(handle)}
         rocky10_trap = rows["ROCKY-10"]["trap_warning"]
         assert "5.1" in rocky10_trap and "CC1" in rocky10_trap and "Rd" in rocky10_trap, rocky10_trap
+
+        # OPUS-R12-1: every surface mentioning simultaneous AmazingHand + WS-25514 must agree
+        # on requiring BOTH a 3rd WS-25514 board (+$10.60) AND dedicated 5V/5A PSU (+$10.00) = +$20.60.
+        for rel_surface in (
+            "builds/amazinghand/BUILD_GUIDE.md",
+            "builds/amazinghand/AMAZINGHAND-BOM.md",
+            "builds/amazinghand/bom.csv",
+            "builds/amazinghand/bom_pair.csv",
+            "builds/amazinghand/tools/so101_hand_bridge.py",
+            "builds/so-101/SO101-BUILD.md",
+            "docs/dashboard.html",
+        ):
+            text = (ROOT / rel_surface).read_text(encoding="utf-8")
+            assert "WS-25514" in text, rel_surface
+            assert "PSU-5V-5A-5521" in text, rel_surface
+            assert "$20.60" in text, rel_surface
     finally:
         for mod_name in created_names:
             sys.modules.pop(mod_name, None)

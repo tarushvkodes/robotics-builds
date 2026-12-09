@@ -1140,8 +1140,50 @@ def test_r10_safe_repr_raising_container_and_numeric_subclasses() -> None:
         rc.RoomSpec(length_m=_BadList([1]), width_m=3.0, height_m=2.5)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="<_BadDict>"):
         rc.RoomSpec(length_m=4.0, width_m=_BadDict({1: 2}), height_m=2.5)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="<_BadFloat>"):
+    with pytest.raises(ValueError, match="999.0"):
         rc.RoomSpec(length_m=_BadFloat(999.0), width_m=3.0, height_m=2.5)
+    with pytest.raises(ValueError, match="<_BadFloat>"):
+        rc.RoomSpec(length_m=_BadFloat(math.nan), width_m=3.0, height_m=2.5)
+
+
+def test_r13_plain_builtin_storage_and_spoofed_int_guards() -> None:
+    # OPUS-R12-3: RoomSpec, solve_hub, and power_line_budget coerce to plain builtins before
+    # bounds checks and formatting, rejecting comparison-lying floats, raising __float__, and SpoofInt.
+    class _LieFloat(float):
+        def __lt__(self, other: object) -> bool:
+            return False
+
+        def __gt__(self, other: object) -> bool:
+            return False
+
+        def __le__(self, other: object) -> bool:
+            return True
+
+        def __ge__(self, other: object) -> bool:
+            return True
+
+    class _BoomFloat(float):
+        def __float__(self) -> float:
+            raise RuntimeError("boom __float__")
+
+    class _SpoofInt:
+        @property
+        def __class__(self) -> type:
+            return int
+
+    with pytest.raises(ValueError):
+        rc.RoomSpec(length_m=_LieFloat(1_000_000.0), width_m=3.0, height_m=2.5)
+    with pytest.raises(ValueError):
+        rc.RoomSpec(length_m=4.0, width_m=3.0, height_m=2.5, gripper_rod_m=_BoomFloat(2.9))
+    with pytest.raises(ValueError):
+        rc.RoomSpec(length_m=4.0, width_m=3.0, height_m=2.5, ceiling_fan_blade_z_m=_BoomFloat(0.2))
+
+    spec = rc.RoomSpec(length_m=_LieFloat(4.27), width_m=_LieFloat(3.66), height_m=_LieFloat(2.44))
+    assert type(spec.length_m) is float and type(spec.width_m) is float and type(spec.height_m) is float
+    with pytest.raises(ValueError):
+        rc.solve_hub(spec, _LieFloat(999.0), 1.0, 1.0)
+    with pytest.raises(ValueError):
+        rc.power_line_budget(5.0, conductors=_SpoofInt())  # type: ignore[arg-type]
 
 
 

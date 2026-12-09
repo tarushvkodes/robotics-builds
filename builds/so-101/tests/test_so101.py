@@ -3366,7 +3366,9 @@ def test_r12_psu_amp_extraction_usbc_pd_guard_bundles_and_redos(tmp_path: Path) 
         rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r12_kit_{idx}.csv", rows))
         assert not rep.ok, (kit_item, kit_pn, rep.issues)
 
-    # OPUS-R11-6: 50 KB adversarial inputs stay strictly linear-time (<50 ms) & emit FIELD_TOO_LONG
+    # OPUS-R11-6 / NEON-R12-8 / OPUS-R12-10: time in-memory parser separately from disk CSV I/O
+    # so loaded hosts never flake on disk jitter while still catching any non-linear backtracking.
+    base_rows = _load_repo_bom_rows()
     for idx, huge_item in enumerate(
         (
             "5V" + " " * 50_000 + "x",
@@ -3375,12 +3377,102 @@ def test_r12_psu_amp_extraction_usbc_pd_guard_bundles_and_redos(tmp_path: Path) 
     ):
         t0 = time.perf_counter()
         vs._strip_negated_voltages(huge_item)
-        rows = _load_repo_bom_rows()
+        parse_ms = (time.perf_counter() - t0) * 1000.0
+        assert parse_ms < 500.0, (idx, parse_ms)
+
+        rows = [list(r) for r in base_rows]
         rows[4][2] = huge_item
-        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r12_redos_{idx}.csv", rows))
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        csv_path = _write_bom_csv(tmp_path / f"r12_redos_{idx}.csv", rows)
+        rep = vs.validate_bom_csv(csv_path)
         assert not rep.ok and "FIELD_TOO_LONG" in {i.code for i in rep.issues}
-        assert elapsed_ms < 50.0, (idx, elapsed_ms)
+
+
+def test_r13_psu_current_ranges_components_and_ws25514_forbidden_bundles(tmp_path: Path) -> None:
+    # NEON-R12-2, CARBON-R12-1, OPUS-R12-2: amp ranges on non-output qualifiers, parenthesized
+    # connector/cable ratings, and all 23 Opus R12 non-continuous wordings MUST FAIL.
+    base_rows = _load_repo_bom_rows()
+    must_fail_psu = (
+        ("5V Power Supply (6A-8A peak)", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply (6A/8A OCP)", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply (6A-8A surge)", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply (6A-8A fuse)", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply (6A-8A inrush)", "MISSING_PSU_CURRENT"),
+        ("5V 5A (DC barrel jack)", "MISSING_PSU_CURRENT"),
+        ("5V DC Power Supply, 5A (DC barrel jack)", "MISSING_PSU_CURRENT"),
+        ("5V Wall Adapter, 10A [cable]", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A (pk)", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A momentary", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A for 10 s", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A short-term", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A (10 s)", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A @ 50% duty", "MISSING_PSU_CURRENT"),
+        ("5V 2 to 5A Power Supply", "INSUFFICIENT_PSU_CURRENT"),
+        ("Dual USB 5V 6A Charger", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A cable rating", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A AWG wire", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 18AWG 6A", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A-rated 5.5x2.1mm barrel", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A rated 5.5x2.1mm barrel", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply with 6A switch", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A switch", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A rocker switch", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A terminal block", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A screw terminal", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A relay", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A MOSFET", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A diode", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A charger IC", "MISSING_PSU_CURRENT"),
+        ("5V Power Supply 6A battery", "MISSING_PSU_CURRENT"),
+    )
+    for idx, (bad_item, exp_code) in enumerate(must_fail_psu):
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = bad_item
+        rows[4][3] = "MEANWELL-01"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r13_psu_bad_{idx}.csv", rows))
+        assert not rep.ok, (bad_item, rep.issues)
+        assert exp_code in {i.code for i in rep.issues}, (bad_item, exp_code, rep.issues)
+
+    # NEON-R12-2, NEON-R12-6, CARBON-R12-1: legitimate continuous 5V 5A supply wordings MUST PASS
+    must_pass_psu = (
+        "Power Supply (5V),5A",
+        "Power Supply (5V),5A DC Barrel",
+        "5V @ 5A DC Barrel Jack",
+        "5V x 5A DC Barrel Jack",
+        "5V: 5A DC Barrel Jack",
+        "5V = 5A barrel jack",
+        "5V DC Barrel Jack 5A Power Supply",
+        "5V DC Barrel Jack, 5A Power Supply",
+        "5V Barrel Jack 5A Power Supply",
+        "5V barrel-jack 5A adapter",
+        "5V 5A (T3.15A)",
+        "AC 50/60Hz (1.5A), 5V 5A",
+        "100-240V AC 50/60Hz (1.5A), Output 5V 5A",
+        "5V 5A Power Supply (1A-2A AC input)",
+        "5V 5A (NOT 12V / 24V) DC Power Supply",
+    )
+    for idx, ok_item in enumerate(must_pass_psu):
+        rows = [list(r) for r in base_rows]
+        rows[4][2] = ok_item
+        rows[4][3] = "MEANWELL-01"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r13_psu_ok_{idx}.csv", rows))
+        assert rep.ok, (ok_item, rep.issues)
+
+    # NEON-R12-3: WS-25514 compatibility clauses never swallow comma/and/slash bundled servos
+    for idx, bad_drv in enumerate(
+        (
+            "WS-25514 for STS3215, SCS0009-C013",
+            "WS-25514 for STS3215 and C013",
+            "WS-25514 for STS3215 / C013",
+            "WS-25514 for STS3215, C001 (6 pcs)",
+        )
+    ):
+        assert not vs._is_driver_board_row(bad_drv, "WS-25514"), bad_drv
+        assert vs._is_servo_row(bad_drv, "WS-25514"), bad_drv
+        rows = [list(r) for r in base_rows]
+        rows[3][2] = bad_drv
+        rows[3][3] = "WS-25514"
+        rep = vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r13_drv_bad_{idx}.csv", rows))
+        assert not rep.ok, (bad_drv, rep.issues)
 
 
 

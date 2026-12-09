@@ -17,7 +17,7 @@ The **SO-101** is a pair of open-source 6-DOF desktop robotic arms from [TheRobo
 
 ### Portfolio Leverage (Why SO-101 Is Build #1)
 Everything else in the robotics roadmap builds directly on this rig:
-1. **AmazingHand (Build #3):** Uses Feetech `SCS0009` serial-bus servos in the same family; a Waveshare driver board and 5 V power supply carry over sequentially at **$0** incremental cost for standalone hand bring-up (running both SO-101 arms + AmazingHand simultaneously requires a 3rd `WS-25514` board `+$10.60`, since `rustypot` SCS and LeRobot STS cannot share an active half-duplex UART bus).
+1. **AmazingHand (Build #3):** Uses Feetech `SCS0009` serial-bus servos in the same family; a Waveshare driver board and 5 V power supply carry over sequentially at **$0** incremental cost for standalone hand bring-up (running both SO-101 arms + AmazingHand simultaneously requires a 3rd `WS-25514` board `+$10.60` + dedicated `5 V / 5 A` `PSU-5V-5A-5521` `+$10.00` = `+$20.60`, since both SO-101 supplies power the two arms and `rustypot` SCS / LeRobot STS cannot share an active half-duplex UART bus).
 2. **XLeRobot (Phase 2):** Mounts this exact SO-101 pair on a mobile cart (`$541.05` realistic US-retail incremental with Pi 5 kit, or `$413.55` laptop-on-shelf skipping `XLE-06` + `XLE-10B` vs upstream `~$430`/`~$660` Alibaba baseline).
 3. **TK1 (Humanoid):** Uses SO-101 grippers as TK1's hands.
 

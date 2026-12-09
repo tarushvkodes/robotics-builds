@@ -2,6 +2,10 @@
 #ifndef ROCKY_DESK_FIRMWARE_ROCKY_EYES_H_
 #define ROCKY_DESK_FIRMWARE_ROCKY_EYES_H_
 
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ != 0)
+#error "rocky_eyes.h requires IEEE-754 NaN semantics; do not compile with -ffast-math"
+#endif
+
 // Self-contained C++17 expressive eye animator and critically-damped,
 // slew-clamped pan/tilt head controller for the Rocky desk companion.
 // Zero Arduino-only dependencies (requires C++17 for `inline constexpr`):
@@ -86,7 +90,9 @@ inline float clamp_float(
 // PWM pulse width in microseconds, safely clamped to [500, 2500] us.
 // Standard 180-deg MG90S mapping: 1500 us = 0 deg, ~11.111 us/deg (+/-90 deg -> 500..2500 us).
 // Safety semantics:
-//   - NaN angle or invalid center/scale parameters -> safe neutral center (1500 us).
+//   - Non-finite center/scale or non-positive scale -> safe neutral center (1500 us).
+//   - Finite center_us outside [500, 2500] us is clamped to [500, 2500] us;
+//     NaN angle returns that clamped safe_center (1500 us by default).
 //   - +Inf angle (uninverted) -> 2500 us; -Inf angle (uninverted) -> 500 us.
 inline std::uint16_t angle_to_pwm_us(
     float angle_deg,

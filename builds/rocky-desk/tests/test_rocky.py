@@ -891,6 +891,58 @@ def test_firmware_rocky_eyes_compiles_and_passes_host_cpp17(tmp_path: Path) -> N
     )
     assert "ROCKY_CPP_OK" in run_res.stdout
 
+    # OPUS-R12-7: verify ASan+UBSan execution when supported by host toolchain
+    san_bin = tmp_path / "test_rocky_eyes_san"
+    san_compile = subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wpedantic",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            f"-I{FIRMWARE_DIR}",
+            str(src_file),
+            "-o",
+            str(san_bin),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if san_compile.returncode == 0:
+        san_run = subprocess.run(
+            [str(san_bin)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert san_run.returncode == 0, (
+            f"C++17 ASan+UBSan test failed:\nSTDOUT:\n{san_run.stdout}\nSTDERR:\n{san_run.stderr}"
+        )
+        assert "ROCKY_CPP_OK" in san_run.stdout
+
+    # OPUS-R12-7: compiling with -ffast-math or -ffinite-math-only MUST trigger #error
+    for bad_flag in ("-ffast-math", "-ffinite-math-only"):
+        fast_res = subprocess.run(
+            [
+                compiler,
+                "-std=c++17",
+                bad_flag,
+                "-fsyntax-only",
+                "-x",
+                "c++-header",
+                str(FIRMWARE_HEADER),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert fast_res.returncode != 0, (bad_flag, fast_res.stdout, fast_res.stderr)
+        assert "IEEE-754 NaN semantics" in fast_res.stderr, (bad_flag, fast_res.stderr)
+
 
 def test_r6_overflow_angle_clamp_hyphenated_compounds_and_ascii_json_conflict() -> None:
     # CARBON-R5-4: overflowed spoken/text angles (10**400 / 10**5000 deg) must clamp to +/-60/+35/-25
@@ -1470,6 +1522,51 @@ def test_r12_look_center_recovery_non_str_neg_zero_and_redos_timing() -> None:
         rocky_brain.parse_voice_intent(adv)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         assert elapsed_ms < 50.0, elapsed_ms
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected_intent", "expected_angle", "expected_pan", "expected_tilt"),
+    [
+        # NEON-R12-1 & CARBON-R12-2: leading '.' before digit NEVER stripped (no 100x corruption)
+        (".75° left", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("look left — no, .75° right", rocky_brain.Intent.LOOK_RIGHT, 0.75, 0.75, 0.0),
+        ("look left, wait, .5 degrees right", rocky_brain.Intent.LOOK_RIGHT, 0.5, 0.5, 0.0),
+        ("look left, no wait, .25° right", rocky_brain.Intent.LOOK_RIGHT, 0.25, 0.25, 0.0),
+        (".5° right", rocky_brain.Intent.LOOK_RIGHT, 0.5, 0.5, 0.0),
+        (".5° up", rocky_brain.Intent.LOOK_UP, 0.5, 0.0, 0.5),
+        (".5° down", rocky_brain.Intent.LOOK_DOWN, 0.5, 0.0, -0.5),
+        # NEON-R12-1 & CARBON-R12-2: leading '-' before digit or .digit NEVER stripped (rejected)
+        ("-30° left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("-15° left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("-.75° left", rocky_brain.Intent.LOOK_LEFT, None, -45.0, 0.0),
+        ("look left — wait, -15° right", rocky_brain.Intent.LOOK_RIGHT, None, 45.0, 0.0),
+        ("look left — wait, -.75° right", rocky_brain.Intent.LOOK_RIGHT, None, 45.0, 0.0),
+        # NEON-R12-5 & CARBON-R12-2: hyphenated & spatial commands accept leading-dot decimals
+        ("Rocky, look-left .75°", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("Rocky, tilt-up .5°", rocky_brain.Intent.LOOK_UP, 0.5, 0.0, 0.5),
+        ("Rocky, turn-right .75°", rocky_brain.Intent.LOOK_RIGHT, 0.75, 0.75, 0.0),
+        ("look-left .75°", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("look up-left .75°", rocky_brain.Intent.LOOK_UP, 0.75, 0.0, 0.75),
+        ("look top-left .75°", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("look bottom-right .5°", rocky_brain.Intent.LOOK_RIGHT, 0.5, 0.5, 0.0),
+        ("wait—look-left .75°", rocky_brain.Intent.LOOK_LEFT, 0.75, -0.75, 0.0),
+        ("all right, look-right .75°", rocky_brain.Intent.LOOK_RIGHT, 0.75, 0.75, 0.0),
+    ],
+)
+def test_r13_leading_dot_negative_angles_and_hyphenated_commands(
+    cmd: str,
+    expected_intent: Any,
+    expected_angle: float | None,
+    expected_pan: float,
+    expected_tilt: float,
+) -> None:
+    parsed = rocky_brain.parse_voice_intent(cmd)
+    assert parsed.intent == expected_intent, (cmd, parsed)
+    assert parsed.requested_angle_deg == expected_angle, (cmd, parsed)
+    frame = rocky_brain.RockyBrain().handle_command(cmd)
+    assert frame.intent == expected_intent.value, (cmd, frame)
+    assert frame.pan_deg == pytest.approx(expected_pan, abs=1e-6), (cmd, frame)
+    assert frame.tilt_deg == pytest.approx(expected_tilt, abs=1e-6), (cmd, frame)
 
 
 

@@ -57,71 +57,100 @@ _STS3215_STALL_CURRENT_7V4_A: float = 2.7  # Datasheet approximation at 7.4V
 
 
 def _safe_repr(
-    value: object, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+    value: object,
+    *,
+    max_chars: int = 200,
+    _budget: list[int] | None = None,
+    _seen: set[int] | None = None,
 ) -> str:
-    """Format values safely without tripping Python's 4300-digit int->str limit."""
+    """Format values safely with bounded output and without tripping Python's int->str limit."""
     if _budget is None:
         _budget = [32]
     if _seen is None:
         _seen = set()
+    if type(value) is str and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} chars)"
+    if type(value) is bytes and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} bytes)"
     if isinstance(value, int) and not isinstance(value, bool):
         try:
             bits = int.bit_length(value)
             if bits > 1024:
                 digits = int(bits * 0.30103) + 1
-                return f"<int (~{digits} digits)>"
+                out = f"<int (~{digits} digits)>"
+            else:
+                out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, Fraction):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, Fraction):
         try:
-            return (
-                f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
-                f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+            out = (
+                f"Fraction({_safe_repr(value.numerator, max_chars=max_chars, _budget=_budget, _seen=_seen)}, "
+                f"{_safe_repr(value.denominator, max_chars=max_chars, _budget=_budget, _seen=_seen)})"
             )
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, (tuple, list, set, frozenset, dict)):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, (tuple, list, set, frozenset, dict)):
         obj_id = id(value)
         if obj_id in _seen or _budget[0] <= 0:
-            return f"<{type(value).__name__}(...)>"
-        _budget[0] -= 1
-        _seen.add(obj_id)
+            out = f"<{type(value).__name__}(...)>"
+        else:
+            _budget[0] -= 1
+            _seen.add(obj_id)
+            try:
+                if isinstance(value, dict):
+                    pairs: list[str] = []
+                    for k, v in value.items():
+                        if _budget[0] <= 0:
+                            pairs.append("...")
+                            break
+                        _budget[0] -= 1
+                        pairs.append(
+                            f"{_safe_repr(k, max_chars=max_chars, _budget=_budget, _seen=_seen)}: "
+                            f"{_safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)}"
+                        )
+                    out = "{" + ", ".join(pairs) + "}"
+                else:
+                    items: list[str] = []
+                    for v in value:
+                        if _budget[0] <= 0:
+                            items.append("...")
+                            break
+                        _budget[0] -= 1
+                        items.append(
+                            _safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)
+                        )
+                    if isinstance(value, tuple):
+                        inner = ", ".join(items)
+                        out = (
+                            f"({inner},)"
+                            if len(items) == 1 and items != ["..."]
+                            else f"({inner})"
+                        )
+                    elif isinstance(value, list):
+                        out = "[" + ", ".join(items) + "]"
+                    elif isinstance(value, set):
+                        out = "set()" if not items else "{" + ", ".join(items) + "}"
+                    else:
+                        out = (
+                            "frozenset()"
+                            if not items
+                            else "frozenset({" + ", ".join(items) + "})"
+                        )
+            except Exception:  # noqa: BLE001
+                out = f"<{type(value).__name__}>"
+            finally:
+                _seen.discard(obj_id)
+    else:
         try:
-            if isinstance(value, dict):
-                pairs: list[str] = []
-                for k, v in value.items():
-                    if _budget[0] <= 0:
-                        pairs.append("...")
-                        break
-                    _budget[0] -= 1
-                    pairs.append(
-                        f"{_safe_repr(k, _budget=_budget, _seen=_seen)}: "
-                        f"{_safe_repr(v, _budget=_budget, _seen=_seen)}"
-                    )
-                return "{" + ", ".join(pairs) + "}"
-            items: list[str] = []
-            for v in value:
-                if _budget[0] <= 0:
-                    items.append("...")
-                    break
-                _budget[0] -= 1
-                items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
-            if isinstance(value, tuple):
-                inner = ", ".join(items)
-                return f"({inner},)" if len(items) == 1 and items != ["..."] else f"({inner})"
-            if isinstance(value, list):
-                return "[" + ", ".join(items) + "]"
-            if isinstance(value, set):
-                return "set()" if not items else "{" + ", ".join(items) + "}"
-            return "frozenset()" if not items else "frozenset({" + ", ".join(items) + "})"
+            out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-        finally:
-            _seen.discard(obj_id)
-    try:
-        return repr(value)
-    except Exception:  # noqa: BLE001
-        return f"<{type(value).__name__}>"
+            out = f"<{type(value).__name__}>"
+    if max_chars > 0 and len(out) > max_chars:
+        return f"{out[:max_chars]}...(+{len(out) - max_chars} chars)"
+    return out
 
 
 def _require_finite(name: str, value: float) -> float:
@@ -230,9 +259,9 @@ class ChassisTwist:
     omega_rad_s: float
 
     def __post_init__(self) -> None:
-        _require_finite("vx_m_s", self.vx_m_s)
-        _require_finite("vy_m_s", self.vy_m_s)
-        _require_finite("omega_rad_s", self.omega_rad_s)
+        object.__setattr__(self, "vx_m_s", _require_finite("vx_m_s", self.vx_m_s))
+        object.__setattr__(self, "vy_m_s", _require_finite("vy_m_s", self.vy_m_s))
+        object.__setattr__(self, "omega_rad_s", _require_finite("omega_rad_s", self.omega_rad_s))
 
     @property
     def linear_speed_m_s(self) -> float:
@@ -267,11 +296,15 @@ class Pose2D:
     elapsed_s: float = 0.0
 
     def __post_init__(self) -> None:
-        _require_finite("x_m", self.x_m)
-        _require_finite("y_m", self.y_m)
-        _require_finite("yaw_rad", self.yaw_rad)
-        _require_finite_non_negative("distance_m", self.distance_m)
-        _require_finite_non_negative("elapsed_s", self.elapsed_s)
+        object.__setattr__(self, "x_m", _require_finite("x_m", self.x_m))
+        object.__setattr__(self, "y_m", _require_finite("y_m", self.y_m))
+        object.__setattr__(self, "yaw_rad", _require_finite("yaw_rad", self.yaw_rad))
+        object.__setattr__(
+            self, "distance_m", _require_finite_non_negative("distance_m", self.distance_m)
+        )
+        object.__setattr__(
+            self, "elapsed_s", _require_finite_non_negative("elapsed_s", self.elapsed_s)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +355,9 @@ class OmniBaseGeometry:
             _require_finite(f"wheel_azimuths_rad[{idx}]", angle)
             for idx, angle in enumerate(self.wheel_azimuths_rad)
         )
+        object.__setattr__(self, "wheel_radius_m", wheel_r)
+        object.__setattr__(self, "base_radius_m", base_r)
+        object.__setattr__(self, "max_wheel_rad_s", max_w)
         object.__setattr__(self, "wheel_azimuths_rad", azimuths)
 
         # Period-safe, scale-free geometric determinant |D| = |det(J) * R^3 / L|.
@@ -579,31 +615,31 @@ class OmniOdometry:
     def step_twist(self, twist: ChassisTwist, dt_s: float) -> Pose2D:
         """Integrate one timestep using exact SE(2) constant-twist kinematics."""
         dt = _require_finite_non_negative("dt_s", dt_s)
-        _require_finite("twist.vx_m_s", twist.vx_m_s)
-        _require_finite("twist.vy_m_s", twist.vy_m_s)
-        _require_finite("twist.omega_rad_s", twist.omega_rad_s)
+        vx = _require_finite("twist.vx_m_s", twist.vx_m_s)
+        vy = _require_finite("twist.vy_m_s", twist.vy_m_s)
+        omega = _require_finite("twist.omega_rad_s", twist.omega_rad_s)
         if dt == 0.0:
             return self.pose
 
-        dtheta = twist.omega_rad_s * dt
+        dtheta = omega * dt
         _require_finite("dtheta", dtheta)
         if abs(dtheta) > 1e-9:
             sin_dt = math.sin(dtheta)
             one_minus_cos = 1.0 - math.cos(dtheta)
-            dx_body = (twist.vx_m_s * sin_dt - twist.vy_m_s * one_minus_cos) / twist.omega_rad_s
-            dy_body = (twist.vx_m_s * one_minus_cos + twist.vy_m_s * sin_dt) / twist.omega_rad_s
+            dx_body = (vx * sin_dt - vy * one_minus_cos) / omega
+            dy_body = (vx * one_minus_cos + vy * sin_dt) / omega
         else:
             # Smooth Taylor expansion around dtheta = 0 avoids 0/0 cancellation.
             half_dtheta = 0.5 * dtheta
-            dx_body = (twist.vx_m_s - twist.vy_m_s * half_dtheta) * dt
-            dy_body = (twist.vy_m_s + twist.vx_m_s * half_dtheta) * dt
+            dx_body = (vx - vy * half_dtheta) * dt
+            dy_body = (vy + vx * half_dtheta) * dt
 
         cos_yaw = math.cos(self.pose.yaw_rad)
         sin_yaw = math.sin(self.pose.yaw_rad)
         dx_world = dx_body * cos_yaw - dy_body * sin_yaw
         dy_world = dx_body * sin_yaw + dy_body * cos_yaw
 
-        arc_step_m = twist.linear_speed_m_s * dt
+        arc_step_m = math.hypot(vx, vy) * dt
         next_pose = Pose2D(
             x_m=self.pose.x_m + dx_world,
             y_m=self.pose.y_m + dy_world,
@@ -652,12 +688,16 @@ class PowerProfile:
             val = _require_finite(label, duty)
             if not (0.0 <= val <= 1.0):
                 raise ValueError(f"{label} must be within [0.0, 1.0] (got {_safe_repr(duty)}).")
-        _require_finite_non_negative("sbc_load_w", self.sbc_load_w)
+            object.__setattr__(self, label, val)
+        object.__setattr__(
+            self, "sbc_load_w", _require_finite_non_negative("sbc_load_w", self.sbc_load_w)
+        )
         cams = _require_int_min("camera_count", self.camera_count, 0)
         if cams > _MAX_CAMERA_COUNT:
             raise ValueError(
                 f"camera_count={_safe_repr(self.camera_count)} exceeds supported limit {_MAX_CAMERA_COUNT}."
             )
+        object.__setattr__(self, "camera_count", cams)
         if not isinstance(self.include_onboard_sbc, bool):
             raise TypeError(
                 f"include_onboard_sbc must be a bool (got {_safe_repr(self.include_onboard_sbc)})."
@@ -727,12 +767,14 @@ class BatterySpec:
                 f"nominal_voltage_v={_safe_repr(self.nominal_voltage_v)} V exceeds supported limit "
                 f"{_MAX_BATTERY_VOLTAGE_V:.1f} V."
             )
+        object.__setattr__(self, "nominal_voltage_v", v_nom)
         cap_ah = _require_finite_positive("capacity_ah", self.capacity_ah)
         if cap_ah > _MAX_BATTERY_CAPACITY_AH:
             raise ValueError(
                 f"capacity_ah={_safe_repr(self.capacity_ah)} Ah exceeds supported limit "
                 f"{_MAX_BATTERY_CAPACITY_AH:.1f} Ah."
             )
+        object.__setattr__(self, "capacity_ah", cap_ah)
         for label, cur in (
             ("bms_max_current_a", self.bms_max_current_a),
             ("fuse_rating_a", self.fuse_rating_a),
@@ -746,6 +788,7 @@ class BatterySpec:
                 raise ValueError(
                     f"{label}={_safe_repr(cur)} A exceeds supported limit {_MAX_CURRENT_RATING_A:.1f} A."
                 )
+            object.__setattr__(self, label, val)
         for label, rail_v in (("servo_rail_v", self.servo_rail_v), ("logic_rail_v", self.logic_rail_v)):
             val = _require_finite_positive(label, rail_v)
             if val < _MIN_RAIL_VOLTAGE_V or val > _MAX_BATTERY_VOLTAGE_V:
@@ -759,17 +802,20 @@ class BatterySpec:
                     f"nominal_voltage_v={v_nom:.2f} V cannot step-down regulate {label}={val:.2f} V "
                     f"(requires >= {min_in_v:.2f} V including {_MIN_BUCK_DROPOUT_V:.1f} V buck headroom)."
                 )
+            object.__setattr__(self, label, val)
         coil_w = _require_finite_non_negative("contactor_coil_w", self.contactor_coil_w)
         if coil_w > _MAX_CONTACTOR_COIL_W:
             raise ValueError(
                 f"contactor_coil_w={_safe_repr(self.contactor_coil_w)} W exceeds supported limit "
                 f"{_MAX_CONTACTOR_COIL_W:.1f} W."
             )
+        object.__setattr__(self, "contactor_coil_w", coil_w)
         buck_n = _require_int_min("servo_buck_count", self.servo_buck_count, 1)
         if buck_n > _MAX_BUCK_COUNT:
             raise ValueError(
                 f"servo_buck_count={_safe_repr(self.servo_buck_count)} exceeds limit {_MAX_BUCK_COUNT}."
             )
+        object.__setattr__(self, "servo_buck_count", buck_n)
 
         for label, frac in (
             ("usable_dod", self.usable_dod),
@@ -780,6 +826,7 @@ class BatterySpec:
             val = _require_finite(label, frac)
             if not (0.0 < val <= 1.0):
                 raise ValueError(f"{label} must be finite and in (0, 1] (got {_safe_repr(frac)}).")
+            object.__setattr__(self, label, val)
 
         if not math.isfinite(self.nominal_wh) or not math.isfinite(self.usable_wh):
             raise ValueError("Battery energy calculation overflowed to non-finite Wh.")

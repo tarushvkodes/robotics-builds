@@ -68,71 +68,100 @@ _SCS0009_PREFIX_RE = re.compile(r"^SCS0009[-_\s]*")
 
 
 def _safe_repr(
-    value: object, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+    value: object,
+    *,
+    max_chars: int = 200,
+    _budget: list[int] | None = None,
+    _seen: set[int] | None = None,
 ) -> str:
-    """Format values safely without tripping Python's 4300-digit int->str limit."""
+    """Format values safely with bounded output and without tripping Python's int->str limit."""
     if _budget is None:
         _budget = [32]
     if _seen is None:
         _seen = set()
+    if type(value) is str and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} chars)"
+    if type(value) is bytes and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} bytes)"
     if isinstance(value, int) and not isinstance(value, bool):
         try:
             bits = int.bit_length(value)
             if bits > 1024:
                 digits = int(bits * 0.30103) + 1
-                return f"<int (~{digits} digits)>"
+                out = f"<int (~{digits} digits)>"
+            else:
+                out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, Fraction):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, Fraction):
         try:
-            return (
-                f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
-                f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+            out = (
+                f"Fraction({_safe_repr(value.numerator, max_chars=max_chars, _budget=_budget, _seen=_seen)}, "
+                f"{_safe_repr(value.denominator, max_chars=max_chars, _budget=_budget, _seen=_seen)})"
             )
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, (tuple, list, set, frozenset, dict)):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, (tuple, list, set, frozenset, dict)):
         obj_id = id(value)
         if obj_id in _seen or _budget[0] <= 0:
-            return f"<{type(value).__name__}(...)>"
-        _budget[0] -= 1
-        _seen.add(obj_id)
+            out = f"<{type(value).__name__}(...)>"
+        else:
+            _budget[0] -= 1
+            _seen.add(obj_id)
+            try:
+                if isinstance(value, dict):
+                    pairs: list[str] = []
+                    for k, v in value.items():
+                        if _budget[0] <= 0:
+                            pairs.append("...")
+                            break
+                        _budget[0] -= 1
+                        pairs.append(
+                            f"{_safe_repr(k, max_chars=max_chars, _budget=_budget, _seen=_seen)}: "
+                            f"{_safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)}"
+                        )
+                    out = "{" + ", ".join(pairs) + "}"
+                else:
+                    items: list[str] = []
+                    for v in value:
+                        if _budget[0] <= 0:
+                            items.append("...")
+                            break
+                        _budget[0] -= 1
+                        items.append(
+                            _safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)
+                        )
+                    if isinstance(value, tuple):
+                        inner = ", ".join(items)
+                        out = (
+                            f"({inner},)"
+                            if len(items) == 1 and items != ["..."]
+                            else f"({inner})"
+                        )
+                    elif isinstance(value, list):
+                        out = "[" + ", ".join(items) + "]"
+                    elif isinstance(value, set):
+                        out = "set()" if not items else "{" + ", ".join(items) + "}"
+                    else:
+                        out = (
+                            "frozenset()"
+                            if not items
+                            else "frozenset({" + ", ".join(items) + "})"
+                        )
+            except Exception:  # noqa: BLE001
+                out = f"<{type(value).__name__}>"
+            finally:
+                _seen.discard(obj_id)
+    else:
         try:
-            if isinstance(value, dict):
-                pairs: list[str] = []
-                for k, v in value.items():
-                    if _budget[0] <= 0:
-                        pairs.append("...")
-                        break
-                    _budget[0] -= 1
-                    pairs.append(
-                        f"{_safe_repr(k, _budget=_budget, _seen=_seen)}: "
-                        f"{_safe_repr(v, _budget=_budget, _seen=_seen)}"
-                    )
-                return "{" + ", ".join(pairs) + "}"
-            items: list[str] = []
-            for v in value:
-                if _budget[0] <= 0:
-                    items.append("...")
-                    break
-                _budget[0] -= 1
-                items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
-            if isinstance(value, tuple):
-                inner = ", ".join(items)
-                return f"({inner},)" if len(items) == 1 and items != ["..."] else f"({inner})"
-            if isinstance(value, list):
-                return "[" + ", ".join(items) + "]"
-            if isinstance(value, set):
-                return "set()" if not items else "{" + ", ".join(items) + "}"
-            return "frozenset()" if not items else "frozenset({" + ", ".join(items) + "})"
+            out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-        finally:
-            _seen.discard(obj_id)
-    try:
-        return repr(value)
-    except Exception:  # noqa: BLE001
-        return f"<{type(value).__name__}>"
+            out = f"<{type(value).__name__}>"
+    if max_chars > 0 and len(out) > max_chars:
+        return f"{out[:max_chars]}...(+{len(out) - max_chars} chars)"
+    return out
 
 
 def _safe_label(value: object) -> str:
@@ -178,28 +207,46 @@ def _require_finite_float(
 
 
 def _require_int(name: str, value: object) -> int:
-    """Validate that ``value`` is an integer (rejecting bool and spoofed ints)."""
+    """Validate that ``value`` is an integer and return a plain Python int (rejecting bool and spoofed ints)."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer, got {_safe_repr(value)}.")
     try:
-        int.__index__(value)
+        ival = int.__index__(value)
     except TypeError as exc:
         raise TypeError(f"{name} must be an integer, got {_safe_repr(value)}.") from exc
-    return value
+    return ival
 
 
 def _require_hand_side(hand_side: object) -> HandSide:
-    """Validate that ``hand_side`` is strictly lowercase 'right' or 'left'."""
-    if not isinstance(hand_side, str) or hand_side not in ("right", "left"):
-        raise ValueError(f"Invalid hand side {_safe_repr(hand_side)}; expected 'right' or 'left'.")
-    return hand_side  # type: ignore[return-value]
+    """Validate that ``hand_side`` is strictly lowercase 'right' or 'left' and return a plain str."""
+    raw: str | None = None
+    if isinstance(hand_side, str):
+        try:
+            raw = str.__str__(hand_side)
+        except Exception:  # noqa: BLE001
+            raw = None
+    if raw == "right":
+        return "right"
+    if raw == "left":
+        return "left"
+    raise ValueError(f"Invalid hand side {_safe_repr(hand_side)}; expected 'right' or 'left'.")
 
 
 def _format_voltage_precise(v: float) -> str:
-    """Format voltage with enough precision to distinguish near-boundary rejections (e.g. 3.999 V)."""
-    if abs(round(v, 2) - v) > 1e-6:
-        return f"{v:.4f}".rstrip("0").rstrip(".")
-    return f"{v:.2f}"
+    """Format voltage cleanly without rounding out-of-range values onto [4.0, 7.4] or emitting '-0.00'."""
+    if v == 0.0:
+        return "0.00"
+    formatted_2 = f"{v:.2f}"
+    if abs(float(formatted_2) - v) <= 1e-12:
+        return "0.00" if formatted_2 == "-0.00" else formatted_2
+    if (
+        formatted_2 != "-0.00"
+        and abs(round(v, 2) - v) <= 1e-6
+        and not (SCS0009_MIN_VOLTAGE_V <= float(formatted_2) <= SCS0009_MAX_VOLTAGE_V)
+        and abs(v) >= 0.01
+    ):
+        return formatted_2
+    return repr(v)
 
 
 def _finite_float_arg(raw: str) -> float:
@@ -257,6 +304,14 @@ class DifferentialKinematicsParams:
         abd_max = _require_finite_float("abd_max_deg", self.abd_max_deg)
         servo_min = _require_finite_float("servo_min_deg", self.servo_min_deg)
         servo_max = _require_finite_float("servo_max_deg", self.servo_max_deg)
+        object.__setattr__(self, "k_flex", k_flex)
+        object.__setattr__(self, "k_abd", k_abd)
+        object.__setattr__(self, "flex_min_deg", flex_min)
+        object.__setattr__(self, "flex_max_deg", flex_max)
+        object.__setattr__(self, "abd_min_deg", abd_min)
+        object.__setattr__(self, "abd_max_deg", abd_max)
+        object.__setattr__(self, "servo_min_deg", servo_min)
+        object.__setattr__(self, "servo_max_deg", servo_max)
         if k_flex <= 0.0 or k_abd <= 0.0:
             raise ValueError("Kinematics transmission gains k_flex and k_abd must be positive.")
         if flex_min >= flex_max:
@@ -373,39 +428,6 @@ def _feasible_uv_polygon(
     return [(float(u), float(v)) for u, v in _feasible_uv_polygon_exact(p, lateral_sign)]
 
 
-def _is_point_closer(
-    cand: tuple[float, float],
-    best: tuple[float, float],
-    qx_q: float,
-    qy_q: float,
-    exp_p: int,
-    exp_q: int,
-) -> bool:
-    """Return True iff ||cand - q||^2 < ||best - q||^2 without overflow or cancellation."""
-    cx_p = math.ldexp(cand[0], -exp_p)
-    cy_p = math.ldexp(cand[1], -exp_p)
-    bx_p = math.ldexp(best[0], -exp_p)
-    by_p = math.ldexp(best[1], -exp_p)
-    dx_p = cx_p - bx_p
-    dy_p = cy_p - by_p
-    if dx_p == 0.0 and dy_p == 0.0:
-        return False
-    sx_p = cx_p + bx_p
-    sy_p = cy_p + by_p
-    # Exact identity: ||c - q||^2 - ||b - q||^2 = (c - b).(c + b) - 2*(c - b).q
-    quad = dx_p * sx_p + dy_p * sy_p  # scale 2^(2 * exp_p)
-    lin = -2.0 * (dx_p * qx_q + dy_p * qy_q)  # scale 2^(exp_p + exp_q)
-    if exp_p >= exp_q:
-        diff = quad + math.ldexp(lin, exp_q - exp_p)
-        if diff != 0.0:
-            return diff < 0.0
-        return lin < 0.0
-    diff = lin + math.ldexp(quad, exp_p - exp_q)
-    if diff != 0.0:
-        return diff < 0.0
-    return quad < 0.0
-
-
 def _project_pose_exact(
     flex_deg: float,
     abd_deg: float,
@@ -451,23 +473,6 @@ def _project_pose_exact(
     return best_pt
 
 
-def _project_pose_to_polygon(
-    flex_deg: float,
-    abd_deg: float,
-    p: DifferentialKinematicsParams,
-    lateral_sign: float,
-) -> tuple[float, float]:
-    """Return the closest feasible (flex_deg, abd_deg) inside both joint limits and servo window."""
-    bx, by = _project_pose_exact(flex_deg, abd_deg, p, lateral_sign)
-    try:
-        out = (float(bx), float(by))
-    except OverflowError as exc:
-        raise ValueError("Projected finger pose overflowed finite IEEE-754 float.") from exc
-    if not (math.isfinite(out[0]) and math.isfinite(out[1])):
-        raise ValueError("Projected finger pose overflowed finite IEEE-754 float.")
-    return out
-
-
 @dataclass(frozen=True)
 class FingerPose:
     """2-DOF finger pose in degrees (flexion positive = closing, abduction positive = outward)."""
@@ -476,8 +481,8 @@ class FingerPose:
     abd_deg: float = 0.0
 
     def __post_init__(self) -> None:
-        _require_finite_float("flex_deg", self.flex_deg)
-        _require_finite_float("abd_deg", self.abd_deg)
+        object.__setattr__(self, "flex_deg", _require_finite_float("flex_deg", self.flex_deg))
+        object.__setattr__(self, "abd_deg", _require_finite_float("abd_deg", self.abd_deg))
 
 
 @dataclass(frozen=True)
@@ -500,9 +505,9 @@ class HandConfig:
     servo_variant: str = SCS0009_ALLOWED_VARIANT
 
     def __post_init__(self) -> None:
-        _require_hand_side(self.side)
+        object.__setattr__(self, "side", _require_hand_side(self.side))
         if self.start_id is not None:
-            _require_int("start_id", self.start_id)
+            object.__setattr__(self, "start_id", _require_int("start_id", self.start_id))
 
     def resolved_start_id(self) -> int:
         if self.start_id is not None:
@@ -569,7 +574,12 @@ def validate_servo_variant(variant: str) -> str:
     """
     if not isinstance(variant, str):
         raise ServoVariantError(f"SCS0009 variant must be a string, got {_safe_repr(variant)}.")
-    raw_upper = variant.strip().upper()
+    try:
+        raw_upper = str.__str__(variant).strip().upper()
+    except Exception as exc:
+        raise ServoVariantError(
+            f"SCS0009 variant must be a string, got {_safe_repr(variant)}."
+        ) from exc
     normalized = _SCS0009_PREFIX_RE.sub("", raw_upper)
     if normalized in SCS0009_FORBIDDEN_VARIANTS:
         raise ServoVariantError(
@@ -578,7 +588,7 @@ def validate_servo_variant(variant: str) -> str:
         )
     if normalized != SCS0009_ALLOWED_VARIANT:
         raise ServoVariantError(
-            f"Unsupported SCS0009 variant '{raw_upper}'. "
+            f"Unsupported SCS0009 variant {_safe_repr(raw_upper)}. "
             f"Expected single-axis '{SCS0009_ALLOWED_VARIANT}' (or 'SCS0009-{SCS0009_ALLOWED_VARIANT}')."
         )
     return normalized
@@ -714,15 +724,18 @@ def validate_bus_topology(
                 raise BusCollisionError(
                     f"Bus ID collision between AmazingHand ({hand.side}) SCS0009 IDs and "
                     f"SO-101 STS3215 IDs on shared bus '{effective_bus}': colliding IDs {_safe_repr(overlap)}. "
-                    "Use a dedicated Waveshare driver board (~$10.60, WS-25514) for AmazingHand: "
-                    "rustypot SCS and LeRobot STS cannot share an active half-duplex UART bus."
+                    "Use a dedicated 3rd Waveshare driver board ($10.60, WS-25514) + dedicated "
+                    "5 V / 5 A PSU ($10.00, PSU-5V-5A-5521; +$20.60 total) for simultaneous "
+                    "2-arm + AmazingHand operation: rustypot SCS and LeRobot STS cannot share "
+                    "an active half-duplex UART bus."
                 )
             if not allow_mixed_protocol:
                 raise BusCollisionError(
                     f"Mixed-protocol bus error on '{effective_bus}': AmazingHand uses Feetech SCS "
                     "(big-endian, rustypot) while SO-101 uses Feetech STS (little-endian, LeRobot) "
                     "and cannot share an active half-duplex UART bus. Use a dedicated 3rd Waveshare "
-                    "driver board (~$10.60, WS-25514), or pass allow_mixed_protocol=True / "
+                    "driver board ($10.60, WS-25514) + dedicated 5 V / 5 A PSU ($10.00, "
+                    "PSU-5V-5A-5521; +$20.60 total), or pass allow_mixed_protocol=True / "
                     "--allow-mixed-protocol only for sequential bench testing."
                 )
             if effective_bus not in warned_buses:
@@ -730,8 +743,9 @@ def validate_bus_topology(
                 warnings.append(
                     f"Mixed-protocol warning on bus '{effective_bus}': AmazingHand uses Feetech SCS "
                     "(big-endian, rustypot) while SO-101 uses Feetech STS (little-endian, LeRobot). "
-                    "Acknowledged for sequential bench testing only; simultaneous arm+hand control "
-                    "requires a dedicated 3rd Waveshare driver board (~$10.60, WS-25514)."
+                    "Acknowledged for sequential bench testing only; simultaneous 2-arm + hand "
+                    "control requires a dedicated 3rd Waveshare driver board ($10.60, WS-25514) + "
+                    "dedicated 5 V / 5 A PSU ($10.00, PSU-5V-5A-5521; +$20.60 total)."
                 )
 
     return BusValidationReport(
@@ -783,11 +797,12 @@ def finger_to_servos(
     """
     valid_side = _require_hand_side(hand_side)
     p = params or DifferentialKinematicsParams()
-    flex_deg = _require_finite_float("flex_deg", flex_deg)
-    abd_deg = _require_finite_float("abd_deg", abd_deg)
+    orig_flex = _require_finite_float("flex_deg", flex_deg)
+    orig_abd = _require_finite_float("abd_deg", abd_deg)
+    flex_deg, abd_deg = orig_flex, orig_abd
     clamped = False
     if clamp:
-        clamped_pose, pose_clamped = clamp_finger_pose(FingerPose(flex_deg, abd_deg), p)
+        clamped_pose, pose_clamped = clamp_finger_pose(FingerPose(orig_flex, orig_abd), p)
         flex_deg, abd_deg = clamped_pose.flex_deg, clamped_pose.abd_deg
         clamped = clamped or pose_clamped
 
@@ -811,7 +826,10 @@ def finger_to_servos(
             b_c, c_b = _clamp(servo_b, p.servo_min_deg, p.servo_max_deg)
         if c_a or c_b:
             clamped = True
-            proj_fx, proj_fy = _project_pose_exact(flex_deg, abd_deg, p, lateral_sign)
+            # Project the original unclamped query directly onto the exact clipped feasible
+            # polygon so out-of-box queries that also violate the servo diamond do not suffer
+            # pre-clamping Euclidean distortion.
+            proj_fx, proj_fy = _project_pose_exact(orig_flex, orig_abd, p, lateral_sign)
             kf = Fraction(p.k_flex)
             ka = Fraction(p.k_abd)
             sign_f = Fraction(1 if lateral_sign > 0.0 else -1)

@@ -68,14 +68,17 @@ EXPECTED_BOM_HEADERS: tuple[str, ...] = (
 
 _DEC_NUM = (
     r"(?:(?<!\d[.,·])(?<![\d.])(?:[1-9]\d{0,2}(?:,\d{3})+|\d+(?:[.,·]\d+)?)"
-    r"|(?<![\d.,·])\.\d+|(?<![A-Za-z0-9.,·])[,·]\d+)(?![.,·]\d)"
+    r"|(?<![\d.,·])\.\d+|(?<![A-Za-z0-9.,·\)\]])[,·]\d+)(?![.,·]\d)"
 )
 _V_SPEC = (
     rf"(?:DC\s*)?(?:(?<![A-Za-z0-9.,·-]){_DEC_NUM}\s*[-–~]\s*)?"
     rf"{_DEC_NUM}\s*-?\s*V(?:DC|OUT|OLTS?|\s+DC)?(?![A-Z])"
 )
 _AMP_SPEC = rf"{_DEC_NUM}\s*-?\s*(?:mA|A)(?:MP(?:S|ERES?)?)?(?![A-Z])"
-_AMP_RANGE_SPEC = rf"(?:{_AMP_SPEC}(?:\s*[-–/~]\s*{_AMP_SPEC})?|{_DEC_NUM}\s*[-–/~]\s*{_AMP_SPEC})"
+_AMP_RANGE_SPEC = (
+    rf"(?:{_AMP_SPEC}(?:(?:\s*[-–/~]\s*|\s+to\s+){_AMP_SPEC})?"
+    rf"|{_DEC_NUM}(?:\s*[-–/~]\s*|\s+to\s+){_AMP_SPEC})"
+)
 _WATT_SPEC = rf"{_DEC_NUM}\s*-?\s*W(?:ATTS?)?(?![A-Z])"
 _POWER_ATOM = rf"(?:{_AMP_SPEC}|{_WATT_SPEC})"
 _POWER_QUAL = r"(?:(?:rated(?:\s+at)?|output|at(?:\s+max\.?)?|up\s+to|max\.?)\s+)"
@@ -160,11 +163,12 @@ _NEGATED_VOLT_RE = re.compile(
     rf"|{_NEG_PREFIX_ALLOW_AND}{_V_SPEC}"
     rf"(?:\s*,\s*{_BARE_CONT_V})*(?:\s*,?\s+\bAND\b\s+{_BARE_CONT_V})+"
     # Branch 3b: bare negated voltage with optional OR/NOR (stripping paired amps cleanly)
-    # or closed-bracket bare comma continuations (never spaced '/' contrasts).
+    # or closed-bracket bare comma/slash continuations (never unbracketed spaced '/' contrasts).
     rf"|{_NEG_PREFIX}{_V_SPEC}"
     rf"(?:"
     rf"(?:\s*,\s*{_BARE_CONT_V})*(?:\s*,?\s+\b(?:OR|NOR)\b\s+{_V_SPEC}(?:{_PAIRED_POWER_TAIL})?{_OR_NOT_POS_RAIL})+"
     rf"|(?:\s*,\s*{_BARE_CONT_V})+(?=\s*[)\];])"
+    rf"|(?:\s*/\s*{_BARE_CONT_V})+(?=\s*[)\];])"
     rf")?",
     re.IGNORECASE,
 )
@@ -189,16 +193,17 @@ _NEGATED_RATIO_RE = re.compile(
     re.IGNORECASE,
 )
 _AC_MAINS_AMP_TAIL = (
-    rf"(?:(?:\s*[,/;]\s*|\s+)(?:(?:47|50)\s*[-–~/]\s*(?:60|63)\s*Hz(?:\s*[,/;]\s*|\s+)?)?"
-    rf"(?:(?:max\.?|up\s+to)\s+)?{_AMP_RANGE_SPEC}(?:\s+(?:max\.?|ac|input))*"
-    rf"|(?:\s*[,/;]\s*|\s+)(?:47|50)\s*[-–~/]\s*(?:60|63)\s*Hz)?"
+    rf"(?:(?:\s*[,/;]\s*|\s+)(?:\(\s*)?(?:(?:47|50)\s*[-–~/]\s*(?:60|63)\s*Hz(?:\s*\))?(?:\s*[,/;]\s*|\s+)?)?"
+    rf"(?:\(\s*)?(?:(?:max\.?|up\s+to)\s+)?{_AMP_RANGE_SPEC}(?:\s+(?:max\.?|ac|input))*(?:\s*\))?"
+    rf"|(?:\s*[,/;]\s*|\s+)(?:\(\s*)?(?:47|50)\s*[-–~/]\s*(?:60|63)\s*Hz(?:\s*\))?)?"
 )
 _AC_MAINS_VOLT_RE = re.compile(
     rf"(?:(?:\bAC\s*)?(?<!\d[.,·])(?<![\d.])(?:85|90|100|110|115|120|200|210|220|230)\s*(?:V(?:AC|OLTS?)?)?\s*[-–~/]\s*"
     rf"(?:220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?:\s*(?:AC|~))?(?![A-Z])"
     rf"(?!\s*DC\b(?!\s*{_DEC_NUM}\s*-?\s*V(?:DC|OUT|OLTS?)?(?![A-Z])))"
     rf"|\bAC\s*(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|OLTS?)?(?:\s*~)?(?![A-Z])"
-    rf"|(?<!\d[.,·])(?<![\d.])(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|\s*AC|\s*~)(?![A-Z]))"
+    rf"|(?<!\d[.,·])(?<![\d.])(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)\s*-?\s*V(?:AC|\s*AC|\s*~)(?![A-Z])"
+    rf"|\b(?:AC\s+)?(?:47|50)\s*[-–~/]\s*(?:60|63)\s*Hz)"
     rf"{_AC_MAINS_AMP_TAIL}",
     re.IGNORECASE,
 )
@@ -211,28 +216,56 @@ _TRAILING_AMP_AHEAD = (
     rf"(?:[tf]\s*-?\s*)?{_DEC_NUM}\s*-?\s*(?:mA|A)(?![A-Z])"
 )
 _VOLT_END_RE = re.compile(
-    rf"{_V_SPEC}(?:\s*[/,;-]\s*|\s+)$",
+    rf"{_V_SPEC}\s*[\)\]]?(?:\s*[/,;@:=x×*\-–—−~]\s*|\s+)$",
     re.IGNORECASE,
 )
+_SHORT_TERM_QUAL = (
+    r"(?:max\.?\s+)?(?:peak|pk\.?|surge|inrush|burst|transient|momentary|"
+    r"short[-\s]?term|intermittent|pulsed?|inst(?:antaneous)?)"
+    r"(?:\s+(?:surge|current|load|rating|output))?s?"
+    r"|ocp|over[-\s]?current(?:\s+(?:protection|limit|trip))?|trip(?:\s+point)?"
+)
+_CONNECTOR_NOUN = (
+    r"(?:dc\s+)?(?:barrel(?:[-\s]+(?:jack|plug|connector|cable|cord))?|"
+    r"cable|cord|wire|jack|plug(?!-in\b)|connector|lead|harness)s?"
+)
+_BARREL_DIM_PREFIX = r"\d+(?:[.,·]\d+)?\s*[x×]\s*\d+(?:[.,·]\d+)?\s*(?:mm\s+)?"
+_PART_COMPONENT_NOUN = (
+    r"(?:(?:rocker|toggle|power|inline|in-line|on[/\s-]?off|slide|push|dip|rotary|master)\s+)?switch(?:es)?"
+    r"|(?:(?:screw|barrier|spring|pluggable|phoenix|wago|pcb)\s+)?terminal(?:\s+blocks?|s)?"
+    r"|(?:(?:solid[-\s]?state|ssr|spst|spdt|dpdt|automotive|dc|power)\s+)?relays?"
+    r"|(?:(?:power|n-?channel|p-?channel)\s+)?(?:mosfets?|fets?|igbts?|transistors?)"
+    r"|(?:(?:schottky|flyback|tvs|zener|rectifier|power|protection)\s+)?(?:diodes?|rectifiers?)"
+    r"|(?:(?:charger|charging|regulator|buck|boost|driver|controller|protection|bms|pmic|switching|pwm)\s+)?(?:ics?|chips?)"
+    r"|(?:(?:li-?ion|li-?po|lifepo4|lead[-\s]?acid|nimh|rechargeable|backup|internal)\s+)?(?:batter(?:y|ies)(?!\s+chargers?\b)|cells?)"
+    r"|(?:(?:power|inline|panel|chassis|pcb)\s+)?(?:sockets?|receptacles?|headers?|busbars?|traces?|contacts?|pins?)"
+    r"|breakers?|circuit\s+breakers?"
+)
 _NON_OUTPUT_AMP_SUFFIX_RE = re.compile(
-    rf"{_AMP_SPEC}(?:"
+    rf"{_AMP_RANGE_SPEC}(?:"
     rf"(?:\s*[-/]\s*|\s+)(?:"
-    rf"(?:max\.?\s+)?(?:peak|surge|inrush|burst|transient)(?:\s+(?:surge|current|load|rating|output))?s?"
-    rf"|ocp|over[-\s]?current(?:\s+(?:protection|limit|trip))?|trip(?:\s+point)?"
+    rf"{_SHORT_TERM_QUAL}"
     rf"|protection(?!\s+(?:circuit|{_PSU_NOUN_AHEAD}))"
     rf"|(?:max\.?\s+)?(?:(?:ac|dc)\s+)?input(?:\s+current)?(?!{_TRAILING_AMP_AHEAD})"
     rf"|(?:(?:[tf]-?)?fuse(?:\s+holder)?|breaker)s?(?!{_TRAILING_AMP_AHEAD})"
-    rf"|(?P<conn>(?:rated\s+)?(?:dc\s+)?(?:barrel(?:\s+(?:jack|plug|connector|cable|cord))?|"
-    rf"cable|cord|wire|jack|plug(?!-in\b)|connector|lead|harness)s?)"
+    rf"|rated\b(?:\s*[-/]\s*|\s+)(?:{_BARREL_DIM_PREFIX})?(?:{_CONNECTOR_NOUN}|{_PART_COMPONENT_NOUN})(?!{_TRAILING_AMP_AHEAD})"
+    rf"|(?:(?:\d+\s*-?\s*)?awg\s+)(?:wire|cable|cord|lead)s?"
+    rf"|{_CONNECTOR_NOUN}\s+rating\b(?!{_TRAILING_AMP_AHEAD})"
+    rf"|{_PART_COMPONENT_NOUN}(?!{_TRAILING_AMP_AHEAD}|\s+{_PSU_NOUN_AHEAD})"
+    rf"|(?P<conn>(?:rated\s+)?{_CONNECTOR_NOUN})"
     rf"(?!\s+(?:rated(?:\s+(?:at|for))?|rating)\b|{_TRAILING_AMP_AHEAD}|\s+{_PSU_NOUN_AHEAD})"
     rf")\b"
+    rf"|\s+for\s+{_DEC_NUM}\s*(?:ms|msec|s|sec(?:ond)?s?|min(?:ute)?s?)\b"
+    rf"|\s*(?:@|\bat\b)\s*{_DEC_NUM}\s*%(?:\s*duty(?:\s+cycle)?)?"
+    rf"|\s+{_DEC_NUM}\s*%\s*duty(?:\s+cycle)?\b"
     rf"|\s*[-/]\s*(?:[tf]-?)?fused\b"
     rf"|\s+(?:[tf]-?)?fused\b(?!\s+(?:at|for|to)\b|\s+{_PSU_NOUN_AHEAD})"
     rf"|\s*[\(\[]\s*(?:"
-    rf"(?:max\.?\s+)?(?:peak|surge|inrush|burst|transient)(?:\s+(?:surge|current|load|rating|output))?s?"
-    rf"|ocp|over[-\s]?current(?:\s+(?:protection|limit|trip))?|trip(?:\s+point)?|protection"
+    rf"{_SHORT_TERM_QUAL}|protection"
     rf"|(?:max\.?\s+)?(?:(?:ac|dc)\s+)?input(?:\s+current)?"
     rf"|(?:[tf]-?)?fused?s?|breaker"
+    rf"|(?:for\s+)?{_DEC_NUM}\s*(?:ms|msec|s|sec(?:ond)?s?|min(?:ute)?s?|%\s*duty(?:\s+cycle)?)"
+    rf"|(?:rated\s+)?(?:{_BARREL_DIM_PREFIX})?(?:{_CONNECTOR_NOUN}|{_PART_COMPONENT_NOUN})(?:\s+(?:rated|rating))?"
     rf")\s*[\)\]]"
     rf")",
     re.IGNORECASE,
@@ -241,20 +274,32 @@ _NON_OUTPUT_AMP_PREFIX_RE = re.compile(
     rf"(?:"
     rf"\b(?:"
     rf"rev(?:ision)?\.?|model|ver(?:sion)?\.?|type|class|series|grade|part"
-    rf"|(?:max\.?\s+)?(?:peak|surge|inrush|burst|transient)(?:\s+(?:surge|current|load|rating|output))?"
-    rf"|ocp|over[-\s]?current(?:\s+(?:protection|limit|trip))?|protection\s+trip|trip(?:\s+point)?"
+    rf"|{_SHORT_TERM_QUAL}|protection\s+trip"
     rf"|(?:ac\s+)?input(?:\s+(?:current|rating))?"
     rf")\s*[:=#-]?\s*(?:(?:at|for|to)\s+)?(?:(?:max\.?|up\s+to)\s+)?{_AMP_RANGE_SPEC}"
     rf"|\b(?:(?:[tf]-?)?fuse(?:\s+(?:holder|rating))?|fused(?:\s+(?:at|for|to))?|breaker(?:\s+(?:holder|rating))?)"
     rf"\s*[:=#-]?\s*(?:(?:max\.?|up\s+to)\s+)?(?:[tf]\s*-?\s*)?{_AMP_RANGE_SPEC}"
-    rf"|\b(?:dc\s+)?(?:barrel(?:\s+(?:jack|plug|connector|cable|cord))?|"
-    rf"jack|plug(?!-in\b)|connector|cable|cord|wire|lead|harness)"
+    rf"|(?<![A-Za-z0-9])[tf]\d+(?:[.,·]\d+)?a(?![a-z])"
+    rf"|\b\d+\s*-?\s*awg(?:\s+(?:wire|cable|cord|lead)s?)?"
+    rf"(?:\s*[,;:=#-]\s*|\s+)(?:(?:max\.?|up\s+to)\s+)?{_AMP_RANGE_SPEC}(?:\s+rated\b)?"
+    rf"|\b(?:{_CONNECTOR_NOUN}|{_PART_COMPONENT_NOUN})"
     rf"(?:\s*,\s*|\s+(?:rated(?:\s+(?:at|for))?|rating)\s*[:=#-]?\s*|\s*[:=#-]\s*|\s+)"
-    rf"(?:(?:max\.?|up\s+to)\s+)?{_AMP_RANGE_SPEC}(?:\s+rated\b)?"
+    rf"(?:(?:max\.?|up\s+to)\s+)?{_AMP_RANGE_SPEC}(?:\s+rated\b)?(?!\s+{_PSU_NOUN_AHEAD})"
     rf"|[,;(\[]\s*up\s+to\s+{_AMP_RANGE_SPEC}"
     rf")",
     re.IGNORECASE,
 )
+_USB_TOKEN_RE = re.compile(r"\busb\b", re.IGNORECASE)
+_USB_CHARGER_NOUN_RE = re.compile(
+    r"\b(?:chargers?|charging\s+(?:station|hub|block|brick|adapter)|"
+    r"wall\s+(?:charger|adapter|plug)|power\s+(?:adapter|brick|strip))\b",
+    re.IGNORECASE,
+)
+_MULTI_PORT_QUAL_RE = re.compile(
+    r"\b(?:dual|double|triple|quad|multi|[2-9]\s*-?\s*(?:port|usb|way|channel|output|x))\b",
+    re.IGNORECASE,
+)
+_PER_PORT_QUAL_RE = re.compile(r"\b(?:per|each|single)\s+port\b", re.IGNORECASE)
 _TWELVE_V_RE = re.compile(
     r"(?<!\d[.,·])(?<![\d.])12(?:[.,·]0+)?\s*-?\s*V(?:DC|OUT|OLTS?)?(?![A-Z])",
     re.IGNORECASE,
@@ -264,7 +309,7 @@ _VOLT_RE = re.compile(
     re.IGNORECASE,
 )
 _AMP_RE = re.compile(
-    rf"(?:(?<![A-Za-z0-9.,·-])({_DEC_NUM})\s*[-–~/]\s*)?({_DEC_NUM})\s*-?\s*(mA|A)(?:MP(?:S|ERES?)?)?(?![A-Z])",
+    rf"(?:(?<![A-Za-z0-9.,·-])({_DEC_NUM})(?:\s*[-–~/]\s*|\s+to\s+))?({_DEC_NUM})\s*-?\s*(mA|A)(?:MP(?:S|ERES?)?)?(?![A-Z])",
     re.IGNORECASE,
 )
 _GEAR_RATIO_RE = re.compile(
@@ -659,7 +704,12 @@ _SERVO_HEAD_SPLIT_RE = re.compile(
 _SERVO_COMPAT_CLAUSE_RE = re.compile(
     r"(?:\(\s*|\[\s*|\b)"
     r"(?:for|compatible\s+with|fits?)\b"
-    r"(?:(?![+&;|:\(\)\[\]]|\s+[-–—]\s+|\b(?:with|incl(?:uding|udes?)?|plus|kit|bundle|combo|pack|\d+\s*x|x\s*\d+)\b|\bw/|\bw\.).){0,120}"
+    r"(?:(?![,/+&;|:\(\)\[\]]|\s+[-–—]\s+|"
+    r"\b(?:with|incl(?:uding|udes?)?|plus|kit|bundle|combo|pack|"
+    r"\d+\s*(?:x|pcs?|pieces?|servos?|units?|sts?3215|scs0009)|x\s*\d+)\b|"
+    r"\band\b(?=\s+(?:(?:sts?3215|scs0009)[-_ ]?)?c\d{3}\b|"
+    r"\s+\d+\s*(?:x|pcs?|pieces?|servos?|units?|sts?3215|scs0009)\b)|"
+    r"\bw/|\bw\.).){0,120}"
     r"(?:\s*[\)\]])?",
     re.IGNORECASE,
 )
@@ -764,71 +814,100 @@ def _check_finite_json_tree(value: Any, path: str = "$") -> None:
 
 
 def _safe_repr(
-    value: object, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+    value: object,
+    *,
+    max_chars: int = 200,
+    _budget: list[int] | None = None,
+    _seen: set[int] | None = None,
 ) -> str:
-    """Format values safely without tripping Python's 4300-digit int->str limit."""
+    """Format values safely with bounded output and without tripping Python's int->str limit."""
     if _budget is None:
         _budget = [32]
     if _seen is None:
         _seen = set()
+    if type(value) is str and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} chars)"
+    if type(value) is bytes and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} bytes)"
     if isinstance(value, int) and not isinstance(value, bool):
         try:
             bits = int.bit_length(value)
             if bits > 1024:
                 digits = int(bits * 0.30103) + 1
-                return f"<int (~{digits} digits)>"
+                out = f"<int (~{digits} digits)>"
+            else:
+                out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, Fraction):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, Fraction):
         try:
-            return (
-                f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
-                f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+            out = (
+                f"Fraction({_safe_repr(value.numerator, max_chars=max_chars, _budget=_budget, _seen=_seen)}, "
+                f"{_safe_repr(value.denominator, max_chars=max_chars, _budget=_budget, _seen=_seen)})"
             )
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, (tuple, list, set, frozenset, dict)):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, (tuple, list, set, frozenset, dict)):
         obj_id = id(value)
         if obj_id in _seen or _budget[0] <= 0:
-            return f"<{type(value).__name__}(...)>"
-        _budget[0] -= 1
-        _seen.add(obj_id)
+            out = f"<{type(value).__name__}(...)>"
+        else:
+            _budget[0] -= 1
+            _seen.add(obj_id)
+            try:
+                if isinstance(value, dict):
+                    pairs: list[str] = []
+                    for k, v in value.items():
+                        if _budget[0] <= 0:
+                            pairs.append("...")
+                            break
+                        _budget[0] -= 1
+                        pairs.append(
+                            f"{_safe_repr(k, max_chars=max_chars, _budget=_budget, _seen=_seen)}: "
+                            f"{_safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)}"
+                        )
+                    out = "{" + ", ".join(pairs) + "}"
+                else:
+                    items: list[str] = []
+                    for v in value:
+                        if _budget[0] <= 0:
+                            items.append("...")
+                            break
+                        _budget[0] -= 1
+                        items.append(
+                            _safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)
+                        )
+                    if isinstance(value, tuple):
+                        inner = ", ".join(items)
+                        out = (
+                            f"({inner},)"
+                            if len(items) == 1 and items != ["..."]
+                            else f"({inner})"
+                        )
+                    elif isinstance(value, list):
+                        out = "[" + ", ".join(items) + "]"
+                    elif isinstance(value, set):
+                        out = "set()" if not items else "{" + ", ".join(items) + "}"
+                    else:
+                        out = (
+                            "frozenset()"
+                            if not items
+                            else "frozenset({" + ", ".join(items) + "})"
+                        )
+            except Exception:  # noqa: BLE001
+                out = f"<{type(value).__name__}>"
+            finally:
+                _seen.discard(obj_id)
+    else:
         try:
-            if isinstance(value, dict):
-                pairs: list[str] = []
-                for k, v in value.items():
-                    if _budget[0] <= 0:
-                        pairs.append("...")
-                        break
-                    _budget[0] -= 1
-                    pairs.append(
-                        f"{_safe_repr(k, _budget=_budget, _seen=_seen)}: "
-                        f"{_safe_repr(v, _budget=_budget, _seen=_seen)}"
-                    )
-                return "{" + ", ".join(pairs) + "}"
-            items: list[str] = []
-            for v in value:
-                if _budget[0] <= 0:
-                    items.append("...")
-                    break
-                _budget[0] -= 1
-                items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
-            if isinstance(value, tuple):
-                inner = ", ".join(items)
-                return f"({inner},)" if len(items) == 1 and items != ["..."] else f"({inner})"
-            if isinstance(value, list):
-                return "[" + ", ".join(items) + "]"
-            if isinstance(value, set):
-                return "set()" if not items else "{" + ", ".join(items) + "}"
-            return "frozenset()" if not items else "frozenset({" + ", ".join(items) + "})"
+            out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-        finally:
-            _seen.discard(obj_id)
-    try:
-        return repr(value)
-    except Exception:  # noqa: BLE001
-        return f"<{type(value).__name__}>"
+            out = f"<{type(value).__name__}>"
+    if max_chars > 0 and len(out) > max_chars:
+        return f"{out[:max_chars]}...(+{len(out) - max_chars} chars)"
+    return out
 
 
 _safe_int_repr = _safe_repr
@@ -1147,7 +1226,8 @@ def _collapse_ws(text: str) -> str:
 
 
 _AC_MAINS_TRIGGER_RE = re.compile(
-    r"(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265)"
+    r"(?:85|90|100|110|115|120|200|210|220|230|240|250|264|265|hz)",
+    re.IGNORECASE,
 )
 
 
@@ -1875,6 +1955,16 @@ def _extract_output_amps(text: str) -> list[float]:
     clean = _collapse_ws(text)
     if not _AMP_RE.search(clean):
         return []
+    # Multi-port USB chargers (e.g. "Dual USB 5V 6A Charger") quote aggregate shared current across
+    # ports rather than a guaranteed single 5 V / >=5 A continuous servo rail; fail closed unless an
+    # explicit per-port rating is present.
+    if (
+        _USB_TOKEN_RE.search(clean)
+        and _USB_CHARGER_NOUN_RE.search(clean)
+        and _MULTI_PORT_QUAL_RE.search(clean)
+        and not _PER_PORT_QUAL_RE.search(clean)
+    ):
+        return []
     # Evaluate BOTH qualifier-before-number first ("4A Peak 6A" -> 4A) AND number-before-qualifier
     # first ("6A peak 4A continuous" -> 4A), using non-bridging " | " separators so stripping an
     # adjacent non-output clause never glues a continuous amp onto a trailing qualifier.
@@ -1965,8 +2055,12 @@ def _is_driver_board_row(item: str, part_number: str) -> bool:
     has_psu_amps = any(a >= 3.0 for a in amps)
     # Never treat a servo, servo+controller kit, forbidden C047/C013 row, or PSU as a driver board,
     # while allowing pure compatibility text ("for STS3215 Servos", "(compatible with STS3215)").
+    c_codes_upper = set(_C_CODE_RE.findall(upper))
+    has_forbidden_variant = bool(
+        "C047" in upper or (c_codes_upper & set(FORBIDDEN_VARIANTS))
+    )
     if (
-        "C047" in upper
+        has_forbidden_variant
         or _has_bundled_servo_content(clean_item, clean_pn)
         or has_non_logic_v
         or has_psu_amps

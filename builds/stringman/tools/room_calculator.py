@@ -85,88 +85,132 @@ Quad = tuple[float, float, float, float]
 
 
 def _safe_repr(
-    value: object, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+    value: object,
+    *,
+    max_chars: int = 200,
+    _budget: list[int] | None = None,
+    _seen: set[int] | None = None,
 ) -> str:
-    """Format values safely without tripping Python's 4300-digit int->str limit."""
+    """Format values safely with bounded output and without tripping Python's int->str limit."""
     if _budget is None:
         _budget = [32]
     if _seen is None:
         _seen = set()
+    if type(value) is str and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} chars)"
+    if type(value) is bytes and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} bytes)"
     if isinstance(value, int) and not isinstance(value, bool):
         try:
             bits = int.bit_length(value)
             if bits > 1024:
                 digits = int(bits * 0.30103) + 1
-                return f"<int (~{digits} digits)>"
+                out = f"<int (~{digits} digits)>"
+            else:
+                out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, Fraction):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, Fraction):
         try:
-            return (
-                f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
-                f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+            out = (
+                f"Fraction({_safe_repr(value.numerator, max_chars=max_chars, _budget=_budget, _seen=_seen)}, "
+                f"{_safe_repr(value.denominator, max_chars=max_chars, _budget=_budget, _seen=_seen)})"
             )
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, (tuple, list, set, frozenset, dict)):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, (tuple, list, set, frozenset, dict)):
         obj_id = id(value)
         if obj_id in _seen or _budget[0] <= 0:
-            return f"<{type(value).__name__}(...)>"
-        _budget[0] -= 1
-        _seen.add(obj_id)
+            out = f"<{type(value).__name__}(...)>"
+        else:
+            _budget[0] -= 1
+            _seen.add(obj_id)
+            try:
+                if isinstance(value, dict):
+                    pairs: list[str] = []
+                    for k, v in value.items():
+                        if _budget[0] <= 0:
+                            pairs.append("...")
+                            break
+                        _budget[0] -= 1
+                        pairs.append(
+                            f"{_safe_repr(k, max_chars=max_chars, _budget=_budget, _seen=_seen)}: "
+                            f"{_safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)}"
+                        )
+                    out = "{" + ", ".join(pairs) + "}"
+                else:
+                    items: list[str] = []
+                    for v in value:
+                        if _budget[0] <= 0:
+                            items.append("...")
+                            break
+                        _budget[0] -= 1
+                        items.append(
+                            _safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)
+                        )
+                    if isinstance(value, tuple):
+                        inner = ", ".join(items)
+                        out = (
+                            f"({inner},)"
+                            if len(items) == 1 and items != ["..."]
+                            else f"({inner})"
+                        )
+                    elif isinstance(value, list):
+                        out = "[" + ", ".join(items) + "]"
+                    elif isinstance(value, set):
+                        out = "set()" if not items else "{" + ", ".join(items) + "}"
+                    else:
+                        out = (
+                            "frozenset()"
+                            if not items
+                            else "frozenset({" + ", ".join(items) + "})"
+                        )
+            except Exception:  # noqa: BLE001
+                out = f"<{type(value).__name__}>"
+            finally:
+                _seen.discard(obj_id)
+    else:
         try:
-            if isinstance(value, dict):
-                pairs: list[str] = []
-                for k, v in value.items():
-                    if _budget[0] <= 0:
-                        pairs.append("...")
-                        break
-                    _budget[0] -= 1
-                    pairs.append(
-                        f"{_safe_repr(k, _budget=_budget, _seen=_seen)}: "
-                        f"{_safe_repr(v, _budget=_budget, _seen=_seen)}"
-                    )
-                return "{" + ", ".join(pairs) + "}"
-            items: list[str] = []
-            for v in value:
-                if _budget[0] <= 0:
-                    items.append("...")
-                    break
-                _budget[0] -= 1
-                items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
-            if isinstance(value, tuple):
-                inner = ", ".join(items)
-                return f"({inner},)" if len(items) == 1 and items != ["..."] else f"({inner})"
-            if isinstance(value, list):
-                return "[" + ", ".join(items) + "]"
-            if isinstance(value, set):
-                return "set()" if not items else "{" + ", ".join(items) + "}"
-            return "frozenset()" if not items else "frozenset({" + ", ".join(items) + "})"
+            out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-        finally:
-            _seen.discard(obj_id)
-    try:
-        return repr(value)
-    except Exception:  # noqa: BLE001
-        return f"<{type(value).__name__}>"
+            out = f"<{type(value).__name__}>"
+    if max_chars > 0 and len(out) > max_chars:
+        return f"{out[:max_chars]}...(+{len(out) - max_chars} chars)"
+    return out
 
 
-def _is_finite_real(value: object) -> bool:
-    """Return True iff value is a real int/float that converts to a finite IEEE-754 float."""
+def _as_finite_float(value: object) -> float | None:
+    """Return a plain finite Python float for real int/float values, or None otherwise."""
     if isinstance(value, bool):
-        return False
+        return None
     if isinstance(value, float):
         try:
-            return math.isfinite(float.__float__(value))
+            fval = float.__float__(value)
         except TypeError:
-            return False
+            return None
+        return fval if math.isfinite(fval) else None
     if isinstance(value, int):
         try:
-            return math.isfinite(float(int.__index__(value)))
+            fval = float(int.__index__(value))
         except (TypeError, OverflowError):
-            return False
-    return False
+            return None
+        return fval if math.isfinite(fval) else None
+    return None
+
+
+def _require_int_in_range(name: str, value: object, lo: int, hi: int) -> int:
+    """Validate and coerce an integer into a plain Python int within [lo, hi]."""
+    ival: int | None = None
+    if isinstance(value, int) and not isinstance(value, bool):
+        try:
+            ival = int.__index__(value)
+        except TypeError:
+            ival = None
+    if ival is None or not (lo <= ival <= hi):
+        raise ValueError(f"{name} must be an integer in [{lo}, {hi}], got {_safe_repr(value)}")
+    return ival
 
 
 def _floor_mm(value_m: float) -> float:
@@ -212,8 +256,10 @@ class RoomSpec:
         )
         for name in positive:
             value = getattr(self, name)
-            if not (_is_finite_real(value) and value > 0.0):
+            fval = _as_finite_float(value)
+            if fval is None or not (fval > 0.0):
                 raise ValueError(f"{name} must be a positive number, got {_safe_repr(value)}")
+            object.__setattr__(self, name, fval)
         for name in (
             "anchor_drop_m",
             "payload_kg",
@@ -222,8 +268,10 @@ class RoomSpec:
             "tie_off_m",
         ):
             value = getattr(self, name)
-            if not (_is_finite_real(value) and value >= 0.0):
+            fval = _as_finite_float(value)
+            if fval is None or not (fval >= 0.0):
                 raise ValueError(f"{name} must be zero or positive, got {_safe_repr(value)}")
+            object.__setattr__(self, name, fval)
         if self.min_tension_n >= self.tension_limit_n:
             raise ValueError("min_tension_n must be below tension_limit_n")
         if not (ROOM_SIDE_BOUNDS_M[0] <= self.length_m <= ROOM_SIDE_BOUNDS_M[1]):
@@ -271,14 +319,17 @@ class RoomSpec:
         if self.anchor_drop_m >= self.height_m:
             raise ValueError("anchor_drop_m must be smaller than the ceiling height")
         blade = self.ceiling_fan_blade_z_m
-        if blade is not None and not (_is_finite_real(blade) and 0.0 < blade <= self.height_m):
-            raise ValueError(
-                "ceiling_fan_blade_z_m must be above the floor and at or below the ceiling"
-            )
+        if blade is not None:
+            blade_f = _as_finite_float(blade)
+            if blade_f is None or not (0.0 < blade_f <= self.height_m):
+                raise ValueError(
+                    "ceiling_fan_blade_z_m must be above the floor and at or below the ceiling"
+                )
+            object.__setattr__(self, "ceiling_fan_blade_z_m", blade_f)
         if self.anchor_z_m <= self.gripper_rod_m:
             raise ValueError(
-                f"anchor height {float(self.anchor_z_m):.2f} m leaves no room to hang the "
-                f"{float(self.gripper_rod_m):.2f} m gripper rod"
+                f"anchor height {self.anchor_z_m:.2f} m leaves no room to hang the "
+                f"{self.gripper_rod_m:.2f} m gripper rod"
             )
 
     @property
@@ -619,25 +670,37 @@ def solve_statics(
     non-negative set when non-negative solutions exist, and over all real alpha
     only when even the non-negative set is empty.
     """
-    if not (_is_finite_real(weight_n) and weight_n > 0.0):
+    weight_f = _as_finite_float(weight_n)
+    if weight_f is None or not (weight_f > 0.0):
         raise ValueError(f"weight_n must be finite and > 0, got {_safe_repr(weight_n)}")
-    if not (_is_finite_real(min_tension_n) and min_tension_n >= 0.0):
+    min_t_f = _as_finite_float(min_tension_n)
+    if min_t_f is None or not (min_t_f >= 0.0):
         raise ValueError(f"min_tension_n must be finite and >= 0, got {_safe_repr(min_tension_n)}")
-    if not (_is_finite_real(tension_limit_n) and tension_limit_n > min_tension_n):
+    limit_t_f = _as_finite_float(tension_limit_n)
+    if limit_t_f is None or not (limit_t_f > min_t_f):
         raise ValueError(
             f"tension_limit_n must be finite and > min_tension_n, got {_safe_repr(tension_limit_n)}"
         )
-    if len(hub) != 3 or any(not _is_finite_real(c) for c in hub):
+    if len(hub) != 3:
         raise ValueError(f"hub must be 3 finite coordinates, got {_safe_repr(hub)}")
+    hub_vals = [_as_finite_float(c) for c in hub]
+    if any(v is None for v in hub_vals):
+        raise ValueError(f"hub must be 3 finite coordinates, got {_safe_repr(hub)}")
+    hub_clean: Vec3 = (hub_vals[0], hub_vals[1], hub_vals[2])  # type: ignore[assignment]
+    exits_clean: list[Vec3] = []
     for idx, exit_pt in enumerate(exits):
-        if len(exit_pt) != 3 or any(not _is_finite_real(c) for c in exit_pt):
+        if len(exit_pt) != 3:
             raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {_safe_repr(exit_pt)}")
-    columns = line_directions(hub, exits)
+        ev = [_as_finite_float(c) for c in exit_pt]
+        if any(v is None for v in ev):
+            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {_safe_repr(exit_pt)}")
+        exits_clean.append((ev[0], ev[1], ev[2]))  # type: ignore[arg-type]
+    columns = line_directions(hub_clean, exits_clean)
     n = nullspace_vector(columns)
-    wrench = (0.0, 0.0, float(weight_n))
+    wrench = (0.0, 0.0, weight_f)
     tp = min_norm_solution(columns, wrench)
-    taut_lo, taut_hi = alpha_interval(tp, n, min_tension_n)
-    alpha_lo, alpha_hi = alpha_interval(tp, n, min_tension_n, tension_limit_n)
+    taut_lo, taut_hi = alpha_interval(tp, n, min_t_f)
+    alpha_lo, alpha_hi = alpha_interval(tp, n, min_t_f, limit_t_f)
     status: str | None = None
     alpha_star = 0.0
     if taut_lo <= taut_hi + PULL_INTERVAL_TOL:
@@ -646,7 +709,7 @@ def solve_statics(
         else:
             alpha_taut = minimax_alpha(tp, n, taut_lo, taut_hi)
         peak_taut = max(tp[i] + alpha_taut * n[i] for i in range(4))
-        if alpha_lo <= alpha_hi + PULL_INTERVAL_TOL and peak_taut <= tension_limit_n + 1e-9:
+        if alpha_lo <= alpha_hi + PULL_INTERVAL_TOL and peak_taut <= limit_t_f + 1e-9:
             alpha_star = alpha_taut
             status = STATUS_OK
     if status is None:
@@ -658,7 +721,7 @@ def solve_statics(
                 alpha_star = minimax_alpha(tp, n, pull_lo, pull_hi)
             raw_t = [tp[i] + alpha_star * n[i] for i in range(4)]
             peak_pull = max(raw_t)
-            status = STATUS_OVER_LIMIT if peak_pull > tension_limit_n + 1e-9 else STATUS_SLACK
+            status = STATUS_OVER_LIMIT if peak_pull > limit_t_f + 1e-9 else STATUS_SLACK
         else:
             alpha_star = minimax_alpha(tp, n)
             status = STATUS_UNREACHABLE
@@ -668,8 +731,8 @@ def solve_statics(
     )  # type: ignore[assignment]
     residual = _norm(_sub(columns_times(columns, tensions), wrench))
     return StaticsSolution(
-        hub=(float(hub[0]), float(hub[1]), float(hub[2])),
-        weight_n=float(weight_n),
+        hub=hub_clean,
+        weight_n=weight_f,
         directions=columns,
         particular_n=tp,
         nullspace=n,
@@ -694,24 +757,35 @@ def max_supported_weight_n(
     a two-variable linear program in (W, alpha). Its optimum is a vertex where two
     constraints are active; every vertex is enumerated and checked exactly.
     """
-    if not (_is_finite_real(min_tension_n) and min_tension_n >= 0.0):
+    min_t_f = _as_finite_float(min_tension_n)
+    if min_t_f is None or not (min_t_f >= 0.0):
         raise ValueError(f"min_tension_n must be finite and >= 0, got {_safe_repr(min_tension_n)}")
-    if not (_is_finite_real(tension_limit_n) and tension_limit_n > min_tension_n):
+    limit_t_f = _as_finite_float(tension_limit_n)
+    if limit_t_f is None or not (limit_t_f > min_t_f):
         raise ValueError(
             f"tension_limit_n must be finite and > min_tension_n, got {_safe_repr(tension_limit_n)}"
         )
-    if len(hub) != 3 or any(not _is_finite_real(c) for c in hub):
+    if len(hub) != 3:
         raise ValueError(f"hub must be 3 finite coordinates, got {_safe_repr(hub)}")
+    hub_vals = [_as_finite_float(c) for c in hub]
+    if any(v is None for v in hub_vals):
+        raise ValueError(f"hub must be 3 finite coordinates, got {_safe_repr(hub)}")
+    hub_clean: Vec3 = (hub_vals[0], hub_vals[1], hub_vals[2])  # type: ignore[assignment]
+    exits_clean: list[Vec3] = []
     for idx, exit_pt in enumerate(exits):
-        if len(exit_pt) != 3 or any(not _is_finite_real(c) for c in exit_pt):
+        if len(exit_pt) != 3:
             raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {_safe_repr(exit_pt)}")
-    columns = line_directions(hub, exits)
+        ev = [_as_finite_float(c) for c in exit_pt]
+        if any(v is None for v in ev):
+            raise ValueError(f"exits[{idx}] must be 3 finite coordinates, got {_safe_repr(exit_pt)}")
+        exits_clean.append((ev[0], ev[1], ev[2]))  # type: ignore[arg-type]
+    columns = line_directions(hub_clean, exits_clean)
     n = nullspace_vector(columns)
     unit = min_norm_solution(columns, (0.0, 0.0, 1.0))
     constraints: list[tuple[float, float, float]] = [(-1.0, 0.0, 0.0)]  # W >= 0
     for t, v in zip(unit, n):
-        constraints.append((t, v, tension_limit_n))
-        constraints.append((-t, -v, -min_tension_n))
+        constraints.append((t, v, limit_t_f))
+        constraints.append((-t, -v, -min_t_f))
     best: float | None = None
     for i, (a1, b1, c1) in enumerate(constraints):
         for a2, b2, c2 in constraints[i + 1 :]:
@@ -732,28 +806,35 @@ def solve_hub(
     spec: RoomSpec, x: float, y: float, z: float, payload_kg: float | None = None
 ) -> StaticsSolution:
     """Statics for a hub at (x, y, z) inside the room, using the spec payload unless overridden."""
-    for name, coord in (("x", x), ("y", y), ("z", z)):
-        if not _is_finite_real(coord):
-            raise ValueError(f"{name} must be a finite number, got {_safe_repr(coord)}")
-    if not (0.0 <= x <= spec.length_m):
-        raise ValueError(f"hub x={_safe_repr(x)} is outside room bounds [0, {_safe_repr(spec.length_m)}]")
-    if not (0.0 <= y <= spec.width_m):
-        raise ValueError(f"hub y={_safe_repr(y)} is outside room bounds [0, {_safe_repr(spec.width_m)}]")
-    if not (0.0 <= z < spec.anchor_z_m):
+    xf = _as_finite_float(x)
+    if xf is None:
+        raise ValueError(f"x must be a finite number, got {_safe_repr(x)}")
+    yf = _as_finite_float(y)
+    if yf is None:
+        raise ValueError(f"y must be a finite number, got {_safe_repr(y)}")
+    zf = _as_finite_float(z)
+    if zf is None:
+        raise ValueError(f"z must be a finite number, got {_safe_repr(z)}")
+    if not (0.0 <= xf <= spec.length_m):
+        raise ValueError(f"hub x={_safe_repr(xf)} is outside room bounds [0, {_safe_repr(spec.length_m)}]")
+    if not (0.0 <= yf <= spec.width_m):
+        raise ValueError(f"hub y={_safe_repr(yf)} is outside room bounds [0, {_safe_repr(spec.width_m)}]")
+    if not (0.0 <= zf < spec.anchor_z_m):
         raise ValueError(
-            f"hub z={_safe_repr(z)} is outside valid height [0, {_safe_repr(spec.anchor_z_m)})"
+            f"hub z={_safe_repr(zf)} is outside valid height [0, {_safe_repr(spec.anchor_z_m)})"
         )
     if payload_kg is None:
         payload = spec.payload_kg
     else:
-        if not (_is_finite_real(payload_kg) and 0.0 <= payload_kg <= MAX_PAYLOAD_KG):
+        payload_f = _as_finite_float(payload_kg)
+        if payload_f is None or not (0.0 <= payload_f <= MAX_PAYLOAD_KG):
             raise ValueError(
                 f"payload_kg must be a finite number in [0, {MAX_PAYLOAD_KG:g}], got {_safe_repr(payload_kg)}"
             )
-        payload = float(payload_kg)
+        payload = payload_f
     weight = (spec.gripper_mass_kg + payload) * G
     return solve_statics(
-        (x, y, z), line_exits(spec), weight, spec.min_tension_n, spec.tension_limit_n
+        (xf, yf, zf), line_exits(spec), weight, spec.min_tension_n, spec.tension_limit_n
     )
 
 
@@ -995,30 +1076,21 @@ def power_line_budget(
     conductors: int = POWER_LINE_CONDUCTORS,
 ) -> PowerLineBudget:
     """Voltage at the gripper for constant-power loads: V (Vs - V) / R = P."""
-    for name, val in (
-        ("length_m", length_m),
-        ("supply_v", supply_v),
-        ("ohm_per_m", ohm_per_m),
-    ):
-        if not (_is_finite_real(val) and val > 0.0):
-            raise ValueError(f"{name} must be finite and > 0, got {_safe_repr(val)}")
-    if (
-        isinstance(conductors, bool)
-        or not isinstance(conductors, int)
-        or not (1 <= conductors <= MAX_POWER_CONDUCTORS)
-    ):
-        raise ValueError(
-            f"conductors must be an integer in [1, {MAX_POWER_CONDUCTORS}], "
-            f"got {_safe_repr(conductors)}"
-        )
-    len_f = float(length_m)
-    vs = float(supply_v)
-    ohm = float(ohm_per_m)
+    len_f = _as_finite_float(length_m)
+    if len_f is None or not (len_f > 0.0):
+        raise ValueError(f"length_m must be finite and > 0, got {_safe_repr(length_m)}")
+    vs = _as_finite_float(supply_v)
+    if vs is None or not (vs > 0.0):
+        raise ValueError(f"supply_v must be finite and > 0, got {_safe_repr(supply_v)}")
+    ohm = _as_finite_float(ohm_per_m)
+    if ohm is None or not (ohm > 0.0):
+        raise ValueError(f"ohm_per_m must be finite and > 0, got {_safe_repr(ohm_per_m)}")
+    cond_i = _require_int_in_range("conductors", conductors, 1, MAX_POWER_CONDUCTORS)
     try:
-        resistance = ohm * len_f * conductors
+        resistance = ohm * len_f * cond_i
     except OverflowError as exc:
         raise ValueError(
-            f"loop resistance overflows IEEE-754 float (conductors={_safe_repr(conductors)})"
+            f"loop resistance overflows IEEE-754 float (conductors={_safe_repr(cond_i)})"
         ) from exc
     if not math.isfinite(resistance) or resistance <= 0.0:
         raise ValueError(
@@ -1048,9 +1120,9 @@ def power_line_budget(
     )
     rows: list[tuple[float, float | None, float | None]] = []
     for load in loads_w:
-        if not (_is_finite_real(load) and load >= 0.0):
+        load_f = _as_finite_float(load)
+        if load_f is None or not (load_f >= 0.0):
             raise ValueError(f"load must be finite and >= 0, got {_safe_repr(load)}")
-        load_f = float(load)
         if load_f == 0.0:
             rows.append((0.0, vs, 0.0))
             continue
@@ -1514,11 +1586,13 @@ _FONT = "Helvetica, Arial, sans-serif"
 
 def tension_fill(value_n: float, limit_n: float) -> str:
     """Sequential blue ramp from 0 N (light) to the brake limit (dark)."""
-    if not _is_finite_real(value_n):
+    val_f = _as_finite_float(value_n)
+    if val_f is None:
         raise ValueError(f"value_n must be a finite number, got {_safe_repr(value_n)}")
-    if not (_is_finite_real(limit_n) and limit_n > 0.0):
+    lim_f = _as_finite_float(limit_n)
+    if lim_f is None or not (lim_f > 0.0):
         raise ValueError(f"limit_n must be a finite number > 0, got {_safe_repr(limit_n)}")
-    u = min(max(value_n / limit_n, 0.0), 1.0)
+    u = min(max(val_f / lim_f, 0.0), 1.0)
     for (u0, c0), (u1, c1) in itertools.pairwise(_RAMP):
         if u <= u1:
             f = (u - u0) / (u1 - u0)

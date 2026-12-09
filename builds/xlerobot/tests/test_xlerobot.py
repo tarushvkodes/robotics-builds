@@ -1094,6 +1094,46 @@ def test_r12_saturation_exact_upper_bound_and_hostile_hash_str() -> None:
         estimate_power_budget(_HashBoomStr("turbo"))
 
 
+def test_r13_plain_builtin_storage_neutralizes_lying_subclasses() -> None:
+    # OPUS-R12-3: validated dataclasses store plain float/int builtins so lying subclasses cannot
+    # bypass wheel-speed saturation, jacobian math, or power-budget bounds.
+    class _LieFloat(float):
+        def __lt__(self, other: object) -> bool:
+            return False
+
+        def __gt__(self, other: object) -> bool:
+            return False
+
+        def __rtruediv__(self, other: object) -> float:
+            return 0.02
+
+    class _LieInt(int):
+        def __gt__(self, other: object) -> bool:
+            return False
+
+    geom = OmniBaseGeometry(
+        wheel_radius_m=_LieFloat(0.05),
+        base_radius_m=_LieFloat(0.185),
+        max_wheel_rad_s=_LieFloat(1.0),
+    )
+    assert type(geom.wheel_radius_m) is float
+    assert type(geom.base_radius_m) is float
+    assert type(geom.max_wheel_rad_s) is float
+    assert geom.jacobian() == OmniBaseGeometry(max_wheel_rad_s=1.0).jacobian()
+    sat = saturate_wheel_speeds(ChassisTwist(_LieFloat(1.0), _LieFloat(0.0), _LieFloat(0.0)), geom)
+    assert sat.saturated is True
+    assert all(abs(w) <= 1.0 for w in sat.wheel_rad_s)
+
+    tw = ChassisTwist(_LieFloat(0.5), _LieFloat(-0.2), _LieFloat(0.1))
+    assert type(tw.vx_m_s) is float and type(tw.vy_m_s) is float and type(tw.omega_rad_s) is float
+    pose = Pose2D(_LieFloat(1.0), _LieFloat(2.0), _LieFloat(0.3), _LieFloat(4.0), _LieFloat(5.0))
+    assert all(type(v) is float for v in (pose.x_m, pose.y_m, pose.yaw_rad, pose.distance_m, pose.elapsed_s))
+    prof = PowerProfile("p", "d", _LieFloat(0.2), _LieFloat(0.3), _LieFloat(0.1), _LieFloat(5.0), _LieInt(3))
+    assert type(prof.arm_duty) is float and type(prof.camera_count) is int
+    bat = BatterySpec(nominal_voltage_v=_LieFloat(12.8), servo_buck_count=_LieInt(2))
+    assert type(bat.nominal_voltage_v) is float and type(bat.servo_buck_count) is int
+
+
 
 
 

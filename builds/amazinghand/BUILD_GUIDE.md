@@ -102,9 +102,23 @@ This is the single biggest integration detail to understand before wiring everyt
 Because **LeRobot speaks STS (little-endian)** and **AmazingHand's `rustypot` stack speaks SCS (big-endian)** — and because assigned IDs `1..6` collide between the SO-101 arm and a right-hand AmazingHand (and factory-fresh servos all ship as ID `1`) — running arm + hand simultaneously on a single shared UART bus is **a deliberate software integration step, not plug-and-play**:
 
 - **Option A — `$0` Carry-Over Development Mode:** Use one SO-101 Waveshare driver board + 5 V PSU and swap the USB cable between arm tests (LeRobot) and hand tests (`rustypot` / bridge). Zero extra spend while bringing up the hand.
-- **Option B — `$10.60` Simultaneous Dual-Bus Mode (Recommended for Teleop / ACT):** Add a **3rd Waveshare Serial Bus Servo Driver Board (`WS-25514`, `$10.60`)** on its own USB port so:
-  - Port 1 (`/dev/tty.usbmodem_arm`) runs SO-101 follower `STS3215` servos (`1..6`) under LeRobot.
-  - Port 2 (`/dev/tty.usbmodem_hand`) runs AmazingHand `SCS0009` servos (`1..8` right, `9..16` left) under the SCS bridge.
+- **Option B — `$20.60` Simultaneous Dual-Bus Mode (Recommended for Teleop / ACT):** Because both SO-101 arms already consume both SO-101 driver boards and both SO-101 `5 V / 5 A` power supplies during 2-arm teleop, add a **3rd Waveshare Serial Bus Servo Driver Board (`WS-25514`, `$10.60`) + dedicated `5 V / 5 A` DC Power Supply (`PSU-5V-5A-5521`, `$10.00`) = `+$20.60`** (bringing 1-hand checkout to `$192.42`, or a full pair to **`$307.36`**) on its own USB port and independent 5 V rail:
+  - Port 1 (`/dev/tty.usbmodem_arm`) runs SO-101 follower `STS3215` servos (`1..6`) under LeRobot on its own SO-101 5 V / 5 A PSU.
+  - Port 2 (`/dev/tty.usbmodem_hand`) runs AmazingHand `SCS0009` servos (`1..8` right, `9..16` left) under the SCS bridge on the dedicated hand 5 V PSU.
+
+### Power & Current Budget (`8×` Single Hand vs. `16×` Dual-Hand Pair)
+
+Retail Feetech `SCS0009` specifications are roughly **`~0.4 A` rated / `~1.0 A` stall at `6 V`** (scaling linearly to roughly **`~0.33 A` rated / `~0.83 A` stall at `5 V`**):
+
+| Configuration | Servo Count | Est. Rated Load @ 5 V | Est. All-Stall Peak @ 5 V | Supply Guidance |
+| --- | ---: | ---: | ---: | --- |
+| **1 Hand** (`right` or `left`) | `8× SCS0009` | `~2.7 A` (`~3.2 A` @ 6 V) | `~6.7 A` (`~8.0 A` @ 6 V) | One dedicated `5 V / 5 A` (`PSU-5V-5A-5521`, `$10.00`) covers typical grasps; avoid simultaneous 8-servo hard stall |
+| **Dual-Hand Pair** (`both`) | `16× SCS0009` | `~5.3 A` (`~6.4 A` @ 6 V) | `~13.3 A` (`~16.0 A` @ 6 V) | Exceeds a single `5 V / 5 A` brick under simultaneous full-grip closing; bench-check before running 16 servos on one 5 A rail |
+
+**Mandatory Bench Current Verification Step (Before Teleop):**
+1. Insert an inline DC ammeter/wattmeter on the hand `5 V` rail and verify `5.0 V` with a multimeter before connecting servos.
+2. Command a full `power_grasp` closure on one hand (and on both hands together for a pair) against a compliant object while watching rail voltage and bus packet drops.
+3. If sustained bus current exceeds **`~4.0 A`** (80% of a `5 A` brick) or any servo resets/drops packets under dual-hand grip, split onto **one dedicated `5 V / 5 A` supply per hand** (or a single regulated **`5 V / 10 A+`** rail) and stagger finger-close trajectories in the bridge.
 
 ### How `tools/so101_hand_bridge.py` Bridges the Two Stacks
 
@@ -140,6 +154,6 @@ python3 builds/amazinghand/tools/so101_hand_bridge.py --lerobot-gripper 0.75 --g
 
 # 5. Sequential bench-test opt-in when sharing one UART bus with SO-101 STS IDs 1..6
 #    (requires non-overlapping hand IDs such as --right-start-id 7; simultaneous active
-#    arm+hand control still requires a dedicated 3rd Waveshare WS-25514 driver board)
+#    2-arm + hand control requires a dedicated 3rd WS-25514 board + dedicated 5 V / 5 A PSU, +$20.60)
 python3 builds/amazinghand/tools/so101_hand_bridge.py --validate-bus --hands right --right-start-id 7 --shared-with-so101 --allow-mixed-protocol
 ```

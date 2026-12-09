@@ -2145,6 +2145,99 @@ def test_r12_exact_on_edge_stability_margin_far_hulls_gait_validation_and_badstr
     assert "custom_hex" in rendered and "6V UBEC" in rendered
 
 
+def test_r13_float_gait_coercion_immutability_left_limit_preflight_and_big_int_margin() -> None:
+    from types import MappingProxyType
+
+    bot = hs.default_hexapod()
+
+    # NEON-R12-4, CARBON-R12-3, OPUS-R12-4: float-constructed gaits match exact Fraction gaits
+    for name, exact_g in hs.GAITS.items():
+        float_g = hs.Gait(
+            f"{name}_float",
+            float(exact_g.duty_factor),  # type: ignore[arg-type]
+            {k: float(v) for k, v in exact_g.swing_start.items()},  # type: ignore[arg-type]
+            f"float copy of {name}",
+        )
+        assert isinstance(float_g.duty_factor, Fraction)
+        assert isinstance(float_g.swing_start, MappingProxyType)
+        assert float_g.duty_factor == exact_g.duty_factor
+        assert dict(float_g.swing_start) == dict(exact_g.swing_start)
+        r_ex = hs.simulate_gait(bot, exact_g, steps=120)
+        r_fl = hs.simulate_gait(bot, float_g, steps=120)
+        assert r_fl.min_margin_mm == pytest.approx(r_ex.min_margin_mm, abs=1e-12)
+        assert r_fl.passed() == r_ex.passed()
+        assert r_fl.torque_status() == r_ex.torque_status()
+
+    # Offset CoM ripple verdict must not invert on float construction
+    bot_off = hs.default_hexapod(com_offset=(10.0, 0.0))
+    g_rip_f = hs.Gait(
+        "ripple_f",
+        2.0 / 3.0,  # type: ignore[arg-type]
+        {"LR": 0.0, "LM": 1.0 / 3.0, "LF": 2.0 / 3.0, "RR": 0.5, "RM": 5.0 / 6.0, "RF": 1.0 / 6.0},  # type: ignore[arg-type]
+        "float ripple",
+    )
+    assert hs.simulate_gait(bot_off, g_rip_f, steps=60).passed() is True
+
+    # 0.7 / 0.3 float gait matches exact Fraction(7, 10) / Fraction(3, 10)
+    g_73_ex = hs.Gait(
+        "ex73",
+        Fraction(7, 10),
+        {"LF": Fraction(0), "RM": Fraction(0), "LR": Fraction(0), "RF": Fraction(3, 10), "LM": Fraction(3, 10), "RR": Fraction(3, 10)},
+        "exact",
+    )
+    g_73_fl = hs.Gait(
+        "fl73",
+        0.7,  # type: ignore[arg-type]
+        {"LF": 0.0, "RM": 0.0, "LR": 0.0, "RF": 0.3, "LM": 0.3, "RR": 0.3},  # type: ignore[arg-type]
+        "float",
+    )
+    assert hs.simulate_gait(bot, g_73_fl, steps=10).min_margin_mm == pytest.approx(
+        hs.simulate_gait(bot, g_73_ex, steps=10).min_margin_mm, abs=1e-12
+    )
+
+    # Post-init dict mutation & GAITS mutation are impossible
+    src_dict = dict.fromkeys(hs.LEG_ORDER, Fraction(0))
+    g_imm = hs.Gait("imm", Fraction(1, 2), src_dict, "imm")
+    src_dict["LF"] = Fraction(7, 2)
+    assert g_imm.swing_start["LF"] == Fraction(0)
+    with pytest.raises(TypeError):
+        g_imm.swing_start["LF"] = Fraction(1, 4)  # type: ignore[index]
+    assert isinstance(hs.GAITS, MappingProxyType)
+
+    # NEON-R12-4: exact zero-epsilon _foot_targets_left_limit on narrow-swing 1e-13 gait
+    g_tiny = hs.Gait(
+        "tiny_swing",
+        Fraction(10**13 - 1, 10**13),
+        {"LR": Fraction(0), "LM": Fraction(1, 6), "LF": Fraction(2, 6), "RR": Fraction(3, 6), "RM": Fraction(4, 6), "RF": Fraction(5, 6)},
+        "narrow swing",
+    )
+    left_t = hs._foot_targets_left_limit(
+        bot, g_tiny, Fraction(1, 10**13), stride_mm=60.0, lift_mm=25.0, heading_deg=0.0
+    )
+    assert left_t["LR"].in_contact is False and left_t["LR"].progress == 1.0
+    assert sum(1 for t in left_t.values() if t.in_contact) == 5
+
+    # OPUS-R12-8: ultra-tiny duty_factor 1/10**400 never raises ZeroDivisionError
+    g_ultra = hs.Gait("ultra", Fraction(1, 10**400), dict.fromkeys(hs.LEG_ORDER, Fraction(0)), "u")
+    hs.simulate_gait(bot, g_ultra, steps=4)
+
+    # NEON-R12-9, CARBON-R12-3, OPUS-R12-8: preflight raises ValueError/TypeError (never KeyError/AttributeError)
+    design = hs.recommended_design()
+    with pytest.raises(ValueError, match="Unknown gait"):
+        hs.preflight(design, ["nonexistent"])
+    for bad_gaits in ([123], [None], "tripod"):
+        with pytest.raises(TypeError):
+            hs.preflight(design, bad_gaits)  # type: ignore[arg-type]
+
+    # OPUS-R12-8: >2^53 exact integer coordinates in stability_margin preserve exact outside sign
+    m_out = hs.stability_margin([(0, 0), (2**60, 0), (0, 2**60)], (2**59, 2**59 + 1))
+    m_on = hs.stability_margin([(0, 0), (2**60, 0), (0, 2**60)], (2**59, 2**59))
+    m_in = hs.stability_margin([(0, 0), (2**60, 0), (0, 2**60)], (2**59, 2**59 - 1))
+    assert m_out == pytest.approx(-math.sqrt(0.5), rel=1e-12) and m_out < 0.0
+    assert m_on == 0.0
+    assert m_in == pytest.approx(math.sqrt(0.5), rel=1e-12) and m_in > 0.0
+
+
 
 
 

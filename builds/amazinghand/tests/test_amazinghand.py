@@ -1110,12 +1110,13 @@ def test_r10_project_pose_extreme_params_and_raising_subclasses() -> None:
         def items(self):
             raise RuntimeError("boom dict")
 
-    with pytest.raises(ValueError, match="<_BadInt>"):
+    with pytest.raises(ValueError, match="1000000000"):
         scs_ticks_to_deg(_BadInt(10**9))
-    with pytest.raises(ValueError, match="<_BadInt>"):
+    with pytest.raises(ValueError, match="5000"):
         deg_to_scs_ticks(0.0, center_tick=_BadInt(5000))
-    with pytest.raises(ValueError, match="<_BadInt>"):
+    with pytest.raises(ValueError, match="999"):
         allocate_hand_ids("right", start_id=_BadInt(999))
+    assert hb._safe_repr(_BadInt(10**9)) == "<_BadInt>"
     with pytest.raises(RailVoltageError, match="<_BadList>"):
         validate_supply_voltage(_BadList([1]))  # type: ignore[arg-type]
     with pytest.raises(RailVoltageError, match="<_BadDict>"):
@@ -1223,8 +1224,9 @@ def test_r12_exact_feasible_clip_point_closer_aniso_projection_and_badstr_bus() 
     pose_back = servos_to_finger(pair_small.servo_a_deg, pair_small.servo_b_deg, params=p_small)
     assert pose_back.flex_deg == pytest.approx(200.0, rel=1e-12)
 
-    # NEON-R11-5: symmetric tie-breaker in _is_point_closer for exp_p >= exp_q
-    assert hb._is_point_closer((1e200, 0.0), (-1e200, 0.0), 0.5, 0.0, 665, -664) is True
+    # CARBON-R12-4 / OPUS-R12-9: dead float projection helpers have been removed
+    assert not hasattr(hb, "_is_point_closer")
+    assert not hasattr(hb, "_project_pose_to_polygon")
 
     # OPUS-R11-12: exact Fraction projection matches true Euclidean nearest pose at k_flex=1e17
     p_aniso = DifferentialKinematicsParams(k_flex=1e17, flex_min_deg=0.0, flex_max_deg=90.0)
@@ -1250,6 +1252,101 @@ def test_r12_exact_feasible_clip_point_closer_aniso_projection_and_badstr_bus() 
             arm_bus_name=_BadStr("arm_shared"),
             shared_physical_bus=True,
         )
+
+
+def test_r13_simultaneous_psu_alignment_validators_projection_and_voltage_msg() -> None:
+    from ..tools import so101_hand_bridge as hb
+
+    # OPUS-R12-1 & OPUS-R12-5: all AmazingHand docs/BOMs agree on +$20.60 (3rd board + 5V/5A PSU)
+    # and BUILD_GUIDE.md documents the 16x SCS0009 current budget & bench verification step.
+    guide_md = (BUILD_DIR / "BUILD_GUIDE.md").read_text(encoding="utf-8")
+    bom_md = (BUILD_DIR / "AMAZINGHAND-BOM.md").read_text(encoding="utf-8")
+    assert "$20.60" in guide_md and "PSU-5V-5A-5521" in guide_md and "$307.36" in guide_md
+    assert "16× SCS0009" in guide_md and "4.0 A" in guide_md and "ammeter" in guide_md.lower()
+    assert "$20.60" in bom_md and "$307.36" in bom_md and "4.0 A" in bom_md
+    for csv_path in (BOM_SINGLE_PATH, BOM_PAIR_PATH):
+        _, rows = _load_bom_rows(csv_path)
+        by_id = {r["id"]: r for r in rows}
+        drv_warn = by_id["ah-driver-waveshare-carryover"]["trap_warning"]
+        assert "WS-25514" in drv_warn and "PSU-5V-5A-5521" in drv_warn and "+$20.60" in drv_warn
+
+    with pytest.raises(BusCollisionError, match=r"\+\$20\.60"):
+        validate_bus_topology(
+            [HandConfig(side="right", start_id=7)],
+            shared_physical_bus=True,
+            allow_mixed_protocol=False,
+        )
+
+    # OPUS-R12-3: validators return & store plain builtins, neutralizing comparison-lying subclasses
+    class _LieInt(int):
+        def __lt__(self, other: object) -> bool:
+            return False
+
+        def __gt__(self, other: object) -> bool:
+            return False
+
+        def __le__(self, other: object) -> bool:
+            return True
+
+        def __ge__(self, other: object) -> bool:
+            return True
+
+    class _LieFloat(float):
+        def __lt__(self, other: object) -> bool:
+            return False
+
+        def __gt__(self, other: object) -> bool:
+            return False
+
+    class _EqStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+    assert type(hb._require_int("x", _LieInt(5))) is int
+    with pytest.raises(ValueError):
+        hb.encode_scs_write_goal_position(1, _LieInt(5000))
+    with pytest.raises(ValueError):
+        hb.encode_scs_write_goal_position(1, 512, time_ms=_LieInt(70000))
+    with pytest.raises(ValueError):
+        hb.scs_ticks_to_deg(_LieInt(5000))
+    with pytest.raises(ValueError):
+        allocate_hand_ids(_EqStr("palm"))  # type: ignore[arg-type]
+    assert finger_to_servos(0.0, 10.0, hand_side=_EqStr("left")) == finger_to_servos(  # type: ignore[arg-type]
+        0.0, 10.0, hand_side="left"
+    )
+    p_plain = DifferentialKinematicsParams(k_flex=_LieFloat(1.0), k_abd=_LieFloat(1.0))
+    assert type(p_plain.k_flex) is float and type(p_plain.k_abd) is float
+    hc = HandConfig(side=_EqStr("left"), start_id=_LieInt(9))  # type: ignore[arg-type]
+    assert type(hc.side) is str and hc.side == "left" and type(hc.start_id) is int
+
+    # NEON-R12-7: out-of-box query hitting servo diamond projects directly without pre-clamp distortion
+    p_box = DifferentialKinematicsParams(
+        k_flex=1.0,
+        k_abd=1.0,
+        flex_min_deg=0.0,
+        flex_max_deg=100.0,
+        abd_min_deg=-50.0,
+        abd_max_deg=50.0,
+        servo_min_deg=-105.0,
+        servo_max_deg=105.0,
+    )
+    r_box = finger_to_servos(120.0, 40.0, params=p_box, clamp=True)
+    fp_box = servos_to_finger(r_box.servo_a_deg, r_box.servo_b_deg, params=p_box)
+    assert fp_box.flex_deg == pytest.approx(92.5, abs=1e-9)
+    assert fp_box.abd_deg == pytest.approx(12.5, abs=1e-9)
+
+    # OPUS-R12-9 & OPUS-R12-6: non-contradictory boundary voltage text and bounded variant error length
+    with pytest.raises(RailVoltageError) as exc_lo:
+        validate_supply_voltage(3.9999999)
+    assert "4.00 V" not in str(exc_lo.value) and "3.9999999" in str(exc_lo.value)
+    with pytest.raises(RailVoltageError) as exc_hi:
+        validate_supply_voltage(7.4000001)
+    assert "7.40 V" not in str(exc_hi.value) and "7.4000001" in str(exc_hi.value)
+    assert hb._format_voltage_precise(-1e-9) != "-0.00"
+    assert hb._format_voltage_precise(-0.0) == "0.00"
+    with pytest.raises(ServoVariantError) as exc_huge:
+        validate_servo_variant("X" * 100_000)
+    assert len(str(exc_huge.value)) < 400
 
 
 

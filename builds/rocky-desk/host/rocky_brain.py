@@ -101,71 +101,100 @@ class HeadFrame:
 
 
 def _safe_repr(
-    value: object, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+    value: object,
+    *,
+    max_chars: int = 200,
+    _budget: list[int] | None = None,
+    _seen: set[int] | None = None,
 ) -> str:
-    """Format values safely without tripping Python's 4300-digit int->str limit."""
+    """Format values safely with bounded output and without tripping Python's int->str limit."""
     if _budget is None:
         _budget = [32]
     if _seen is None:
         _seen = set()
+    if type(value) is str and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} chars)"
+    if type(value) is bytes and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} bytes)"
     if isinstance(value, int) and not isinstance(value, bool):
         try:
             bits = int.bit_length(value)
             if bits > 1024:
                 digits = int(bits * 0.30103) + 1
-                return f"<int (~{digits} digits)>"
+                out = f"<int (~{digits} digits)>"
+            else:
+                out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, Fraction):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, Fraction):
         try:
-            return (
-                f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
-                f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+            out = (
+                f"Fraction({_safe_repr(value.numerator, max_chars=max_chars, _budget=_budget, _seen=_seen)}, "
+                f"{_safe_repr(value.denominator, max_chars=max_chars, _budget=_budget, _seen=_seen)})"
             )
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, (tuple, list, set, frozenset, dict)):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, (tuple, list, set, frozenset, dict)):
         obj_id = id(value)
         if obj_id in _seen or _budget[0] <= 0:
-            return f"<{type(value).__name__}(...)>"
-        _budget[0] -= 1
-        _seen.add(obj_id)
+            out = f"<{type(value).__name__}(...)>"
+        else:
+            _budget[0] -= 1
+            _seen.add(obj_id)
+            try:
+                if isinstance(value, dict):
+                    pairs: list[str] = []
+                    for k, v in value.items():
+                        if _budget[0] <= 0:
+                            pairs.append("...")
+                            break
+                        _budget[0] -= 1
+                        pairs.append(
+                            f"{_safe_repr(k, max_chars=max_chars, _budget=_budget, _seen=_seen)}: "
+                            f"{_safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)}"
+                        )
+                    out = "{" + ", ".join(pairs) + "}"
+                else:
+                    items: list[str] = []
+                    for v in value:
+                        if _budget[0] <= 0:
+                            items.append("...")
+                            break
+                        _budget[0] -= 1
+                        items.append(
+                            _safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)
+                        )
+                    if isinstance(value, tuple):
+                        inner = ", ".join(items)
+                        out = (
+                            f"({inner},)"
+                            if len(items) == 1 and items != ["..."]
+                            else f"({inner})"
+                        )
+                    elif isinstance(value, list):
+                        out = "[" + ", ".join(items) + "]"
+                    elif isinstance(value, set):
+                        out = "set()" if not items else "{" + ", ".join(items) + "}"
+                    else:
+                        out = (
+                            "frozenset()"
+                            if not items
+                            else "frozenset({" + ", ".join(items) + "})"
+                        )
+            except Exception:  # noqa: BLE001
+                out = f"<{type(value).__name__}>"
+            finally:
+                _seen.discard(obj_id)
+    else:
         try:
-            if isinstance(value, dict):
-                pairs: list[str] = []
-                for k, v in value.items():
-                    if _budget[0] <= 0:
-                        pairs.append("...")
-                        break
-                    _budget[0] -= 1
-                    pairs.append(
-                        f"{_safe_repr(k, _budget=_budget, _seen=_seen)}: "
-                        f"{_safe_repr(v, _budget=_budget, _seen=_seen)}"
-                    )
-                return "{" + ", ".join(pairs) + "}"
-            items: list[str] = []
-            for v in value:
-                if _budget[0] <= 0:
-                    items.append("...")
-                    break
-                _budget[0] -= 1
-                items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
-            if isinstance(value, tuple):
-                inner = ", ".join(items)
-                return f"({inner},)" if len(items) == 1 and items != ["..."] else f"({inner})"
-            if isinstance(value, list):
-                return "[" + ", ".join(items) + "]"
-            if isinstance(value, set):
-                return "set()" if not items else "{" + ", ".join(items) + "}"
-            return "frozenset()" if not items else "frozenset({" + ", ".join(items) + "})"
+            out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-        finally:
-            _seen.discard(obj_id)
-    try:
-        return repr(value)
-    except Exception:  # noqa: BLE001
-        return f"<{type(value).__name__}>"
+            out = f"<{type(value).__name__}>"
+    if max_chars > 0 and len(out) > max_chars:
+        return f"{out[:max_chars]}...(+{len(out) - max_chars} chars)"
+    return out
 
 
 def _require_finite_number(name: str, value: object) -> float:
@@ -441,12 +470,12 @@ _COMMAND_PREFIX_NORM = (
     rf"(?:{_COMMAND_POLITE_LEAD}\s+)*"
 )
 _TEMPORAL_LEAD = (
-    r"(?:(?:in|after)\s+(?:a|an|\d+(?:\.\d+)?)\s+"
+    r"(?:(?:in|after)\s+(?:a|an|\d+(?:\.\d+)?|\.\d+)\s+"
     r"(?:seconds?|secs?|minutes?|mins?|moments?|bit)\s*,?\s+)?"
 )
 _DIR_VERB_PREFIX_RE = re.compile(
     rf"^(?:{_COMMAND_PREFIX_BODY}{_TEMPORAL_LEAD}{_COMMAND_PREFIX_BODY}|"
-    rf"\d+(?:\.\d+)?\s+{_COMMAND_PREFIX_BODY})$",
+    rf"(?:\d+(?:\.\d+)?|\.\d+)\s+{_COMMAND_PREFIX_BODY})$",
     re.IGNORECASE,
 )
 _SPATIAL_PREFIX_RE = re.compile(
@@ -467,7 +496,14 @@ _POLITE_TAIL = (
 _COMMAND_SUFFIX_NORM = (
     rf"(?:\s+(?:please|now|right\s+(?:now|away)|{_COMMAND_VOCATIVE}|thanks|thank\s+you))*"
 )
-_NUM_DEG_TOKEN = r"-?\d+(?:,\d{3})*(?:[.,]\d+)?(?:\s*(?:(?:deg|degs|degree|degrees)\b|°))?"
+_NUM_DEG_TOKEN = (
+    r"-?(?:\d+(?:,\d{3})*(?:[.,]\d+)?|[.,]\d+)(?:\s*(?:(?:deg|degs|degree|degrees)\b|°))?"
+)
+# Strip leading clause punctuation while NEVER stripping '.' before a digit ('.75°')
+# or '-' before a digit/leading-dot digit ('-30°', '-.75°').
+_LEAD_PUNCT_RE = re.compile(
+    r"^(?:[\s,;:\u2013\u2014\u2015\u00ad\u2043\u30fc]|\.(?!\d)|[-\u2212](?!\.?\d))+"
+)
 _NON_DIR_COMMAND_SUFFIX_RE = re.compile(
     rf"^{_POLITE_TAIL}[\s!?.]*$",
     re.IGNORECASE,
@@ -927,13 +963,12 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
     # Strip leading discourse interjection + pause punctuation ("wait—up", "sorry—wake-up")
     # and resolve mid-utterance self-corrections ("look left—no, right", "look left — wait, 20° right",
     # "look left, no wait, center") on raw dashes BEFORE _normalize_unicode_dashes converts em-dashes.
-    _lead_strip = " ,;:.-" + "".join(_CLAUSE_BREAK_DASHES) + "".join(_EXTRA_HYPHEN_CHARS)
     pre_dashed = _LEADING_INTERJECTION_PAUSE_RE.sub("", collapsed.lower())
     corr = _match_self_correction(pre_dashed)
     if corr is not None:
         lead_raw, verb, tail_raw = corr
-        lead_clean = _IDIOMATIC_RIGHT_RE.sub(" ", _normalize_unicode_dashes(lead_raw)).lstrip(
-            _lead_strip
+        lead_clean = _LEAD_PUNCT_RE.sub(
+            "", _IDIOMATIC_RIGHT_RE.sub(" ", _normalize_unicode_dashes(lead_raw))
         )
         lead_norm = _normalize_text(lead_clean)
         lead_verb_m = _MOTION_VERB_RE.search(lead_norm)
@@ -955,8 +990,8 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
                 requested_angle_deg=None,
                 confidence=0.0,
             )
-        tail_clean = _IDIOMATIC_RIGHT_RE.sub(" ", _normalize_unicode_dashes(tail_raw)).lstrip(
-            _lead_strip
+        tail_clean = _LEAD_PUNCT_RE.sub(
+            "", _IDIOMATIC_RIGHT_RE.sub(" ", _normalize_unicode_dashes(tail_raw))
         )
         tail_norm = _normalize_text(tail_clean)
         tail_non_dir = _match_non_directional(tail_norm)
@@ -984,7 +1019,7 @@ def parse_voice_intent(transcript: str) -> ParsedIntent:
             )
     else:
         dashed_raw = _normalize_unicode_dashes(pre_dashed)
-        dir_raw = _IDIOMATIC_RIGHT_RE.sub(" ", dashed_raw).lstrip(_lead_strip)
+        dir_raw = _LEAD_PUNCT_RE.sub("", _IDIOMATIC_RIGHT_RE.sub(" ", dashed_raw))
         dir_norm = _normalize_text(dir_raw)
         resolved = _resolve_directional_intent(dir_norm)
     if resolved is not None:

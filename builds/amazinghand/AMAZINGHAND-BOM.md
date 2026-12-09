@@ -70,10 +70,14 @@ Control electronics and power carry over sequentially from the SO-101 build (`st
 
 ### Optional Simultaneous Dual-Bus Add-On (Not Included in `$171.82` Base)
 
+Because 2-arm SO-101 teleop already occupies both SO-101 driver boards and both SO-101 `5 V / 5 A` power supplies, simultaneous arm + hand operation requires **both** items below (**`+$20.60` total** -> `$192.42` single hand / `$307.36` pair):
+
 | Optional Item | Est. Cost | Purpose |
 | --- | ---: | --- |
 | 3rd Waveshare Serial Bus Servo Driver Board (`WS-25514`) | $10.60 | Run SO-101 STS bus and AmazingHand SCS bus concurrently over two USB ports without swapping cables |
-| Dedicated 5 V / 5 A DC Power Adapter (`PSU-5V-5A-5521`) | $10.00 | Independent 5 V rail for the hand bus during simultaneous dual-arm + dual-hand operation |
+| Dedicated 5 V / 5 A DC Power Adapter (`PSU-5V-5A-5521`) | $10.00 | Independent 5 V rail for the hand bus during simultaneous 2-arm + hand operation (sufficient for 1 hand / 8× SCS0009; see 16-servo pair current note below) |
+
+> **16× SCS0009 Pair Current Budget:** Each `SCS0009` draws roughly `~0.4 A` rated / `~1.0 A` stall at `6 V` (`~0.33 A` rated / `~0.83 A` stall at `5 V`), so `16` servos total `~5.3 A` rated / `~13.3 A` all-stall at `5 V`. Bench-measure total bus current while closing both hands simultaneously (`BUILD_GUIDE.md` Section 5); if sustained draw exceeds `~4.0 A` or causes servo resets, use **one `5 V / 5 A` PSU per hand** or a regulated **`5 V / 10 A+`** rail.
 
 ---
 
@@ -87,7 +91,7 @@ Building both left and right hands amortizes both the multi-pack hardware items 
 | *For reference: mass-prorated parts basis (~360 g PLA+ + ~140 g TPE)* | *$253.09* | *Replaces `$42.99` full spools with `$9.32` consumed plastic mass (`$286.76 − $42.99 + $9.32`, not a vendor checkout total)* |
 | Add optional 3rd Waveshare driver board (`WS-25514`) | `+$10.60` | Eliminates USB cable swapping between LeRobot (STS) and AmazingHand (SCS) |
 | **Pair Cash-Out (with 3rd driver board, sequential 5 V PSU)** | **$297.36** | Sits squarely in the **$285–$305** budget band |
-| **Pair Full Simultaneous Add-On (3rd board `+$10.60` + dedicated 5 V/5 A PSU `+$10.00`)** | **$307.36** | Independent 5 V rail for simultaneous dual-arm + dual-hand operation (outside `$285–$305` by `$2.36`) |
+| **Pair Full Simultaneous Add-On (3rd `WS-25514` `+$10.60` + dedicated `5 V / 5 A` `PSU-5V-5A-5521` `+$10.00` = `+$20.60`)** | **$307.36** | Independent USB bus + 5 V rail for simultaneous 2-arm + hand operation (outside `$285–$305` by `$2.36`; upgrade to `5 V / 10 A+` or 1 PSU per hand if 16-servo bench draw exceeds `~4.0 A`) |
 
 ---
 

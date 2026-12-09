@@ -52,6 +52,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from fractions import Fraction
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 # --------------------------------------------------------------------------------------
@@ -91,71 +92,100 @@ MAX_DESIGN_BYTES = 10 * 1024 * 1024
 
 
 def _safe_repr(
-    value: object, *, _budget: list[int] | None = None, _seen: set[int] | None = None
+    value: object,
+    *,
+    max_chars: int = 200,
+    _budget: list[int] | None = None,
+    _seen: set[int] | None = None,
 ) -> str:
-    """Format values safely without tripping Python's 4300-digit int->str limit."""
+    """Format values safely with bounded output and without tripping Python's int->str limit."""
     if _budget is None:
         _budget = [32]
     if _seen is None:
         _seen = set()
+    if type(value) is str and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} chars)"
+    if type(value) is bytes and max_chars > 0 and len(value) > max_chars:
+        head = repr(value[:max_chars])[:max_chars]
+        return f"{head}...(+{len(value) - max_chars} bytes)"
     if isinstance(value, int) and not isinstance(value, bool):
         try:
             bits = int.bit_length(value)
             if bits > 1024:
                 digits = int(bits * 0.30103) + 1
-                return f"<int (~{digits} digits)>"
+                out = f"<int (~{digits} digits)>"
+            else:
+                out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, Fraction):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, Fraction):
         try:
-            return (
-                f"Fraction({_safe_repr(value.numerator, _budget=_budget, _seen=_seen)}, "
-                f"{_safe_repr(value.denominator, _budget=_budget, _seen=_seen)})"
+            out = (
+                f"Fraction({_safe_repr(value.numerator, max_chars=max_chars, _budget=_budget, _seen=_seen)}, "
+                f"{_safe_repr(value.denominator, max_chars=max_chars, _budget=_budget, _seen=_seen)})"
             )
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-    if isinstance(value, (tuple, list, set, frozenset, dict)):
+            out = f"<{type(value).__name__}>"
+    elif isinstance(value, (tuple, list, set, frozenset, dict)):
         obj_id = id(value)
         if obj_id in _seen or _budget[0] <= 0:
-            return f"<{type(value).__name__}(...)>"
-        _budget[0] -= 1
-        _seen.add(obj_id)
+            out = f"<{type(value).__name__}(...)>"
+        else:
+            _budget[0] -= 1
+            _seen.add(obj_id)
+            try:
+                if isinstance(value, dict):
+                    pairs: list[str] = []
+                    for k, v in value.items():
+                        if _budget[0] <= 0:
+                            pairs.append("...")
+                            break
+                        _budget[0] -= 1
+                        pairs.append(
+                            f"{_safe_repr(k, max_chars=max_chars, _budget=_budget, _seen=_seen)}: "
+                            f"{_safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)}"
+                        )
+                    out = "{" + ", ".join(pairs) + "}"
+                else:
+                    items: list[str] = []
+                    for v in value:
+                        if _budget[0] <= 0:
+                            items.append("...")
+                            break
+                        _budget[0] -= 1
+                        items.append(
+                            _safe_repr(v, max_chars=max_chars, _budget=_budget, _seen=_seen)
+                        )
+                    if isinstance(value, tuple):
+                        inner = ", ".join(items)
+                        out = (
+                            f"({inner},)"
+                            if len(items) == 1 and items != ["..."]
+                            else f"({inner})"
+                        )
+                    elif isinstance(value, list):
+                        out = "[" + ", ".join(items) + "]"
+                    elif isinstance(value, set):
+                        out = "set()" if not items else "{" + ", ".join(items) + "}"
+                    else:
+                        out = (
+                            "frozenset()"
+                            if not items
+                            else "frozenset({" + ", ".join(items) + "})"
+                        )
+            except Exception:  # noqa: BLE001
+                out = f"<{type(value).__name__}>"
+            finally:
+                _seen.discard(obj_id)
+    else:
         try:
-            if isinstance(value, dict):
-                pairs: list[str] = []
-                for k, v in value.items():
-                    if _budget[0] <= 0:
-                        pairs.append("...")
-                        break
-                    _budget[0] -= 1
-                    pairs.append(
-                        f"{_safe_repr(k, _budget=_budget, _seen=_seen)}: "
-                        f"{_safe_repr(v, _budget=_budget, _seen=_seen)}"
-                    )
-                return "{" + ", ".join(pairs) + "}"
-            items: list[str] = []
-            for v in value:
-                if _budget[0] <= 0:
-                    items.append("...")
-                    break
-                _budget[0] -= 1
-                items.append(_safe_repr(v, _budget=_budget, _seen=_seen))
-            if isinstance(value, tuple):
-                inner = ", ".join(items)
-                return f"({inner},)" if len(items) == 1 and items != ["..."] else f"({inner})"
-            if isinstance(value, list):
-                return "[" + ", ".join(items) + "]"
-            if isinstance(value, set):
-                return "set()" if not items else "{" + ", ".join(items) + "}"
-            return "frozenset()" if not items else "frozenset({" + ", ".join(items) + "})"
+            out = repr(value)
         except Exception:  # noqa: BLE001
-            return f"<{type(value).__name__}>"
-        finally:
-            _seen.discard(obj_id)
-    try:
-        return repr(value)
-    except Exception:  # noqa: BLE001
-        return f"<{type(value).__name__}>"
+            out = f"<{type(value).__name__}>"
+    if max_chars > 0 and len(out) > max_chars:
+        return f"{out[:max_chars]}...(+{len(out) - max_chars} chars)"
+    return out
 
 
 def _plain_str(value: object) -> str:
@@ -911,7 +941,10 @@ def _require_gait_fraction(name: str, value: Any) -> Fraction:
             ) from exc
         if not math.isfinite(fval):
             raise ValueError(f"{name} must be finite, got {_safe_repr(value)}")
-        return Fraction(fval)
+        # Recover exact small-denominator rationals (e.g. 2/3, 1/3, 0.7, 0.3) ONLY when
+        # their float64 rounding is bit-for-bit identical to fval; otherwise keep exact Fraction(fval).
+        cand = Fraction(fval).limit_denominator(1_000_000_000)
+        return cand if float(cand) == fval else Fraction(fval)
     raise TypeError(f"{name} must be a finite number or Fraction, got {_safe_repr(value)}")
 
 
@@ -929,10 +962,12 @@ class Gait:
     summary: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not _plain_str(self.name).strip():
+        clean_name = _plain_str(self.name) if isinstance(self.name, str) else ""
+        if not isinstance(self.name, str) or not clean_name.strip():
             raise ValueError(f"gait.name must be a non-empty string, got {_safe_repr(self.name)}")
         if not isinstance(self.summary, str):
             raise TypeError(f"gait.summary must be a string, got {_safe_repr(self.summary)}")
+        clean_summary = _plain_str(self.summary)
         beta = _require_gait_fraction("gait.duty_factor", self.duty_factor)
         if not (0 < beta < 1):
             raise ValueError(
@@ -943,21 +978,39 @@ class Gait:
                 f"gait.swing_start must be a mapping of leg names to phases, got {_safe_repr(self.swing_start)}"
             )
         expected_legs = set(LEG_ORDER)
-        actual_legs = set(self.swing_start.keys())
-        if actual_legs != expected_legs:
-            missing = sorted(expected_legs - actual_legs)
-            extra = sorted(_plain_str(k) for k in actual_legs - expected_legs)
+        normalized_items: dict[str, Any] = {}
+        extra_keys: list[str] = []
+        for raw_key, raw_phase in self.swing_start.items():
+            if not isinstance(raw_key, str):
+                extra_keys.append(_safe_repr(raw_key))
+                continue
+            plain_key = _plain_str(raw_key)
+            if plain_key not in expected_legs:
+                extra_keys.append(plain_key)
+                continue
+            if plain_key in normalized_items:
+                raise ValueError(f"gait.swing_start has duplicate entries for leg {plain_key!r}")
+            normalized_items[plain_key] = raw_phase
+        missing = sorted(expected_legs - set(normalized_items))
+        if missing or extra_keys:
             raise ValueError(
                 f"gait.swing_start must define all 6 legs {list(LEG_ORDER)} "
-                f"(missing={missing}, unexpected={extra})"
+                f"(missing={missing}, unexpected={sorted(extra_keys)})"
             )
-        for leg_name, start_phase in self.swing_start.items():
-            p = _require_gait_fraction(f"gait.swing_start[{_plain_str(leg_name)!r}]", start_phase)
+        clean_starts: dict[str, Fraction] = {}
+        for leg_name in LEG_ORDER:
+            start_phase = normalized_items[leg_name]
+            p = _require_gait_fraction(f"gait.swing_start[{leg_name!r}]", start_phase)
             if not (0 <= p < 1):
                 raise ValueError(
-                    f"gait.swing_start[{_plain_str(leg_name)!r}] must be in [0, 1), "
+                    f"gait.swing_start[{leg_name!r}] must be in [0, 1), "
                     f"got {_safe_repr(start_phase)}"
                 )
+            clean_starts[leg_name] = p
+        object.__setattr__(self, "name", clean_name)
+        object.__setattr__(self, "summary", clean_summary)
+        object.__setattr__(self, "duty_factor", beta)
+        object.__setattr__(self, "swing_start", MappingProxyType(clean_starts))
 
     @property
     def swing_fraction(self) -> Fraction:
@@ -965,26 +1018,43 @@ class Gait:
 
 
 F = Fraction
-GAITS: dict[str, Gait] = {
-    "tripod": Gait(
-        "tripod",
-        F(1, 2),
-        {"LF": F(0), "RM": F(0), "LR": F(0), "RF": F(1, 2), "LM": F(1, 2), "RR": F(1, 2)},
-        "two alternating tripods, 3 feet down: fastest, smallest margin",
-    ),
-    "wave": Gait(
-        "wave",
-        F(5, 6),
-        {"LR": F(0), "LM": F(1, 6), "LF": F(2, 6), "RR": F(3, 6), "RM": F(4, 6), "RF": F(5, 6)},
-        "one leg swings at a time, back to front, 5 feet down: slowest, largest margin",
-    ),
-    "ripple": Gait(
-        "ripple",
-        F(2, 3),
-        {"LR": F(0), "LM": F(1, 3), "LF": F(2, 3), "RR": F(1, 2), "RM": F(5, 6), "RF": F(1, 6)},
-        "one leg per side swings, back to front; sides half a cycle apart, 4 feet down",
-    ),
-}
+GAITS: Mapping[str, Gait] = MappingProxyType(
+    {
+        "tripod": Gait(
+            "tripod",
+            F(1, 2),
+            {"LF": F(0), "RM": F(0), "LR": F(0), "RF": F(1, 2), "LM": F(1, 2), "RR": F(1, 2)},
+            "two alternating tripods, 3 feet down: fastest, smallest margin",
+        ),
+        "wave": Gait(
+            "wave",
+            F(5, 6),
+            {"LR": F(0), "LM": F(1, 6), "LF": F(2, 6), "RR": F(3, 6), "RM": F(4, 6), "RF": F(5, 6)},
+            "one leg swings at a time, back to front, 5 feet down: slowest, largest margin",
+        ),
+        "ripple": Gait(
+            "ripple",
+            F(2, 3),
+            {"LR": F(0), "LM": F(1, 3), "LF": F(2, 3), "RR": F(1, 2), "RM": F(5, 6), "RF": F(1, 6)},
+            "one leg per side swings, back to front; sides half a cycle apart, 4 feet down",
+        ),
+    }
+)
+
+
+def _resolve_gait(gait: Gait | str) -> Gait:
+    """Resolve a gait name or validate a Gait instance consistently across APIs."""
+    if isinstance(gait, str):
+        try:
+            gait_key = str.__str__(gait)
+        except Exception:  # noqa: BLE001
+            gait_key = None
+        if gait_key is None or gait_key not in GAITS:
+            raise ValueError(f"Unknown gait {_safe_repr(gait)}; expected one of {sorted(GAITS)}")
+        return GAITS[gait_key]
+    if isinstance(gait, Gait):
+        return gait
+    raise TypeError(f"gait must be a gait name (str) or Gait, got {_safe_repr(gait)}")
 
 
 class FootTarget(NamedTuple):
@@ -1129,6 +1199,38 @@ def _exact_fraction_signed_dist(fcross: Fraction, len_sq: Fraction) -> float:
     return mag if fcross > 0 else -mag
 
 
+def _convex_hull_exact(points: Sequence[tuple[Fraction, Fraction]]) -> list[tuple[Fraction, Fraction]]:
+    """Exact Fraction Andrew's monotone chain preserving >53-bit integer coordinates."""
+    pts = sorted(set(points))
+    if len(pts) <= 2:
+        return pts
+
+    def _cross(o: tuple[Fraction, Fraction], a: tuple[Fraction, Fraction], b: tuple[Fraction, Fraction]) -> Fraction:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[Fraction, Fraction]] = []
+    for p in pts:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[Fraction, Fraction]] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _to_coord_with_exact(value: Any, *, name: str) -> tuple[float, Fraction | None]:
+    """Convert coordinate to float (or +/-inf) plus exact Fraction when an int exceeds 2^53."""
+    fval = _to_float_or_inf(value, name=name)
+    if isinstance(value, int) and not isinstance(value, bool):
+        ival = int.__index__(value)
+        if math.isfinite(fval) and abs(ival) > (1 << 53):
+            return fval, Fraction(ival)
+    return fval, None
+
+
 def stability_margin(
     points: Iterable[Sequence[float]], com: Sequence[float] = (0.0, 0.0)
 ) -> float:
@@ -1142,26 +1244,55 @@ def stability_margin(
     if isinstance(com, (str, bytes)) or not isinstance(com, Sequence) or len(com) != 2:
         raise TypeError(f"com must be a 2-tuple of numbers, got {_safe_repr(com)}")
     try:
-        cx = _to_float_or_inf(com[0], name="com[0]")
-        cy = _to_float_or_inf(com[1], name="com[1]")
+        cx, fcx_in = _to_coord_with_exact(com[0], name="com[0]")
+        cy, fcy_in = _to_coord_with_exact(com[1], name="com[1]")
     except TypeError as exc:
         raise TypeError(f"com must be a 2-tuple of numbers, got {_safe_repr(com)}") from exc
     pts: list[tuple[float, float]] = []
+    exact_pts: list[tuple[Fraction | None, Fraction | None]] = []
+    needs_exact = fcx_in is not None or fcy_in is not None
     for idx, p in enumerate(points):
         if isinstance(p, (str, bytes)) or not isinstance(p, Sequence) or len(p) < 2:
             raise TypeError(f"points[{idx}] must contain numeric coordinates, got {_safe_repr(p)}")
         try:
-            px = _to_float_or_inf(p[0], name=f"points[{idx}][0]")
-            py = _to_float_or_inf(p[1], name=f"points[{idx}][1]")
+            px, fpx = _to_coord_with_exact(p[0], name=f"points[{idx}][0]")
+            py, fpy = _to_coord_with_exact(p[1], name=f"points[{idx}][1]")
         except TypeError as exc:
             raise TypeError(
                 f"points[{idx}] must contain numeric coordinates, got {_safe_repr(p)}"
             ) from exc
         pts.append((px, py))
+        exact_pts.append((fpx, fpy))
+        if fpx is not None or fpy is not None:
+            needs_exact = True
     if not (math.isfinite(cx) and math.isfinite(cy)):
         return math.nan
     if any(not (math.isfinite(x) and math.isfinite(y)) for x, y in pts):
         return math.nan
+    if needs_exact:
+        fcx_exact = fcx_in if fcx_in is not None else Fraction(cx)
+        fcy_exact = fcy_in if fcy_in is not None else Fraction(cy)
+        fpts = [
+            (fx if fx is not None else Fraction(px), fy if fy is not None else Fraction(py))
+            for (px, py), (fx, fy) in zip(pts, exact_pts)
+        ]
+        fhull = _convex_hull_exact(fpts)
+        if len(fhull) < 3:
+            return -math.inf
+        best_exact = math.inf
+        n_fhull = len(fhull)
+        for i, (fax, fay) in enumerate(fhull):
+            fbx, fby = fhull[(i + 1) % n_fhull]
+            fex, fey = fbx - fax, fby - fay
+            len_sq = fex * fex + fey * fey
+            if len_sq == 0:
+                return math.nan
+            fcross = fex * (fcy_exact - fay) - fey * (fcx_exact - fax)
+            dist = _exact_fraction_signed_dist(fcross, len_sq)
+            if math.isnan(dist):
+                return math.nan
+            best_exact = min(best_exact, dist)
+        return best_exact
     try:
         hull = convex_hull(pts)
     except ValueError:
@@ -1661,27 +1792,25 @@ def _foot_targets_left_limit(
     lift_mm: float,
     heading_deg: float,
 ) -> dict[str, FootTarget]:
-    """Exact left-limit foot targets and contacts as phi -> event_phi^-."""
-    eps = Fraction(1, 10**12)
+    """Exact analytical zero-epsilon left-limit foot targets and contacts as phi -> event_phi^-."""
     ux, uy = math.cos(math.radians(heading_deg)), math.sin(math.radians(heading_deg))
+    swing = gait.swing_fraction
     out: dict[str, FootTarget] = {}
     for leg in hexapod.legs:
-        contact_before, _ = leg_phase(gait, leg.name, event_phi - eps)
         since_lift = (event_phi - gait.swing_start[leg.name]) % 1
+        if since_lift == 0:
+            contact_before = True
+            p_lim = 1.0
+        elif since_lift <= swing:
+            contact_before = False
+            p_lim = float(since_lift / swing)
+        else:
+            contact_before = True
+            p_lim = float((since_lift - swing) / gait.duty_factor)
         if contact_before:
-            p_lim = (
-                1.0
-                if since_lift == 0
-                else float((since_lift - gait.swing_fraction) / gait.duty_factor)
-            )
             along = stride_mm / 2.0 - stride_mm * p_lim
             rise = 0.0
         else:
-            p_lim = (
-                1.0
-                if since_lift == gait.swing_fraction
-                else float(since_lift / gait.swing_fraction)
-            )
             along = -stride_mm / 2.0 + stride_mm * (
                 p_lim - math.sin(2.0 * math.pi * p_lim) / (2.0 * math.pi)
             )
@@ -2114,7 +2243,6 @@ def _refine_cycle_peak_torques(
 
     leg_by_name = {leg.name: leg for leg in hexapod.legs}
     neutrals = {leg.name: hexapod.neutral_foot(leg) for leg in hexapod.legs}
-    duty_frac = float(gait.duty_factor)
     weight_n = hexapod.weight_n
     n_sub = 8
 
@@ -2133,7 +2261,12 @@ def _refine_cycle_peak_torques(
             continue
         a_f = float(a_frac)
         span_f = float(b_frac - a_frac)
-        dp = span_f / duty_frac
+        try:
+            dp = float((b_frac - a_frac) / gait.duty_factor)
+        except OverflowError:
+            continue
+        if not math.isfinite(dp):
+            continue
         dx_span = -stride_mm * dp * ux
         dy_span = -stride_mm * dp * uy
         base_pts: dict[str, Vec3] = {}
@@ -2386,18 +2519,7 @@ def simulate_gait(
     _require_non_negative("stride_mm", stride_mm)
     _require_positive("lift_mm", lift_mm)
     _require_finite("heading_deg", heading_deg)
-    if isinstance(gait, str):
-        try:
-            gait_key = str.__str__(gait)
-        except Exception:  # noqa: BLE001
-            gait_key = None
-        if gait_key is None or gait_key not in GAITS:
-            raise ValueError(f"Unknown gait {_safe_repr(gait)}; expected one of {sorted(GAITS)}")
-        g = GAITS[gait_key]
-    elif isinstance(gait, Gait):
-        g = gait
-    else:
-        raise TypeError(f"gait must be a gait name (str) or Gait, got {_safe_repr(gait)}")
+    g = _resolve_gait(gait)
     missing_legs = [leg.name for leg in hexapod.legs if leg.name not in g.swing_start]
     if missing_legs:
         raise ValueError(
@@ -3068,12 +3190,16 @@ def preflight(design: PowerDesign, gaits: Sequence[Gait | str] | None = None) ->
     current. Bursts use the worst case over ``gaits``.
     """
     if gaits is None:
-        gait_seq: Sequence[Gait | str] = list(GAITS.values())
+        gait_objs = list(GAITS.values())
     else:
+        if isinstance(gaits, (str, bytes)) or not isinstance(gaits, Iterable):
+            raise TypeError(
+                f"gaits must be a sequence of gait names or Gait instances, got {_safe_repr(gaits)}"
+            )
         gait_seq = list(gaits)
         if not gait_seq:
             raise ValueError("gaits must not be empty")
-    gait_objs = [GAITS[g] if isinstance(g, str) else g for g in gait_seq]
+        gait_objs = [_resolve_gait(g) for g in gait_seq]
     servo = design.servo
     bat = design.battery
     findings: list[Finding] = []
