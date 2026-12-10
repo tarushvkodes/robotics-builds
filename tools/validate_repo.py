@@ -124,7 +124,10 @@ TAG_RE = re.compile(
 )
 ATTR_RE = re.compile(r"([^\s\"'=<>/`]+)(?:\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))?")
 RAW_TEXT_RE = re.compile(r"<(script|style)\b([^>]*)>(.*?)</\1\s*>", re.IGNORECASE | re.DOTALL)
-TYPE_ATTR_RE = re.compile(r"""\btype\s*=\s*["']?([^"'\s>]+)""", re.IGNORECASE)
+TYPE_ATTR_RE = re.compile(
+    r"""(?<![A-Za-z0-9_:-])type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""",
+    re.IGNORECASE,
+)
 ID_ATTR_RE = re.compile(r"""\bid\s*=\s*["']?([^"'\s>]+)""", re.IGNORECASE)
 URL_REF_RE = re.compile(r"^\s*url\(\s*['\"]?#([^'\")\s]+)['\"]?\s*\)\s*$", re.IGNORECASE)
 CSS_URL_RE = re.compile(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)""", re.IGNORECASE)
@@ -132,6 +135,29 @@ CSS_IMPORT_RE = re.compile(r"@import\b", re.IGNORECASE)
 NETWORK_CALL_RE = re.compile(
     r"\b(?:fetch|XMLHttpRequest|WebSocket|EventSource|importScripts|sendBeacon)\s*\("
     r"|\bimport\s*\("
+)
+# WHATWG HTML & MIME Sniffing § 4.3 executable JavaScript MIME type essences (+ empty & module).
+JS_SCRIPT_TYPES = frozenset(
+    {
+        "",
+        "module",
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    }
 )
 REF_ATTRS = ("src", "href", "data", "poster", "xlink:href", "action", "formaction", "background")
 SRCSET_ATTRS = ("srcset", "imagesrcset")
@@ -238,8 +264,22 @@ def inline_targets(line: str) -> Iterator[str]:
 
 
 def _normalize_anchor(text: str) -> str:
-    """Canonicalize an anchor or id for NFC/NFD- and case-insensitive matching."""
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+    """Canonicalize an anchor or id for NFC/NFD- and GFM-exact lowercase matching."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).lower())
+
+
+def _strip_md_emphasis_outside_code(text: str) -> str:
+    """Strip Markdown emphasis markers outside inline code spans, keeping literal code tokens."""
+    parts: list[str] = []
+    cursor = 0
+    for match in CODE_SPAN_RE.finditer(text):
+        outside = text[cursor : match.start()].replace("`", "")
+        parts.append(re.sub(r"(?<!\w)[*_~]+|[*_~]+(?!\w)", "", outside))
+        parts.append(match.group(2))
+        cursor = match.end()
+    tail = text[cursor:].replace("`", "")
+    parts.append(re.sub(r"(?<!\w)[*_~]+|[*_~]+(?!\w)", "", tail))
+    return "".join(parts)
 
 
 def github_slug(heading: str) -> str:
@@ -248,8 +288,7 @@ def github_slug(heading: str) -> str:
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"\[([^\]]*)\]\[[^\]]*\]", r"\1", text)
     text = re.sub(r"<[^>]+>", "", text)
-    text = text.replace("`", "")
-    text = re.sub(r"(?<!\w)[*_~]+|[*_~]+(?!\w)", "", text)
+    text = _strip_md_emphasis_outside_code(text)
     folded = _normalize_anchor(text.strip())
     cleaned = "".join(
         ch
@@ -528,7 +567,7 @@ class Report:
 
 
 _SRCSET_DATA_NONB64_SEP_RE = re.compile(
-    r",(?=(?:(?:https?|ftp|wss?|data|blob):|//|/|\.\.?/|[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+|[A-Za-z0-9_-]+\.[A-Za-z0-9]+))",
+    r",(?=(?:(?:https?|ftp|wss?|data|blob):|//|/|\.\.?/|[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+(?=$|[?#,\s])|[A-Za-z0-9_-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?=$|[?#,\s])))",
     re.IGNORECASE,
 )
 
@@ -595,14 +634,15 @@ def _parse_srcset_urls(raw: str) -> list[str]:
         pos = tok_end
         if had_trailing_comma:
             continue
-        depth = 0
+        in_parens = False
         while pos < n:
             ch = raw[pos]
-            if ch == "(":
-                depth += 1
-            elif ch == ")" and depth > 0:
-                depth -= 1
-            elif ch == "," and depth == 0:
+            if in_parens:
+                if ch == ")":
+                    in_parens = False
+            elif ch == "(":
+                in_parens = True
+            elif ch == ",":
                 pos += 1
                 break
             pos += 1
@@ -1211,7 +1251,12 @@ class Validator:
                 self._check_css(path, body, line)
                 continue
             kind_match = TYPE_ATTR_RE.search(attrs)
-            kind = kind_match.group(1).lower() if kind_match else ""
+            raw_kind = (
+                next((g for g in kind_match.groups() if g is not None), "")
+                if kind_match
+                else ""
+            )
+            kind = html.unescape(raw_kind).split(";", 1)[0].strip().lower()
             if "json" in kind:
                 ident = ID_ATTR_RE.search(attrs)
                 name = f"#{ident.group(1)}" if ident else "JSON"
@@ -1413,7 +1458,7 @@ class Validator:
                                             f"README Total Kinematics row for {design_slug!r} has "
                                             f"unreconciled figure ${usd_m.group(1)} vs #portfolio-data",
                                         )
-            elif kind in ("", "module", "text/javascript", "application/javascript"):
+            elif kind in JS_SCRIPT_TYPES:
                 starts = _line_index(body)
                 for match in NETWORK_CALL_RE.finditer(body):
                     self.error(

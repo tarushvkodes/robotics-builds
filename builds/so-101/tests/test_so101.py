@@ -7005,3 +7005,159 @@ def test_r26_dc_to_ac_negated_dc_driver_url_wattage_ctrl_cn_and_mutant_kills(
         assert not rep.ok, (updates, rep.issues)
 
 
+def test_r27_negated_dc_psu_watts_standby_driver_suffix_and_all_opus_mutant_kills(
+    tmp_path: Path,
+) -> None:
+    base_rows = _load_repo_bom_rows()
+    bar = "(5.5x2.1mm center-positive barrel)"
+
+    def _run_row(tag: str, idx: int, **updates: str) -> vs.ValidationReport:
+        col_map = {"cat": 1, "item": 2, "pn": 3, "url": 8, "trap": 12}
+        rows = [list(r) for r in base_rows]
+        for key, val in updates.items():
+            rows[idx][col_map[key]] = val
+        return vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r27_{tag}.csv", rows))
+
+    # 1. NEON-R26-1 & CARBON-R26-03: negated DC preceded by non-5 V negation in same clause MUST fail.
+    for idx, bad_dc in enumerate(
+        (
+            "5V 5A Power Supply (not 12V and does not output DC)",
+            "5V 5A Power Supply (not 12V - cannot output DC)",
+            "5V 5A Power Supply (not 12V DC and no DC output)",
+            "5V 5A Power Supply (not 12V DC - no 5V DC output)",
+            "5V 5A Power Supply (not 12V or DC output) 5.5x2.1mm Center-Positive",
+            "5V 5A Power Supply (not 12V - does not output DC) 5.5x2.1mm",
+            "5V 5A Power Supply (not 12V DC: no DC output) 5.5x2.1mm",
+            f"5V 5A Power Supply, not DC {bar}",
+            f"5V 5A Power Supply, DC output: none {bar}",
+        )
+    ):
+        rep = _run_row(f"negdc_bad_{idx}", 4, item=bad_dc, pn="PSU-5V-5A-5521", trap="")
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (bad_dc, rep.issues)
+
+    # 2. OPUS-R26-F4: benign DC accessory/compatibility negations MUST NOT falsely fail.
+    for idx, ok_dc in enumerate(
+        (
+            f"5V 5A DC Power Supply (no DC extension cable) {bar}",
+            f"5V 5A DC Power Supply, does not include DC splitter {bar}",
+            f"5V 5A DC Power Supply, without DC-DC converter {bar}",
+            f"5V 5A DC Power Supply, not compatible with DC fans {bar}",
+            f"5V 5A DC Power Supply (not 12V DC) {bar}",
+            f"5V 5A DC Power Supply (not 12V - 5V DC output) {bar}",
+            f"5V 5A DC Power Supply (not 12V and 5V DC output) {bar}",
+        )
+    ):
+        rep = _run_row(f"negdc_ok_{idx}", 4, item=ok_dc, pn="PSU-5V-5A-5521", trap="")
+        assert rep.ok, (ok_dc, rep.issues)
+
+    # 3. NEON-R26-2: clause-crossing ,/; negation bypasses, glued wattage, kW, and range wattages MUST fail.
+    for idx, updates in enumerate(
+        (
+            {"item": f"5V 5A Power Supply (not 12V; 2A) {bar}", "pn": "PSU-5V-5A-5521"},
+            {"item": f"5V 5A Power Supply (not 12V; 10W) {bar}", "pn": "PSU-5V-5A-5521"},
+            {"item": f"5V 5A Power Supply (not 12V, 10W) {bar}", "pn": "PSU-5V-5A-5521"},
+            {"item": f"5V 5A Power Supply (not 12V, 2A) {bar}", "pn": "PSU-5V-5A-5521"},
+            {"item": f"10W5V5A DC Power Supply {bar}", "pn": "PSU-5V-5A-5521"},
+            {"item": f"5V 5A 10WDC Power Supply {bar}", "pn": "PSU-5V-5A-5521"},
+            {"item": f"5V 5A 0.01kW Power Supply {bar}", "pn": "PSU-5V-5A-5521"},
+            {"url": "https://example.com/5v-5a-0-01kw-dc-power-supply"},
+            {"url": "https://example.com/5v-5a-10-25w-dc-power-supply"},
+            {"url": "https://example.com/5v-5a-50-10w-dc-power-supply"},
+        )
+    ):
+        rep = _run_row(f"watt_bad_{idx}", 4, **updates)
+        assert not rep.ok and "INSUFFICIENT_PSU_CURRENT" in {i.code for i in rep.issues}, (
+            updates,
+            rep.issues,
+        )
+
+    # 4. NEON-R26-2, CARBON-R26-04, OPUS-R26-F1: valid hyphenated-decimal wattage URL, kW >= 25W,
+    #    SKU/query leading boundary, and multi-word/colon standby wattage phrasings MUST pass.
+    for idx, updates in enumerate(
+        (
+            {"url": "https://example.com/5v-5a-25-5w-dc-power-supply"},
+            {"item": f"5V 5A 0.025kW DC Power Supply {bar}"},
+            {"item": f"5V 5A 25W DC Power Supply {bar}", "pn": "PSU-5V5A-R2W"},
+            {"url": "https://www.digikey.com/en/products/detail/mean-well/lrs-35-5/7705019?s=N4IgTCBcDa4w"},
+            {"item": f"5V 5A 25W DC Switching Power Supply (No-load power consumption < 0.2W) {bar}"},
+            {"item": f"5V 10A 50W DC Power Supply, no-load power consumption <0.3W {bar}"},
+            {"item": f"5V 10A 50W DC Power Supply, standby power: 0.5W {bar}"},
+            {"item": f"5V 10A 50W DC Power Supply, no-load power draw 0.1W {bar}"},
+            {"item": f"5V 5A DC Power Supply (no-load: 0.5W) {bar}"},
+            {"item": f"5V 5A DC Power Supply (standby power: < 0.3W) {bar}"},
+            {"item": f"5V 5A 25W DC Power Supply (Standby power consumption: 0.15W) {bar}"},
+        )
+    ):
+        rep = _run_row(f"watt_ok_{idx}", 4, **updates)
+        assert rep.ok, (updates, rep.issues)
+
+    # 5. NEON-R26-7: suffixed controller/PWM tokens in driver-board URLs/items MUST fail.
+    for idx, updates in enumerate(
+        (
+            {"url": "https://www.waveshare.com/servo-driver-with-esp32s3.htm"},
+            {"url": "https://example.com/stm32f103-servo-board"},
+            {"url": "https://example.com/pca9685pw-driver"},
+            {"url": "https://example.com/16chpwm-servo-driver"},
+        )
+    ):
+        rep = _run_row(f"drv_suffix_{idx}", 3, **updates)
+        assert not rep.ok and "SKU_VARIANT_CONFLICT" in {i.code for i in rep.issues}, (
+            updates,
+            rep.issues,
+        )
+
+    # 6. OPUS-R26-F7: pin ALL 6 unpinned PSU/URL guards (VS2, VS4, VS5b, VS5c, VS5d, VS8).
+    # VS2: negated-watt stripping on valid 50 W supplies.
+    for idx, ok_neg_w in enumerate(
+        (
+            f"5V 10A 50W DC Power Supply (not 15W) {bar}",
+            f"5V 10A 50W DC Power Supply, without 10W fan {bar}",
+        )
+    ):
+        rep = _run_row(f"vs2_ok_{idx}", 4, item=ok_neg_w)
+        assert rep.ok, (ok_neg_w, rep.issues)
+
+    # VS4: min(all_watts) catches under-rated continuous wattage paired with higher peak/max.
+    for idx, bad_min_w in enumerate(
+        (
+            f"5V 15W DC Power Supply, 25W peak {bar}",
+            f"5V 10/25W DC Power Supply {bar}",
+        )
+    ):
+        rep = _run_row(f"vs4_bad_{idx}", 4, item=bad_min_w)
+        assert not rep.ok and "INSUFFICIENT_PSU_CURRENT" in {i.code for i in rep.issues}, (
+            bad_min_w,
+            rep.issues,
+        )
+
+    # VS5c (driver row), VS5b (power row), VS5d (hardware row): suspicious URL control/unassigned chars.
+    for idx, (row_idx, exp_code) in enumerate(
+        (
+            (3, "SKU_VARIANT_CONFLICT"),
+            (4, "WRONG_PSU_VOLTAGE"),
+            (6, "WRONG_PSU_VOLTAGE"),
+        )
+    ):
+        for s_idx, suffix in enumerate(("%07", "%CD%B8")):
+            rep = _run_row(f"vs5_{idx}_{s_idx}", row_idx, url=base_rows[row_idx][8] + suffix)
+            assert not rep.ok and exp_code in {i.code for i in rep.issues}, (
+                row_idx,
+                suffix,
+                rep.issues,
+            )
+
+    # VS8: negated DC output declared solely in power-row URL.
+    for idx, bad_dc_url in enumerate(
+        (
+            "https://vendor.example/5v-5a-power-supply-not-dc-output",
+            "https://vendor.example/non-dc-5v-5a-power-supply",
+        )
+    ):
+        rep = _run_row(f"vs8_bad_{idx}", 4, url=bad_dc_url)
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (
+            bad_dc_url,
+            rep.issues,
+        )
+
+
+

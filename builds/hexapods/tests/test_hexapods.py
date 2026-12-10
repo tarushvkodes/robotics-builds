@@ -3208,3 +3208,46 @@ def test_r26_equilibrated_qp_scale_invariance_boundary_tol_weak_duality_and_pref
         hs.PreflightReport("demo", ("tripod",), ["not-a-finding"], {})  # type: ignore[list-item]
 
 
+def test_r27_narrow_outside_hull_qp_and_collinearity_mutant_kills() -> None:
+    # 1. NEON-R26-6: narrow outside-hull polygons (aspect <= 1e-6, axis-aligned and rotated)
+    #    must report outside-hull infeasibility, never 'collinear support feet'.
+    for ar in (1e-6, 1e-7, 1e-8):
+        for ang in (0.0, 0.65):
+            ct, st = math.cos(ang), math.sin(ang)
+            raw = [(-1.0, 1.0), (1.0, 1.0), (-1.0, 1.0 + ar), (1.0, 1.0 + ar)]
+            feet = [(x * ct - y * st, x * st + y * ct) for x, y in raw]
+            with pytest.raises(ValueError, match="no non-negative static equilibrium"):
+                hs.vertical_load_share(feet, (0.0, 0.0), 10.0)
+    ux_n = [-1.0 / (1.0 + 1e-6), 1.0 / (1.0 + 1e-6), -1.0 / (1.0 + 1e-6), 1.0 / (1.0 + 1e-6)]
+    uy_n = [1.0 / (1.0 + 1e-6), 1.0 / (1.0 + 1e-6), 1.0, 1.0]
+    loads_n, cert_n = hs._solve_load_share_qp_dual_newton(ux_n, uy_n, 10.0, 1e-7)
+    assert loads_n is None and cert_n is True
+
+    # 2. OPUS-R26-F9 (HX4 kill): duplicate-foot tripod & 1e-12 sliver must raise collinearity ValueError.
+    foot_a = (8.755201399647117, 98.68925811603171)
+    foot_b = (-66.02922768088119, -64.04295176431438)
+    with pytest.raises(ValueError, match="collinear support feet"):
+        hs.vertical_load_share(
+            [foot_a, foot_a, foot_b],
+            (18.511570626104714, -39.98584171784702),
+            0.7921361462040265,
+        )
+
+    ct30, st30 = math.cos(math.radians(30.0)), math.sin(math.radians(30.0))
+    sliver_1e12 = [
+        (x * ct30 - y * st30, x * st30 + y * ct30)
+        for x, y in ((-100.0, -1e-10), (100.0, -1e-10), (100.0, 1e-10), (-100.0, 1e-10))
+    ]
+    with pytest.raises(ValueError, match="collinear support feet"):
+        hs.vertical_load_share(sliver_1e12, (0.0, 0.0), 10.0)
+
+    # 3. HX9 kill: principal-axis rotation keeps rotated 1e-9 aspect-ratio slivers O(1) conditioned.
+    sliver_1e9 = [
+        (x * ct30 - y * st30, x * st30 + y * ct30)
+        for x, y in ((-100.0, -1e-7), (100.0, -1e-7), (100.0, 1e-7), (-100.0, 1e-7))
+    ]
+    loads = hs.vertical_load_share(sliver_1e9, (0.0, 0.0), 12.0)
+    assert all(f == pytest.approx(3.0, rel=1e-7) for f in loads), loads
+
+
+

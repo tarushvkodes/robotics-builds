@@ -4117,3 +4117,153 @@ def test_r26_unicode_ctrl_cn_tilde_order_planner_srcset_equations_and_anchors(
         readme_p.write_text(orig_readme, encoding="utf-8")
 
 
+def test_r27_srcset_script_mime_gfm_anchors_and_order_planner(tmp_path: Path) -> None:
+    # 1. CARBON-R26-01 & OPUS-R26-F5: WHATWG srcset non-nesting in_parens state.
+    assert vr._parse_srcset_urls("dashboard.html ((1), https://evil.example/steal.png 2x") == [
+        "dashboard.html",
+        "https://evil.example/steal.png",
+    ]
+    assert vr._parse_srcset_urls("a.png ((x) y, missing.png 2x") == ["a.png", "missing.png"]
+    assert vr._parse_srcset_urls("a.png (x) y, missing.png 2x") == ["a.png", "missing.png"]
+    assert vr._parse_srcset_urls("a.png 1x (x, y), missing.png 2x") == ["a.png", "missing.png"]
+
+    for tag, srcset_val, needle in (
+        ("nested_net", "dashboard.html ((1), https://evil.example/steal.png 2x", "evil.example"),
+        ("nested_missing", "dashboard.html ((x) y, missing.png 2x", "missing.png"),
+    ):
+        root = tmp_path / f"r27_srcset_{tag}"
+        write(root, "docs/dashboard.html", "<!doctype html><html><body></body></html>\n")
+        write(root, "docs/page.html", f'<img srcset="{srcset_val}" alt="x">\n')
+        rep = vr.validate(root, allow_empty_builds=True, strict=True)
+        assert rep.status("html") == "FAIL", (tag, rep.errors)
+        assert any(needle in e.message for e in rep.errors), (tag, rep.errors)
+
+    # 2. CARBON-R26-01 & NEON-R26-5: inline SVG data: URIs with decimal coordinates stay intact,
+    #    and VR2 (;base64) + VR6 (unspaced comma) branches remain pinned.
+    for idx, svg_data in enumerate(
+        (
+            "data:image/svg+xml,%3Csvg%20viewBox='0,0,10.5,20.5'%3E%3C/svg%3E",
+            "data:image/svg+xml,<svg><g%20transform='translate(1.5,2.5)'/></svg>",
+            "data:image/svg+xml,<svg_xmlns='http://www.w3.org/2000/svg'_viewBox='0,0,1.5,1.5'/>",
+            "data:image/svg+xml,<svg><text>1,2/3</text></svg>",
+        )
+    ):
+        assert vr._parse_srcset_urls(f"{svg_data} 1x") == [svg_data]
+        root = tmp_path / f"r27_svg_data_{idx}"
+        write(root, "docs/page.html", f'<img srcset="{svg_data} 1x" alt="x">\n')
+        rep = vr.validate(root, allow_empty_builds=True, strict=True)
+        assert rep.status("html") == "ok", (svg_data, rep.errors)
+
+    assert vr._parse_srcset_urls("data:image/png;base64,AAAA,missing 2x") == [
+        "data:image/png;base64,AAAA",
+        "missing",
+    ]
+    assert vr._parse_srcset_urls("a.png,b.png 2x") == ["a.png", "b.png"]
+
+    # 3. NEON-R26-4: WHATWG JS MIME type essences (including parameters & legacy types) and data-type spoof.
+    for idx, open_tag in enumerate(
+        (
+            '<script type="text/javascript;charset=utf-8">',
+            '<script type="text/javascript; charset=utf-8">',
+            '<script type="application/ecmascript">',
+            '<script type="text/ecmascript">',
+            '<script type="application/x-javascript">',
+            '<script type="text/javascript1.5; charset=utf-8">',
+            '<script type="text/jscript">',
+            '<script type="text/livescript">',
+            '<script data-type="text/plain">',
+        )
+    ):
+        root = tmp_path / f"r27_script_mime_{idx}"
+        write(root, "docs/page.html", f'{open_tag}fetch("https://evil.example/x")</script>\n')
+        rep = vr.validate(root, allow_empty_builds=True, strict=True)
+        assert rep.status("html") == "FAIL", (open_tag, rep.errors)
+
+    plain_root = tmp_path / "r27_script_plain"
+    write(plain_root, "docs/page.html", '<script type="text/plain">fetch("https://ok.example/doc")</script>\n')
+    assert vr.validate(plain_root, allow_empty_builds=True, strict=True).status("html") == "ok"
+
+    # 4. OPUS-R26-F3 & NEON-R26-8: GFM-exact .lower() anchors & literal underscores inside code spans.
+    for idx, (heading, bad_frag) in enumerate(
+        (("Straße", "strasse"), ("ﬁle", "file"), ("ſeal", "seal"), ("Λόγος", "λόγοσ"))
+    ):
+        root = tmp_path / f"r27_anchor_bad_{idx}"
+        write(root, "README.md", f"# {heading}\n\n[x](#{bad_frag})\n")
+        rep = vr.validate(root, allow_empty_builds=True, strict=True)
+        assert rep.status("link") == "FAIL", (heading, bad_frag, rep.errors)
+
+    assert vr.github_slug("`__init__`") == "__init__"
+    assert vr.github_slug("`_solve3` helper") == "_solve3-helper"
+    assert vr.github_slug("**`__init__`**") == "__init__"
+    ok_anchor_root = tmp_path / "r27_anchor_ok"
+    write(
+        ok_anchor_root,
+        "README.md",
+        "# Straße\n## ﬁle\n### ſeal\n#### Λόγος\n## `__init__`\n## `_solve3` helper\n"
+        "[a](#straße) [b](#ﬁle) [c](#ſeal) [d](#λόγος) [e](#__init__) [f](#_solve3-helper)\n",
+    )
+    rep_ok = vr.validate(ok_anchor_root, allow_empty_builds=True, strict=True)
+    assert rep_ok.status("link") == "ok", rep_ok.errors
+
+    # 5. NEON-R26-3, CARBON-R26-02, OPUS-R26-F2, OPUS-R26-F8: unified accessory guards & benign No:/no-load.
+    def _mk(cat: str, pn: str, item: str, build: str = "x") -> bs.BomRow:
+        return bs.BomRow(
+            build, "bom.csv", 2, "X", cat, item, pn,
+            Decimal(1), Decimal("5.00"), Decimal("5.00"), "Vendor", "", 5, "not_ordered", (), "",
+        )
+
+    for cat, pn, item, exp_key in (
+        ("actuators", "STS3215-BRK-01", "STS3215 Aluminum Part", "STS3215BRK01"),  # pins PN accessory guard
+        ("actuators", "25T-AL-10PK", "25T Aluminum Round Servo Horn for MG996R", "25TAL10PK"),  # pins item token guard
+        ("actuators", "STS3215-HORN", "STS3215-C001 Metal Horn", "STS3215HORN"),
+        ("actuators", "STS3215-HORN", "Aluminum Servo Horn for STS3215-C001", "STS3215HORN"),
+        ("actuators", "25T-AL-HORN", "MG996R 25T Aluminum Servo Horn", "25TALHORN"),
+        ("actuators", "MG996R-HORN-25T", "25T Aluminum Round Servo Horn", "MG996RHORN25T"),
+        ("actuators", "STS3215-BRK-01", "STS3215 Aluminum Mounting Bracket", "STS3215BRK01"),
+        ("actuators", "MG996R-GEARSET", "MG996R Spare Gear Set", "MG996RGEARSET"),
+        ("actuators", "HORN-STS3215-C001", "Feetech STS3215-C001 Aluminum Servo Horn", "HORNSTS3215C001"),
+        ("actuators", "BRACKET-STS3215-C001", "STS3215-C001 servo bracket", "BRACKETSTS3215C001"),
+        ("actuators", "HORN-25T", "STS3215 25T Metal Servo Horn", "HORN25T"),
+        ("hardware", "STS3215", "Feetech STS3215 7.4V servo horn", "STS3215"),  # pins item token guard on non-actuator
+        ("hardware", "STS3215-C001", "Feetech STS3215-C001 servo bracket", "STS3215C001"),
+        ("mobility", "STS3215-HUB-8MM", "8mm Omni Wheel Hub for STS3215-C001 7.4V", "STS3215HUB8MM"),
+        ("power", "STS3215-PSU-5V", "5V 5A DC Power Supply", "STS3215PSU5V"),
+        ("mobility", "STS3215-COUPLER-8MM", "8mm Aluminum Coupler for STS3215-C001", "STS3215COUPLER8MM"),  # pins PN tail guard
+    ):
+        assert op.cart_key(_mk(cat, pn, item)) == exp_key, (cat, pn, item)
+
+    # Integration: servo + actuator-category horn never merge into one cart line.
+    servo_row = _mk("actuators", "STS3215-C001", "Feetech STS3215-C001 Smart Bus Servo (7.4V, 1/345)", build="a")
+    horn_row = _mk("actuators", "STS3215-HORN", "Aluminum Servo Horn for STS3215-C001", build="b")
+    plan_acc = op.build_plan(
+        [bs.Build("a", tmp_path / "a", rows=[servo_row], has_bom=True),
+         bs.Build("b", tmp_path / "b", rows=[horn_row], has_bom=True)],
+        today=date(2026, 12, 1),
+    )
+    assert {line.key for line in plan_acc.cart} == {"STS3215-C001", "STS3215HORN"}
+
+    # OPUS-R26-F2: Model No:/Part No./no-load are not negations, so 12 V and 7.4 V stay split.
+    for item_a, item_b, key_a, key_b in (
+        ("Feetech STS3215 servo, Model No: C047 12V", "Feetech STS3215 servo, Model No: C001 7.4V", "STS3215-C047", "STS3215-C001"),
+        ("Feetech STS3215 servo, Part No. C047 12V", "Feetech STS3215 servo, Part No. C001 7.4V", "STS3215-C047", "STS3215-C001"),
+        ("Feetech STS3215 servo, no-load speed 0.16 s/60deg at 12V", "Feetech STS3215 servo, no-load speed 0.222 s/60deg at 7.4V", "STS3215@12V", "STS3215@7.4V"),
+    ):
+        ra = _mk("actuators", "STS3215", item_a, build="xlerobot")
+        rb = _mk("actuators", "STS3215", item_b, build="stringman")
+        assert (op.cart_key(ra), op.cart_key(rb)) == (key_a, key_b)
+        plan_no = op.build_plan(
+            [bs.Build("xlerobot", tmp_path / "x", rows=[ra], has_bom=True),
+             bs.Build("stringman", tmp_path / "s", rows=[rb], has_bom=True)],
+            today=date(2026, 12, 1),
+        )
+        assert len(plan_no.cart) == 2
+
+    # True negation ("no 12V") still stripped; multi-voltage / multi-ratio rows stay distinct; 1/00 ignored.
+    assert op.cart_key(_mk("actuators", "STS3215", "Feetech STS3215 servo (7.4V, no 12V C047)")) == "STS3215@7.4V"
+    assert op.cart_key(_mk("actuators", "STS3215", "STS3215 7.4V / 12V Servo")) == "STS3215@7.4V+12V"
+    assert op.cart_key(_mk("actuators", "STS3215", "STS3215 7.4V 1/345 or 1/147")) == "STS3215@7.4V@1/147+1/345"
+    assert bs.extract_gear_ratios("1/00") == []
+    assert bs.extract_gear_ratios("1/00.00") == []
+
+
+

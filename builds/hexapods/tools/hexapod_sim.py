@@ -1748,23 +1748,24 @@ def _solve_load_share_qp_dual_newton(
 ) -> tuple[list[float] | None, bool]:
     """Exact minimum-norm QP solver for min 1/2 ||F||^2 s.t. sum(F)=W, sum(ux*F)=sum(uy*F)=0, F>=0.
 
-    Works in principal-axis equilibrated coordinates so narrow stances and extreme coordinate scales
-    remain O(1) conditioned. Returns (loads, certified_infeasible): by weak duality, Phi(lambda) >= -0.5
-    for every feasible instance, so dropping below -0.5 - 1e-6 certifies CoM is strictly outside the hull.
+    Works in centered principal-axis equilibrated coordinates so narrow stances (including
+    outside-hull CoMs) and extreme coordinate scales remain O(1) conditioned. Returns
+    (loads, certified_infeasible): by weak duality, Phi(lambda) >= -0.5 for every feasible instance,
+    so dropping below -0.5 - 1e-6 certifies CoM is strictly outside the hull.
     """
     n = len(ux)
-    _, _, ps, qs, _, _, _, _ = _equilibrate_load_coords(ux, uy)
-    sp = max(abs(p) for p in ps)
-    sq = max(abs(q) for q in qs)
-    tx = [p / sp for p in ps]
-    ty = [q / sq for q in qs]
+    _, _, ps, qs, mp, mq, ep, eq = _equilibrate_load_coords(ux, uy)
+    hp = [(p - mp) / ep for p in ps]
+    hq = [(q - mq) / eq for q in qs]
+    b1 = -mp / ep
+    b2 = -mq / eq
 
     def _phi_and_grad(l0: float, l1: float, l2: float) -> tuple[float, tuple[float, float, float]]:
-        val = -l0
+        val = -l0 - b1 * l1 - b2 * l2
         g0 = -1.0
-        g1 = 0.0
-        g2 = 0.0
-        for x, y in zip(tx, ty):
+        g1 = -b1
+        g2 = -b2
+        for x, y in zip(hp, hq):
             f = l0 + l1 * x + l2 * y
             if f > 0.0:
                 val += 0.5 * f * f
@@ -1773,13 +1774,14 @@ def _solve_load_share_qp_dual_newton(
                 g2 += f * y
         return val, (g0, g1, g2)
 
-    h00 = float(n)
-    h01 = sum(tx)
-    h02 = sum(ty)
-    h11 = sum(x * x for x in tx)
-    h12 = sum(x * y for x, y in zip(tx, ty))
-    h22 = sum(y * y for y in ty)
-    l0, l1, l2 = _solve3(((h00, h01, h02), (h01, h11, h12), (h02, h12, h22)), (1.0, 0.0, 0.0))
+    a11 = sum(x * x for x in hp)
+    a22 = sum(y * y for y in hq)
+    a12 = sum(x * y for x, y in zip(hp, hq))
+    det = a11 * a22 - a12 * a12
+    l0 = 1.0 / float(n)
+    l1 = (a22 * b1 - a12 * b2) / det
+    l2 = (-a12 * b1 + a11 * b2) / det
+    l_bound = 1e12 * (1.0 + abs(b1) + abs(b2))
 
     for _ in range(250):
         val, (g0, g1, g2) = _phi_and_grad(l0, l1, l2)
@@ -1789,7 +1791,7 @@ def _solve_load_share_qp_dual_newton(
         if gnorm <= 1e-13:
             break
         s00 = s01 = s02 = s11 = s12 = s22 = 0.0
-        for x, y in zip(tx, ty):
+        for x, y in zip(hp, hq):
             if l0 + l1 * x + l2 * y > 0.0:
                 s00 += 1.0
                 s01 += x
@@ -1826,11 +1828,11 @@ def _solve_load_share_qp_dual_newton(
                 accepted = True
                 break
             alpha *= 0.5
-        if not accepted or (abs(l0) + abs(l1) + abs(l2) > 1e12):
+        if not accepted or (abs(l0) + abs(l1) + abs(l2) > l_bound):
             break
 
     # Polish on the converged active set when it spans 2-D; otherwise evaluate dual primal directly.
-    active = [i for i, (x, y) in enumerate(zip(tx, ty)) if l0 + l1 * x + l2 * y > 0.0]
+    active = [i for i, (x, y) in enumerate(zip(hp, hq)) if l0 + l1 * x + l2 * y > 0.0]
     tol = 1e-9 * weight_n
     if len(active) >= 3:
         try:
@@ -1848,7 +1850,7 @@ def _solve_load_share_qp_dual_newton(
                     loads[i] = f
                 return loads, False
 
-    loads = [max(0.0, l0 + l1 * x + l2 * y) * weight_n for x, y in zip(tx, ty)]
+    loads = [max(0.0, l0 + l1 * x + l2 * y) * weight_n for x, y in zip(hp, hq)]
     sf = sum(loads)
     mx = sum(x * f for x, f in zip(ux, loads))
     my = sum(y * f for y, f in zip(uy, loads))

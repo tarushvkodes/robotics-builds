@@ -1388,11 +1388,12 @@ def test_r26_odometry_half_angle_no_catastrophic_cancellation() -> None:
     assert pose_1e7.x_m == pytest.approx(1.0, rel=1e-12)
 
 
-
-
-
-
-
-
-
+def test_r27_odometry_small_angle_threshold_exact_se2() -> None:
+    # OPUS-R26-F6 (OM2 kill): pin the 1e-9 exact SE(2) branch across small finite turns.
+    for dtheta in (1e-6, 1e-4, 1e-3, 1e-2):
+        pose = OmniOdometry().step_twist(ChassisTwist(1.0, 0.0, dtheta), 1.0)
+        x_ref = math.sin(dtheta) / dtheta
+        y_ref = 2.0 * math.sin(0.5 * dtheta) ** 2 / dtheta
+        assert pose.x_m == pytest.approx(x_ref, rel=1e-14), (dtheta, pose.x_m, x_ref)
+        assert pose.y_m == pytest.approx(y_ref, rel=1e-14), (dtheta, pose.y_m, y_ref)
 

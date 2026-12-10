@@ -206,11 +206,11 @@ _AMP_RANGE_SPEC = (
     rf"(?:{_AMP_SPEC}(?:(?:\s*[-–/~]\s*|\s+to\s+){_AMP_SPEC})?"
     rf"|{_DEC_NUM}(?:\s*[-–/~]\s*|\s+to\s+){_AMP_SPEC})"
 )
-_WATT_SPEC = rf"{_DEC_NUM}\s*-?\s*W(?:ATTS?)?(?![A-Z])"
+_WATT_SPEC = rf"{_DEC_NUM}\s*-?\s*(?:mW|kW|W)(?:ATTS?)?(?![A-Z])"
 _POWER_ATOM = rf"(?:{_AMP_SPEC}|{_WATT_SPEC})"
 _POWER_QUAL = r"(?:(?:rated(?:\s+at)?|output|at(?:\s+max\.?)?|up\s+to|max\.?)\s+)"
 _POWER_SEP = (
-    rf"(?:\s*(?:DC[\s/-]+|@\s*|[-–—−~/x×*:;,_]\s*(?:{_POWER_QUAL})?|"
+    rf"(?:\s*(?:DC[\s/-]+|@\s*|[-–—−~/x×*:_]\s*(?:{_POWER_QUAL})?|"
     rf"\b{_POWER_QUAL})|\s+)"
 )
 _POWER_UNIT = (
@@ -540,10 +540,34 @@ _HYPHEN_DEC_VOLT_RE = re.compile(
     rf"{_V_END_GUARD}",
     re.IGNORECASE,
 )
+_W_LEAD_GUARD = (
+    r"(?:(?<![A-Za-z0-9.,·])"
+    r"|(?<=\d[x×VA])"
+    r"|(?<=\dmA)"
+    r"|(?<![A-Z]DC)(?<=DC)"
+    r"|(?<![A-Z]AC)(?<=AC)"
+    r"|(?<![A-Z]PD)(?<=PD)"
+    r"|(?<![A-Z]QC)(?<=QC)"
+    r"|(?<![A-Z]PSU)(?<=PSU)"
+    r"|(?<![A-Z]OUT)(?<=OUT)"
+    r"|(?<![A-Z]MAX)(?<=MAX))"
+)
+_W_END_GUARD = (
+    r"(?:(?![A-Z0-9])"
+    r"|(?=\d+(?:[.,·]\d+)?\s*(?:V|m?A)(?:(?![A-Z])|(?=PSU|DC|AC|PD|QC)))"
+    r"|(?=(?:DC|AC|PSU|PD|QC|MAX|OUT)(?![A-Z]))"
+    r"|(?=552[15](?!\d)))"
+)
 _HYPHEN_DEC_AMP_RE = re.compile(
     r"(?<![A-Za-z0-9.,·])(?P<pfx>[A-Za-z]+)?"
     r"(?P<a>[1-9]\d?|(?<!\d[-_])0)(?P<sep>[-_])(?P<b>\d)[-_]?"
     r"(?P<unit>(?:mA|A)(?:MP(?:S|ERES?)?)?)(?![A-Z])",
+    re.IGNORECASE,
+)
+_HYPHEN_DEC_WATT_RE = re.compile(
+    rf"(?<![A-Za-z0-9.,·])"
+    rf"(?P<a>[1-9]\d{{0,3}}|(?<!\d[-_])0)(?P<sep>[-_])(?P<b>\d{{1,3}})[-_]?"
+    rf"(?P<unit>(?:mW|kW|W)(?:ATTS?)?){_W_END_GUARD}",
     re.IGNORECASE,
 )
 _UNDERSCORE_RANGE_ELEC_RE = re.compile(
@@ -632,6 +656,21 @@ _AC_DUAL_DC_AC_RE = re.compile(
     re.IGNORECASE,
 )
 _DC_CLAUSE_SPLIT_RE = re.compile(r"[,;()\[\]?!]|(?<!\d)\.|\.(?!\d)")
+_DC_NEG_SUBCLAUSE_SPLIT_RE = re.compile(
+    r"[,;()\[\]?!]|(?<!\d)\.|\.(?!\d)|\s+[-–—/]\s+|\||\s+\band\b\s+",
+    re.IGNORECASE,
+)
+_DC_ACCESSORY_AFTER_RE = re.compile(
+    r"^(?:\s*[-_]\s*dc\b"
+    r"|\s*[-_]?\s*(?:power\s+)?(?:jacks?|plugs?|barrels?|connectors?|tips?|sockets?|ports?|"
+    r"coax\w*|cables?|cords?|leads?|extensions?|splitters?|pigtails?|converters?|regulators?|"
+    r"bucks?|boosts?|fans?|motors?|loads?|leds?|strips?|pumps?|switches?|fuses?|meters?)\b)",
+    re.IGNORECASE,
+)
+_DIRECT_VOLT_BEFORE_DC_RE = re.compile(
+    rf"{_V_SPEC}(?:{_AC_OPT_POWER})?[\s-]*$",
+    re.IGNORECASE,
+)
 _DC_NEG_BEFORE_RE = re.compile(
     r"(?:"
     r"\bnon[-\s]+dc\b"
@@ -642,14 +681,20 @@ _DC_NEG_BEFORE_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_DC_NEG_POSTFIX_PATTERN = (
+    r"\bDC(?:\s+(?:output|out|rail|power(?:\s+supply)?|supply|psu|voltage))?"
+    r"\s*(?:(?:is|are)\s+)?(?:[:=]\s*)?"
+    r"(?:not\s+(?:supported|available|present|provided|supplied|enabled|applicable|output|active|working|dc|included|offered)\b"
+    r"|none\b|no\b(?!\s+(?:pd|usb|trigger|decoy|cable|cord|jack|plug|barrel|extension|splitter|converter|fan|adapter|load)\b)"
+    r"|n/?a\b|unsupported\b|disabled\b|absent\b|missing\b|omitted\b|unavailable\b|false\b|off\b|0\b)"
+)
+_DC_NEG_POSTFIX_RE = re.compile(_DC_NEG_POSTFIX_PATTERN, re.IGNORECASE)
 _NEGATED_DC_OUTPUT_RE = re.compile(
     rf"(?:"
     rf"\b(?:(?:is|are)\s+)?(?:not|no|non|without|w/o|never|zero|lacks?|missing|excludes?|excluding|neither)"
     rf"[-\s]+(?:(?:a|an|any|the)\s+)?(?:(?:fixed|regulated|stabilized|filtered|rectified)\s+)?"
     rf"(?:{_DEC_NUM}\s*-?\s*V(?:OLTS?)?(?:{_AC_OPT_POWER})?\s+)?DC\b[^,;()\[\]]*"
-    rf"|\bDC(?:\s+(?:output|out|rail|power(?:\s+supply)?|supply|psu|voltage))?"
-    rf"\s*(?:(?:is|are)\s+)?(?:[:=]\s*)?"
-    rf"(?:not\s+\w+|none\b|no\b|n/?a\b|unsupported\b|disabled\b|absent\b|missing\b|omitted\b|unavailable\b|false\b|off\b|0\b)"
+    rf"|{_DC_NEG_POSTFIX_PATTERN}"
     rf")",
     re.IGNORECASE,
 )
@@ -673,17 +718,21 @@ _AMP_RE = re.compile(
     re.IGNORECASE,
 )
 _WATT_RE = re.compile(
-    rf"({_DEC_NUM})\s*-?\s*(mW|W)(?:ATTS?)?(?:(?![A-Z0-9])|(?=\d+(?:[.,·]\d+)?\s*(?:V|m?A)\b))",
+    rf"{_W_LEAD_GUARD}({_DEC_NUM})\s*-?\s*(mW|kW|W)(?:ATTS?)?{_W_END_GUARD}",
     re.IGNORECASE,
 )
 _NEGATED_WATT_RE = re.compile(
-    rf"\b(?:not|no|never|without|w/o)\s+(?:(?:a|an|the|any)\s+)?{_DEC_NUM}\s*-?\s*(?:mW|W)(?:ATTS?)?(?![A-Z0-9])",
+    rf"\b(?:not|no|never|without|w/o)\s+(?:(?:a|an|the|any)\s+)?{_DEC_NUM}\s*-?\s*(?:mW|kW|W)(?:ATTS?)?{_W_END_GUARD}",
     re.IGNORECASE,
 )
+_STANDBY_WORD = r"(?:no[-\s]*load|standby|idle|quiescent|off[-\s]*mode)"
+_STANDBY_NOUN = r"(?:power|consumption|draw|usage|loss|dissipation)"
 _STANDBY_WATT_RE = re.compile(
     rf"(?:"
-    rf"\b(?:no[-\s]*load|standby|idle|quiescent|off[-\s]*mode)\s+(?:power\s+|consumption\s+)?(?:(?:<=?|<|under|below)\s*)?{_DEC_NUM}\s*-?\s*(?:mW|W)(?:ATTS?)?(?![A-Z0-9])"
-    rf"|{_DEC_NUM}\s*-?\s*(?:mW|W)(?:ATTS?)?\s+(?:no[-\s]*load|standby|idle|quiescent|off[-\s]*mode)\b"
+    rf"\b{_STANDBY_WORD}(?:\s+{_STANDBY_NOUN}){{0,2}}"
+    rf"(?:\s*[:=])?\s*(?:(?:<=?|<|≤|under|below|max\.?)\s*)?"
+    rf"{_DEC_NUM}\s*-?\s*(?:mW|kW|W)(?:ATTS?)?{_W_END_GUARD}"
+    rf"|{_W_LEAD_GUARD}{_DEC_NUM}\s*-?\s*(?:mW|kW|W)(?:ATTS?)?\s+{_STANDBY_WORD}(?:\s+{_STANDBY_NOUN}){{0,2}}\b"
     rf")",
     re.IGNORECASE,
 )
@@ -733,7 +782,13 @@ _DRIVER_BOARD_REV_RE = re.compile(
     re.IGNORECASE,
 )
 _INCOMPATIBLE_DRIVER_BOARD_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:pca9685|pwm|esp32|arduino|pico|rp2040|stm32|raspberry[\s_-]+pi)(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])(?:"
+    r"pca9685[a-z0-9]*"
+    r"|(?:\d+ch)?pwm(?:\d+)?"
+    r"|esp32(?:[scph]\d[a-z0-9]*)?"
+    r"|stm32(?:[a-z]\d[a-z0-9]*)?"
+    r"|arduino|pico|rp2(?:040|350)|raspberry[\s_-]+pi"
+    r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _DRIVER_PSU_KIT_RE = re.compile(
@@ -1789,24 +1844,32 @@ def _strip_negated_voltages(text: str) -> str:
 
 
 def _find_negated_dc_output(text: str) -> str | None:
-    """Return offending negated-DC output declaration (excluding benign non-5 V negations like 'not 12V DC')."""
+    """Return offending negated-DC output declaration (excluding benign non-5 V or accessory negations)."""
     norm = _normalize_electrical_text(_collapse_ws(text))
     if "dc" not in norm.lower():
         return None
-    for clause in _DC_CLAUSE_SPLIT_RE.split(norm):
+    for clause in _DC_NEG_SUBCLAUSE_SPLIT_RE.split(norm):
         if "dc" not in clause.lower():
             continue
-        for pat in (_NEGATED_DC_OUTPUT_RE, _DC_NEG_BEFORE_RE):
-            match = pat.search(clause)
-            if match is None:
-                continue
+        for match in _DC_NEG_BEFORE_RE.finditer(clause):
             frag = match.group(0)
+            after_dc = clause[match.end() :]
+            if _DC_ACCESSORY_AFTER_RE.match(after_dc) is not None:
+                continue
             dc_m = re.search(r"\bdc\b", frag, re.IGNORECASE)
             before_dc = frag[: dc_m.start()] if dc_m is not None else ""
-            before_volts = _extract_volts(before_dc, allow_ambiguous_12v_sku=False) if before_dc else []
-            if before_volts and all(not math.isclose(v, 5.0, abs_tol=0.25) for v in before_volts):
-                continue
+            if before_dc and _DIRECT_VOLT_BEFORE_DC_RE.search(before_dc) is not None:
+                before_volts = _extract_volts(before_dc, allow_ambiguous_12v_sku=False)
+                if before_volts and all(not math.isclose(v, 5.0, abs_tol=0.25) for v in before_volts):
+                    continue
             return frag
+        for match in _DC_NEG_POSTFIX_RE.finditer(clause):
+            before_ctx = clause[: match.start()]
+            if before_ctx and _DIRECT_VOLT_BEFORE_DC_RE.search(before_ctx) is not None:
+                before_volts = _extract_volts(before_ctx, allow_ambiguous_12v_sku=False)
+                if before_volts and all(not math.isclose(v, 5.0, abs_tol=0.25) for v in before_volts):
+                    continue
+            return match.group(0)
     return None
 
 
@@ -2070,8 +2133,22 @@ def _normalize_electrical_text(text: str) -> str:
             f"{match.group('sep')}{match.group('hi')}{match.group('unit')}"
         )
 
+    def _fold_watt(match: re.Match[str]) -> str:
+        a_str, sep, b_str, unit = (
+            match.group("a"),
+            match.group("sep"),
+            match.group("b"),
+            match.group("unit"),
+        )
+        a_val = int(a_str)
+        b_val = int(b_str)
+        if a_val == 0 or (len(b_str) == 1 and (b_val == 0 or a_val >= b_val)):
+            return f"{a_str}.{b_str}{unit}"
+        return f"{a_str}{sep}{b_str}{unit}"
+
     clean = _HYPHEN_DEC_VOLT_RE.sub(_fold_volt, clean)
     clean = _HYPHEN_DEC_AMP_RE.sub(_fold_amp, clean)
+    clean = _HYPHEN_DEC_WATT_RE.sub(_fold_watt, clean)
     clean = _UNDERSCORE_RANGE_ELEC_RE.sub(_fold_underscore_range, clean)
     return _GLUED_RANGE_ELEC_RE.sub(_split_glued_range, clean)
 
@@ -3084,7 +3161,9 @@ def _extract_output_watts(text: str) -> list[float]:
     out: list[float] = []
     for match in _WATT_RE.finditer(clean):
         val_raw = match.group(1)
-        is_mw = match.group(2).lower() == "mw"
+        unit_low = match.group(2).lower()
+        is_mw = unit_low == "mw"
+        is_kw = unit_low == "kw"
         for prev_raw in _extract_preceding_list_numbers(
             clean,
             match.start(),
@@ -3092,9 +3171,9 @@ def _extract_output_watts(text: str) -> list[float]:
             allow_thousands=is_mw,
         ):
             prev_val = _parse_decimal_number(prev_raw, allow_thousands=is_mw)
-            out.append(prev_val / 1000.0 if is_mw else prev_val)
+            out.append(prev_val / 1000.0 if is_mw else (prev_val * 1000.0 if is_kw else prev_val))
         val = _parse_decimal_number(val_raw, allow_thousands=is_mw)
-        out.append(val / 1000.0 if is_mw else val)
+        out.append(val / 1000.0 if is_mw else (val * 1000.0 if is_kw else val))
     return out
 
 

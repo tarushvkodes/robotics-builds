@@ -55,21 +55,36 @@ _SEEED_SKU_TO_VARIANT: dict[str, str] = {
     "101090142": "C046",
 }
 _SEEED_SKU_RE = re.compile(r"(?<!\d)(101090141|101090142)(?!\d)")
+_BENIGN_NO_RE = re.compile(
+    r"\b(?:"
+    r"(?:model|part|item|cat(?:alog)?\.?|ref(?:erence)?\.?|sku|serial|order|batch|lot|"
+    r"art(?:icle)?\.?|stock|mfg|mfr|prod(?:uct)?)\s+no\.?\s*[:#]?"
+    r"|no(?:\.\s*[:#]?|[:#])"
+    r"|no[-\s]+load\b"
+    r")",
+    re.IGNORECASE,
+)
 _NEGATED_CLAUSE_RE = re.compile(
     r"\b(?:not|no|never|do\s+not(?:\s+buy)?|don'?t(?:\s+buy)?|avoid|without|w/o)\b"
     r"(?:[^,;()\[\].]|(?<=\d)\.(?=\d))*",
     re.IGNORECASE,
 )
 _NON_SERVO_ACCESSORY_PN_RE = re.compile(
-    r"^(?:HORN|ARM|BRK|BRACKET|GEAR|CAB|CABLE|WIRE|HARNESS|CONN|CONNECTOR|SCREW|BOLT|NUT|"
-    r"MOUNT|CASE|SHELL|HOUSING|CLAMP|TOOL|TESTER|DRV|DRIVER|BOARD|PWR|PSU|ADP|ADAPTER|HUB|"
-    r"SPLITTER|EXT|EXTENSION|BAG)[-_ ]",
+    r"(?<![A-Za-z0-9])(?:HORNS?|ARMS?|BRK|BRACKETS?|GEARS?|GEARSETS?|CAB|CABLES?|WIRES?|"
+    r"HARNESS(?:ES)?|CONN|CONNECTORS?|SCREWS?|BOLTS?|NUTS?|MOUNTS?|CASES?|SHELLS?|HOUSINGS?|"
+    r"CLAMPS?|TOOLS?|TESTERS?|DRV|DRIVERS?|BOARDS?|PWR|PSU|ADP|ADAPTERS?|HUBS?|SPLITTERS?|"
+    r"EXT|EXTENSIONS?|BAGS?|WHEELS?)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _NON_SERVO_ACCESSORY_TOKEN_RE = re.compile(
     r"\b(?:horns?|brackets?|cables?|wires?|harnesses?|connectors?|screws?|bolts?|nuts?|"
     r"mounts?|clamps?|testers?|driver\s+boards?|adapters?|splitters?|extensions?|"
-    r"spare\s+gears?|gear\s+sets?|cases?|shells?|housings?)\b",
+    r"spare\s+gears?|gear\s+sets?|cases?|shells?|housings?|wheel\s+hubs?|servo\s+hubs?|"
+    r"power\s+suppl(?:y|ies)|psu)\b",
+    re.IGNORECASE,
+)
+_SERVO_PN_SPEC_TAIL_RE = re.compile(
+    r"^(?:[\s_/-]*(?:C\d{3}|\d{1,2}(?:[.,]\d+)?\s*V(?:DC)?|1\s*[:/]\s*[1-9]\d{1,3}|[1-9]\d{1,3}\s*[:/]\s*1))*$",
     re.IGNORECASE,
 )
 _PARENS_INNER_RE = re.compile(r"\([^()]*\)")
@@ -122,8 +137,13 @@ def wave_for(lead: int) -> int:
     return 3 if lead == 0 else 2
 
 
+def _strip_negated_clauses(text: str) -> str:
+    """Remove negated clauses while preserving benign 'Model No:'/'Part No.'/'no-load' tokens."""
+    return _NEGATED_CLAUSE_RE.sub(" ", _BENIGN_NO_RE.sub(" ", text))
+
+
 def _extract_servo_variant(text: str, *, family: str) -> str | None:
-    clean = _NEGATED_CLAUSE_RE.sub(" ", text)
+    clean = _strip_negated_clauses(text)
     codes = {m.group(1).upper() for m in _SERVO_VARIANT_RE.finditer(clean)}
     if family == "STS3215":
         codes.update(_SEEED_SKU_TO_VARIANT[m.group(1)] for m in _SEEED_SKU_RE.finditer(clean))
@@ -166,18 +186,19 @@ def cart_key(row: bs.BomRow) -> str:
     norm_cat = bs.normalize_unicode_text(row.category)
     stripped_pn = norm_pn.strip()
     is_actuator_cat = bool(ACTUATOR_RE.search(norm_cat))
+    is_accessory = bool(
+        _NON_SERVO_ACCESSORY_PN_RE.search(stripped_pn)
+        or _NON_SERVO_ACCESSORY_TOKEN_RE.search(norm_item)
+    )
     match: re.Match[str] | None = None
-    if is_actuator_cat:
-        if not _NON_SERVO_ACCESSORY_PN_RE.match(stripped_pn):
-            match = SERVO_RE.search(norm_pn)
-            if match is None:
-                match = SERVO_RE.search(norm_item)
-    elif (
-        not _NON_SERVO_ACCESSORY_PN_RE.match(stripped_pn)
-        and _NON_SERVO_ACCESSORY_TOKEN_RE.search(norm_pn) is None
-        and _NON_SERVO_ACCESSORY_TOKEN_RE.search(norm_item) is None
-    ):
-        match = SERVO_RE.match(stripped_pn)
+    if not is_accessory:
+        if is_actuator_cat:
+            match = SERVO_RE.search(norm_pn) or SERVO_RE.search(norm_item)
+        else:
+            pn_core = " ".join(_strip_parentheticals(stripped_pn).split())
+            cand = SERVO_RE.match(pn_core)
+            if cand is not None and _SERVO_PN_SPEC_TAIL_RE.fullmatch(pn_core[cand.end() :]):
+                match = cand
     if match is not None:
         family = FAMILY_NAMES[bs.compact(match.group(1))]
         variant = match.group(2).upper() if match.group(2) else None
@@ -188,14 +209,17 @@ def cart_key(row: bs.BomRow) -> str:
         if variant:
             return f"{family}-{variant}"
         if family in VOLTAGE_SPLIT_FAMILIES:
-            clean_meta = _NEGATED_CLAUSE_RE.sub(" ", f"{norm_pn} {norm_item}")
-            volt = VOLT_RE.search(clean_meta)
-            ratios = bs.extract_gear_ratios(clean_meta)
+            clean_meta = _strip_negated_clauses(f"{norm_pn} {norm_item}")
+            volts = sorted(
+                {_format_voltage(m.group(1)) for m in VOLT_RE.finditer(clean_meta)},
+                key=Decimal,
+            )
+            ratios = sorted(set(bs.extract_gear_ratios(clean_meta)))
             suffix = ""
-            if volt:
-                suffix += f"@{_format_voltage(volt.group(1))}V"
+            if volts:
+                suffix += "@" + "+".join(f"{v}V" for v in volts)
             if ratios:
-                suffix += f"@{ratios[0]}"
+                suffix += "@" + "+".join(ratios)
             if suffix:
                 return f"{family}{suffix}"
         return family
