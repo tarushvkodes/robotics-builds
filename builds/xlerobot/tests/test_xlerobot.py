@@ -1377,6 +1377,18 @@ def test_r23_bytearray_power_report_finiteness_and_mutant_kills() -> None:
         dataclasses.replace(sat, scale=-1.0)
 
 
+def test_r26_odometry_half_angle_no_catastrophic_cancellation() -> None:
+    # NEON-R25-5: 2 * sin(0.5 * dtheta)^2 avoids 1 - cos(dtheta) cancellation for 1e-9 < |dtheta| < 1e-7.
+    pose_1e8 = OmniOdometry().step_twist(ChassisTwist(0.0, 1.0, 1e-16), 1e8)
+    assert pose_1e8.x_m == pytest.approx(-0.5, rel=1e-12)
+    assert pose_1e8.y_m == pytest.approx(1e8, rel=1e-12)
+
+    pose_1e7 = OmniOdometry().step_twist(ChassisTwist(1.0, 0.0, 1e-7), 1.0)
+    assert pose_1e7.y_m == pytest.approx(5e-8, rel=1e-12)
+    assert pose_1e7.x_m == pytest.approx(1.0, rel=1e-12)
+
+
+
 
 
 

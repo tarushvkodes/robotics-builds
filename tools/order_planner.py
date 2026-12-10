@@ -56,12 +56,23 @@ _SEEED_SKU_TO_VARIANT: dict[str, str] = {
 }
 _SEEED_SKU_RE = re.compile(r"(?<!\d)(101090141|101090142)(?!\d)")
 _NEGATED_CLAUSE_RE = re.compile(
-    r"\b(?:not|no|never|do\s+not(?:\s+buy)?|don'?t(?:\s+buy)?|avoid|without|w/o)\b[^,;()\[\]]*",
+    r"\b(?:not|no|never|do\s+not(?:\s+buy)?|don'?t(?:\s+buy)?|avoid|without|w/o)\b"
+    r"(?:[^,;()\[\].]|(?<=\d)\.(?=\d))*",
     re.IGNORECASE,
 )
-_GEAR_RATIO_RE = re.compile(
-    r"(?<![\d./])(?:1\s*[:/]\s*(\d{2,4})|(\d{2,4})\s*[:/]\s*1)(?![\d./])"
+_NON_SERVO_ACCESSORY_PN_RE = re.compile(
+    r"^(?:HORN|ARM|BRK|BRACKET|GEAR|CAB|CABLE|WIRE|HARNESS|CONN|CONNECTOR|SCREW|BOLT|NUT|"
+    r"MOUNT|CASE|SHELL|HOUSING|CLAMP|TOOL|TESTER|DRV|DRIVER|BOARD|PWR|PSU|ADP|ADAPTER|HUB|"
+    r"SPLITTER|EXT|EXTENSION|BAG)[-_ ]",
+    re.IGNORECASE,
 )
+_NON_SERVO_ACCESSORY_TOKEN_RE = re.compile(
+    r"\b(?:horns?|brackets?|cables?|wires?|harnesses?|connectors?|screws?|bolts?|nuts?|"
+    r"mounts?|clamps?|testers?|driver\s+boards?|adapters?|splitters?|extensions?|"
+    r"spare\s+gears?|gear\s+sets?|cases?|shells?|housings?)\b",
+    re.IGNORECASE,
+)
+_PARENS_INNER_RE = re.compile(r"\([^()]*\)")
 FAMILY_NAMES = {
     "STS3215": "STS3215",
     "ST3215": "STS3215",
@@ -71,7 +82,7 @@ FAMILY_NAMES = {
     "MG996R": "MG996R",
 }
 VOLT_RE = re.compile(
-    r"(?<![\d.])(?:(?<=[A-Za-z0-9]-)|(?<!-))(\d{1,2}(?:\.\d)?)\s?V\b",
+    r"(?<![\d.,])(?:(?<=[A-Za-z0-9]-)|(?<!-))(\d{1,2}(?:[.,]\d+)?)\s*V(?:DC|AC|OLTS?)?\b",
     re.IGNORECASE,
 )
 VOLTAGE_SPLIT_FAMILIES = frozenset({"STS3215", "SCS0009"})
@@ -123,6 +134,26 @@ def _extract_servo_variant(text: str, *, family: str) -> str | None:
     return "+".join(sorted(codes))
 
 
+def _strip_parentheticals(text: str) -> str:
+    """Iteratively remove balanced parenthetical groups including nested ones."""
+    cleaned = text
+    while "(" in cleaned and ")" in cleaned:
+        next_cleaned = _PARENS_INNER_RE.sub(" ", cleaned)
+        if next_cleaned == cleaned:
+            break
+        cleaned = next_cleaned
+    return cleaned
+
+
+def _format_voltage(raw: str) -> str:
+    """Canonicalize decimal voltage strings ('7.40', '7,4' -> '7.4'; '12.00' -> '12')."""
+    dec = Decimal(raw.replace(",", ".")).normalize()
+    txt = f"{dec:f}"
+    if "." in txt:
+        txt = txt.rstrip("0").rstrip(".")
+    return txt
+
+
 def cart_key(row: bs.BomRow) -> str:
     """Identity used to merge the same part across builds.
 
@@ -133,9 +164,20 @@ def cart_key(row: bs.BomRow) -> str:
     norm_pn = bs.normalize_unicode_text(row.part_number)
     norm_item = bs.normalize_unicode_text(row.item)
     norm_cat = bs.normalize_unicode_text(row.category)
-    match = SERVO_RE.search(norm_pn)
-    if match is None and ACTUATOR_RE.search(norm_cat):
-        match = SERVO_RE.search(norm_item)
+    stripped_pn = norm_pn.strip()
+    is_actuator_cat = bool(ACTUATOR_RE.search(norm_cat))
+    match: re.Match[str] | None = None
+    if is_actuator_cat:
+        if not _NON_SERVO_ACCESSORY_PN_RE.match(stripped_pn):
+            match = SERVO_RE.search(norm_pn)
+            if match is None:
+                match = SERVO_RE.search(norm_item)
+    elif (
+        not _NON_SERVO_ACCESSORY_PN_RE.match(stripped_pn)
+        and _NON_SERVO_ACCESSORY_TOKEN_RE.search(norm_pn) is None
+        and _NON_SERVO_ACCESSORY_TOKEN_RE.search(norm_item) is None
+    ):
+        match = SERVO_RE.match(stripped_pn)
     if match is not None:
         family = FAMILY_NAMES[bs.compact(match.group(1))]
         variant = match.group(2).upper() if match.group(2) else None
@@ -148,14 +190,12 @@ def cart_key(row: bs.BomRow) -> str:
         if family in VOLTAGE_SPLIT_FAMILIES:
             clean_meta = _NEGATED_CLAUSE_RE.sub(" ", f"{norm_pn} {norm_item}")
             volt = VOLT_RE.search(clean_meta)
-            ratio = _GEAR_RATIO_RE.search(clean_meta)
+            ratios = bs.extract_gear_ratios(clean_meta)
             suffix = ""
             if volt:
-                v_txt = volt.group(1).removesuffix(".0")
-                suffix += f"@{v_txt}V"
-            if ratio:
-                denom = ratio.group(1) or ratio.group(2)
-                suffix += f"@1/{int(denom)}"
+                suffix += f"@{_format_voltage(volt.group(1))}V"
+            if ratios:
+                suffix += f"@{ratios[0]}"
             if suffix:
                 return f"{family}{suffix}"
         return family
@@ -165,7 +205,8 @@ def cart_key(row: bs.BomRow) -> str:
 
 def primary_vendor(vendor: str) -> str:
     """'Seeed Studio / Waveshare' -> 'Seeed Studio'; 'US Retail (eSUN / Hatchbox)' -> 'US Retail'."""
-    cleaned = re.sub(r"\([^)]*\)", "", vendor).strip()
+    norm = bs.normalize_unicode_text(vendor)
+    cleaned = " ".join(_strip_parentheticals(norm).split())
     if cleaned.lower().startswith("see builds/"):
         return cleaned
     first = cleaned.split("/")[0].strip()
@@ -178,7 +219,7 @@ def format_qty(qty: Decimal) -> str:
 
 def _part_key(part: str) -> str:
     norm = bs.normalize_unicode_text(part)
-    return bs.compact(re.sub(r"\([^)]*\)", " ", norm))
+    return bs.compact(_strip_parentheticals(norm))
 
 
 def _url_key(url: str) -> str:

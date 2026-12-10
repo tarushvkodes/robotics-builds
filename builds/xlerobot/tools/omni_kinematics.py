@@ -712,7 +712,8 @@ class OmniOdometry:
         _require_finite("dtheta", dtheta)
         if abs(dtheta) > 1e-9:
             sin_dt = math.sin(dtheta)
-            one_minus_cos = 1.0 - math.cos(dtheta)
+            sin_half = math.sin(0.5 * dtheta)
+            one_minus_cos = 2.0 * sin_half * sin_half
             dx_body = (vx * sin_dt - vy * one_minus_cos) / omega
             dy_body = (vx * one_minus_cos + vy * sin_dt) / omega
         else:

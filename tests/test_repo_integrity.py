@@ -3972,3 +3972,148 @@ def test_r25_unicode_cn_zs_sharp_s_cart_key_srcset_equations_and_playbook(
     finally:
         pb_path.write_text(orig_pb, encoding="utf-8")
 
+
+def test_r26_unicode_ctrl_cn_tilde_order_planner_srcset_equations_and_anchors(
+    tmp_path: Path,
+) -> None:
+    # 1. NEON-R25-2: normalize_unicode_text strips ASCII/C1 Cc (keeping \t\n\r), all Cn, and maps U+223C -> '~'.
+    assert bs.normalize_unicode_text("STS3215-C0\x0747") == "STS3215-C047"
+    assert bs.normalize_unicode_text("STS3215-C0\x1b47") == "STS3215-C047"
+    assert bs.normalize_unicode_text("STS3215-C0\x7f47") == "STS3215-C047"
+    assert bs.normalize_unicode_text("STS3215-C0\x8547") == "STS3215-C047"
+    assert bs.normalize_unicode_text("STS3215-C0\u037847") == "STS3215-C047"
+    assert bs.normalize_unicode_text("5V\u223c-5A") == "5V~-5A"
+    assert bs.normalize_unicode_text("a\tb\nc\r") == "a\tb\nc\r"
+
+    # 2. NEON-R25-4, CARBON-R25-1, OPUS-R25-1: order_planner voltage, decimal/cued ratios,
+    #    non-servo accessory separation, sentence-bounded negation, nested parens & Unicode vendors.
+    def _mk(pn: str, item: str, cat: str = "actuators", build: str = "so-101") -> bs.BomRow:
+        return bs.BomRow(
+            build, "bom.csv", 2, "X", cat, item, pn,
+            Decimal(2), Decimal("20.00"), Decimal("40.00"), "Seeed Studio", "", 10, "not_ordered", (), "",
+        )
+
+    assert op.cart_key(_mk("STS3215", "Feetech STS3215 12VDC servo")) == "STS3215@12V"
+    assert op.cart_key(_mk("STS3215", "Feetech STS3215 7.4VDC servo")) == "STS3215@7.4V"
+    assert op.cart_key(_mk("STS3215", "STS3215 12.00V servo")) == "STS3215@12V"
+    assert op.cart_key(_mk("STS3215", "STS3215 7.40V servo")) == "STS3215@7.4V"
+    assert op.cart_key(_mk("STS3215", "STS3215 7,4V servo")) == "STS3215@7.4V"
+    assert op.cart_key(_mk("SCS0009", "SCS0009 6VDC")) == "SCS0009@6V"
+    assert op.cart_key(_mk("SCS0009", "SCS0009 7.4VDC")) == "SCS0009@7.4V"
+    assert op.cart_key(_mk("STS3215", "Feetech STS3215 (7.4V, 1/345.0)")) == "STS3215@7.4V@1/345"
+    assert op.cart_key(_mk("STS3215", "Feetech STS3215 (7.4V, 1/191.0)")) == "STS3215@7.4V@1/191"
+    assert op.cart_key(_mk("STS3215", "Feetech STS3215 (7.4V, 345.0:1)")) == "STS3215@7.4V@1/345"
+    assert op.cart_key(_mk("STS3215", "Feetech STS3215 (7.4V, 1:191.0)")) == "STS3215@7.4V@1/191"
+    assert op.cart_key(_mk("STS3215", "Feetech STS3215 (7.4V, gear ratio 345)")) == "STS3215@7.4V@1/345"
+    assert op.cart_key(_mk("STS3215", "Feetech STS3215 (7.4V, gear ratio 191)")) == "STS3215@7.4V@1/191"
+    assert op.cart_key(_mk("HORN-STS3215-C001", "Aluminum Servo Horn", cat="hardware")) == "HORNSTS3215C001"
+    assert op.cart_key(_mk("CABLE-STS3215-3PIN", "3-Pin Servo Cable", cat="wiring")) == "CABLESTS32153PIN"
+    assert op.cart_key(_mk("STS3215-HORN", "Aluminum Servo Horn", cat="hardware")) == "STS3215HORN"
+    assert (
+        op.cart_key(_mk("STS3215", "Do not buy 12V C047. STS3215 7.4V 1/345"))
+        == "STS3215@7.4V@1/345"
+    )
+    assert op.cart_key(_mk("STS3215", "Avoid C047. Buy C001")) == "STS3215-C001"
+    assert op.cart_key(_mk("STS3215", "Do not buy 12.0V C047. Buy 7.4V C001")) == "STS3215-C001"
+    assert op._part_key("WS-25514 (Bus Servo (A) Adapter)") == "WS25514"
+    assert op.primary_vendor("Seeed Studio\uff08US\uff09 \uff0f AliExpress") == "Seeed Studio"
+    assert op.primary_vendor("Seeed Studio (US (West)) \u2215 Waveshare") == "Seeed Studio"
+
+    # OPUS-R25-1 integration: two variant-less STS3215 rows with 1/191.0 vs 1/345.0 must stay split.
+    b1 = bs.Build("stringman", tmp_path / "b1", rows=[_mk("STS3215", "Feetech STS3215 (7.4 V 1/191.0)", build="stringman")], has_bom=True)
+    b2 = bs.Build("xlerobot", tmp_path / "b2", rows=[_mk("STS3215", "Feetech STS3215 7.4V (1/345.0 ratio)", build="xlerobot")], has_bom=True)
+    plan_split = op.build_plan([b1, b2], today=date(2026, 12, 1))
+    assert len(plan_split.cart) == 2
+    assert {line.key for line in plan_split.cart} == {"STS3215@7.4V@1/191", "STS3215@7.4V@1/345"}
+
+    # 3. NEON-R25-6, CARBON-R25-2, OPUS-R25-2: WHATWG srcset parsing & offline HTML validation.
+    for tag, srcset_val in (
+        ("empty_data", "data:, https://cdn.example.com/evil.png 2x"),
+        ("textplain_sep", "data:text/plain, https://cdn.example.com/evil.png 2x"),
+        ("base64_empty", "data:image/gif;base64, https://cdn.example.com/evil.png 2x"),
+        ("commaless_desc", "data:foo 1x, https://cdn.example.com/evil.png 2x"),
+        ("protorel", "data:, //cdn.example.com/evil.png 2x"),
+        ("missing_local", "data:, missing.png 2x"),
+        ("upper_https", "data:text/plain,x,HTTPS://evil.com/tracker.png 2x"),
+        ("ftp_scheme", "data:text/plain,x,ftp://evil.com/file.png 2x"),
+        ("wss_scheme", "data:text/plain,x,wss://evil.com/s 2x"),
+        ("subdir_missing", "data:image/svg+xml,%3Csvg/%3E,assets/missing.png 2x"),
+    ):
+        html_root = tmp_path / f"r26_srcset_{tag}"
+        write(html_root, "docs/page.html", f'<img srcset="{srcset_val}" alt="x">\n')
+        rep_h = vr.validate(html_root, allow_empty_builds=True, strict=True)
+        assert rep_h.status("html") == "FAIL", (tag, srcset_val, rep_h.errors)
+
+    assert vr._parse_srcset_urls("data:, https://cdn.example.com/evil1.png 2x, ok.png 3x") == [
+        "data:",
+        "https://cdn.example.com/evil1.png",
+        "ok.png",
+    ]
+    assert vr._parse_srcset_urls("dashboard.html (1,2), https://evil.example/b.png 2x") == [
+        "dashboard.html",
+        "https://evil.example/b.png",
+    ]
+    paren_root = tmp_path / "r26_srcset_paren"
+    write(paren_root, "docs/dashboard.html", "<!doctype html><html><body></body></html>\n")
+    write(
+        paren_root,
+        "docs/page.html",
+        '<img srcset="dashboard.html (1,2), https://evil.example/b.png 2x" alt="x">\n',
+    )
+    rep_paren = vr.validate(paren_root, allow_empty_builds=True, strict=True)
+    assert rep_paren.status("html") == "FAIL"
+    assert not any("2)" in e.message for e in rep_paren.errors), rep_paren.errors
+    assert any("https://evil.example/b.png" in e.message for e in rep_paren.errors), rep_paren.errors
+
+    # 4. NEON-R25-6 & CARBON-R25-5: zero-width percent, vulgar/slash fractions, and NFD/İ anchors.
+    assert vr._canonicalize_equation_line("50\u200bpercent of $348.18 = $10.00") == "50% of $348.18 = $10.00"
+    assert vr._canonicalize_equation_line("\u00be of $100.00 = $80.00") == "75% of $100.00 = $80.00"
+    assert vr._canonicalize_equation_line("\u00bd of $100.00 = $40.00") == "50% of $100.00 = $40.00"
+    assert vr._canonicalize_equation_line("\u00bc of $100.00 = $30.00") == "25% of $100.00 = $30.00"
+    assert vr._canonicalize_equation_line("3/4 of $100.00 = $80.00") == "75% of $100.00 = $80.00"
+    assert vr._canonicalize_equation_line("2/4 of $100.00 = $40.00") == "50% of $100.00 = $40.00"
+
+    anchor_root = tmp_path / "r26_anchors"
+    write(
+        anchor_root,
+        "README.md",
+        "# \u0130stanbul\n## Cafe\u0301\n### IKEA RA\u030aSKOG\n"
+        "[a](#\u0130stanbul) [b](#Cafe\u0301) [c](#Caf\u00e9) [d](#IKEA-RA\u030aSKOG) [e](#ikea-r\u00e5skog)\n",
+    )
+    rep_anc = vr.validate(anchor_root, allow_empty_builds=True, strict=True)
+    assert rep_anc.status("link") == "ok", rep_anc.errors
+
+    # End-to-end derived-equation enforcement on 50\u200bpercent and ¾ of.
+    clone = tmp_path / "repo_r26_eq"
+    shutil.copytree(
+        ROOT,
+        clone,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"),
+        copy_function=shutil.copy,
+    )
+    for dirpath, dirnames, filenames in os.walk(clone):
+        dp = Path(dirpath)
+        dp.chmod(dp.stat().st_mode | 0o700)
+        for fname in filenames:
+            fp = dp / fname
+            fp.chmod(fp.stat().st_mode | 0o200)
+        for dname in dirnames:
+            sub = dp / dname
+            sub.chmod(sub.stat().st_mode | 0o700)
+    readme_p = clone / "README.md"
+    orig_readme = readme_p.read_text(encoding="utf-8")
+    try:
+        for bad_eq in (
+            "50\u200bpercent of $348.18 = $10.00",
+            "\u00be of $86.92 = $86.92",
+            "3/4 of $86.92 = $86.92",
+        ):
+            readme_p.write_text(orig_readme + "\n" + bad_eq + "\n", encoding="utf-8")
+            rep_eq = vr.validate(clone, strict=True)
+            assert not rep_eq.ok and any(
+                i.check == "sync" and "derived equation" in i.message for i in rep_eq.errors
+            ), (bad_eq, rep_eq.errors)
+    finally:
+        readme_p.write_text(orig_readme, encoding="utf-8")
+
+

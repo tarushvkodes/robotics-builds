@@ -769,11 +769,15 @@ def solve_statics(
     alpha_lo, alpha_hi = alpha_interval(tp, n, min_t_f, limit_t_f)
     status: str | None = None
     alpha_star = 0.0
-    force_scale = max(weight_f, min_t_f, max(abs(t) for t in tp))
-    interval_tol = PULL_INTERVAL_TOL * force_scale
-    lower_tol = 1e-11 * force_scale
-    limit_tol = max(1e-9 * min(1.0, force_scale), 1e-11 * max(force_scale, limit_t_f))
-    if taut_lo <= taut_hi + interval_tol:
+    pull_scale = max(weight_f, max(abs(t) for t in tp))
+    taut_scale = max(pull_scale, min_t_f)
+    taut_interval_tol = PULL_INTERVAL_TOL * taut_scale
+    taut_lower_tol = 1e-11 * taut_scale
+    taut_limit_tol = max(1e-9 * min(1.0, taut_scale), 1e-11 * max(taut_scale, limit_t_f))
+    pull_interval_tol = PULL_INTERVAL_TOL * pull_scale
+    pull_lower_tol = 1e-11 * pull_scale
+    pull_limit_tol = max(1e-9 * min(1.0, pull_scale), 1e-11 * max(pull_scale, limit_t_f))
+    if taut_lo <= taut_hi + taut_interval_tol:
         if taut_lo > taut_hi:
             alpha_taut = 0.5 * (taut_lo + taut_hi)
         else:
@@ -782,38 +786,38 @@ def solve_statics(
         peak_taut = max(taut_t)
         min_taut = min(taut_t)
         if (
-            alpha_lo <= alpha_hi + max(interval_tol, limit_tol)
-            and min_taut >= min_t_f - lower_tol
-            and peak_taut <= limit_t_f + limit_tol
+            alpha_lo <= alpha_hi + max(taut_interval_tol, taut_limit_tol)
+            and min_taut >= min_t_f - taut_lower_tol
+            and peak_taut <= limit_t_f + taut_limit_tol
         ):
             alpha_star = alpha_taut
             status = STATUS_OK
     if status is None:
         pull_lo, pull_hi = alpha_interval(tp, n, 0.0)
-        if pull_lo <= pull_hi + interval_tol:
+        if pull_lo <= pull_hi + pull_interval_tol:
             if pull_lo > pull_hi:
                 alpha_star = 0.5 * (pull_lo + pull_hi)
             else:
                 alpha_star = minimax_alpha(tp, n, pull_lo, pull_hi)
             raw_t = [tp[i] + alpha_star * n[i] for i in range(4)]
-            if min(raw_t) < -lower_tol:
+            if min(raw_t) < -pull_lower_tol:
                 alpha_star = minimax_alpha(tp, n)
                 status = STATUS_UNREACHABLE
             else:
                 peak_pull = max(raw_t)
-                status = STATUS_OVER_LIMIT if peak_pull > limit_t_f + limit_tol else STATUS_SLACK
+                status = STATUS_OVER_LIMIT if peak_pull > limit_t_f + pull_limit_tol else STATUS_SLACK
         else:
             alpha_star = minimax_alpha(tp, n)
             status = STATUS_UNREACHABLE
     raw_tensions = tuple(tp[i] + alpha_star * n[i] for i in range(4))
-    zero_clamp_tol = 1e-11 * force_scale
+    zero_clamp_tol = 1e-11 * pull_scale
     if status != STATUS_UNREACHABLE:
         tensions: Quad = tuple(
             0.0 if -zero_clamp_tol <= t < 0.0 else t for t in raw_tensions
         )  # type: ignore[assignment]
     else:
         tensions = raw_tensions  # type: ignore[assignment]
-    if status == STATUS_OK and min(tensions) < min_t_f - lower_tol:
+    if status == STATUS_OK and min(tensions) < min_t_f - taut_lower_tol:
         raise ValueError(
             f"statics postcondition violated: STATUS_OK with min tension {min(tensions):.3e} N < {min_t_f:.3e} N"
         )

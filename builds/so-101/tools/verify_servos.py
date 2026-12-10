@@ -50,16 +50,34 @@ from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
 
-def _load_canonical_unicode_helpers() -> tuple[Callable[[str], str], Callable[[str, int], bool]]:
-    """Import single-source Unicode & URL-encoding helpers directly from tools/bom_schema.py."""
+def _load_canonical_bom_helpers() -> tuple[
+    Callable[[str], str],
+    Callable[[str, int], bool],
+    re.Pattern[str],
+    Callable[[str], str],
+    Callable[[str], list[str]],
+]:
+    """Import single-source Unicode, URL-encoding, and gear-ratio helpers from tools/bom_schema.py."""
     for mod_name in ("bom_schema", "tools.bom_schema"):
         existing = sys.modules.get(mod_name)
         if existing is not None and hasattr(existing, "normalize_unicode_text"):
-            return existing.normalize_unicode_text, existing.has_excessive_url_encoding
+            return (
+                existing.normalize_unicode_text,
+                existing.has_excessive_url_encoding,
+                existing.GEAR_RATIO_RE,
+                existing.format_ratio_denom,
+                existing.extract_gear_ratios,
+            )
     try:
         import bom_schema as _bs  # type: ignore[import-not-found]
 
-        return _bs.normalize_unicode_text, _bs.has_excessive_url_encoding
+        return (
+            _bs.normalize_unicode_text,
+            _bs.has_excessive_url_encoding,
+            _bs.GEAR_RATIO_RE,
+            _bs.format_ratio_denom,
+            _bs.extract_gear_ratios,
+        )
     except ImportError:
         tools_dir = Path(__file__).resolve().parents[3] / "tools"
         if (tools_dir / "bom_schema.py").is_file():
@@ -68,11 +86,23 @@ def _load_canonical_unicode_helpers() -> tuple[Callable[[str], str], Callable[[s
                 sys.path.insert(0, tools_str)
             import bom_schema as _bs  # type: ignore[import-not-found]
 
-            return _bs.normalize_unicode_text, _bs.has_excessive_url_encoding
+            return (
+                _bs.normalize_unicode_text,
+                _bs.has_excessive_url_encoding,
+                _bs.GEAR_RATIO_RE,
+                _bs.format_ratio_denom,
+                _bs.extract_gear_ratios,
+            )
         raise
 
 
-_normalize_unicode_text, _has_excessive_url_encoding = _load_canonical_unicode_helpers()
+(
+    _normalize_unicode_text,
+    _has_excessive_url_encoding,
+    _GEAR_RATIO_RE,
+    _format_ratio_denom,
+    _bs_extract_gear_ratios,
+) = _load_canonical_bom_helpers()
 
 ArmName = Literal["follower", "leader"]
 VariantCode = Literal["C001", "C044", "C046"]
@@ -585,24 +615,31 @@ _AC_BENIGN_WITH_DC_RE = re.compile(
 _DC_CONN_NOUN_GUARD = (
     r"(?!\s*[-_]?\s*(?:jacks?|plugs?|barrels?|connectors?|tips?|sockets?|ports?|coax\w*|cables?|cords?|leads?)\b)"
 )
+_DC_NOT_DUAL_AC_GUARD = (
+    r"(?!\s*(?:/|&|-|_|->|=>|→)\s*AC\b|\s*[-_ ]?to[-_ ]?\s*AC\b|\s+(?:and|or)\s+AC\b)"
+)
 _EXPLICIT_DC_OUTPUT_RE = re.compile(
     rf"(?:"
-    rf"{_V_LEAD_GUARD}{_DEC_NUM}\s*-?\s*V(?:OLTS?)?(?:\s*DC\b{_DC_CONN_NOUN_GUARD}|{_AC_OPT_POWER}\s+DC\b{_DC_CONN_NOUN_GUARD})"
+    rf"{_V_LEAD_GUARD}{_DEC_NUM}\s*-?\s*V(?:OLTS?)?"
+    rf"(?:\s*DC\b{_DC_NOT_DUAL_AC_GUARD}{_DC_CONN_NOUN_GUARD}|{_AC_OPT_POWER}\s+DC\b{_DC_NOT_DUAL_AC_GUARD}{_DC_CONN_NOUN_GUARD})"
     rf"|\bDC\s*{_DEC_NUM}\s*-?\s*V(?:OLTS?)?{_V_END_GUARD}{_DC_CONN_NOUN_GUARD}"
-    rf"|\b(?:DC\s+(?:output|out|power\s+supply|supply|psu|adapter|brick|charger)|output\s*[:=]?\s*DC\b{_DC_CONN_NOUN_GUARD})\b"
+    rf"|\b(?:DC\s+(?:output|out|power\s+supply|supply|psu|adapter|brick|charger)|output\s*[:=]?\s*DC\b{_DC_NOT_DUAL_AC_GUARD}{_DC_CONN_NOUN_GUARD})\b"
     rf")",
     re.IGNORECASE,
 )
 _AC_DUAL_DC_AC_RE = re.compile(
-    r"(?<![A-Za-z0-9])DC(?:\s*(?:/|&)\s*|\s+(?:and|or)\s+)AC(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])DC(?:\s*(?:/|&|-|_|->|=>|→)\s*|\s*[-_ ]?to[-_ ]?\s*|\s+(?:and|or)\s+)AC(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _DC_CLAUSE_SPLIT_RE = re.compile(r"[,;()\[\]?!]|(?<!\d)\.|\.(?!\d)")
 _DC_NEG_BEFORE_RE = re.compile(
-    r"\b(?:not|no|non|never|without|w/o|cannot|can'?t|couldn'?t|doesn'?t|does\s+not|"
+    r"(?:"
+    r"\bnon[-\s]+dc\b"
+    r"|\b(?:not|no|never|without|w/o|cannot|can'?t|couldn'?t|doesn'?t|does\s+not|"
     r"don'?t|do\s+not|won'?t|will\s+not|isn'?t|is\s+not|aren'?t|are\s+not|"
     r"lacks?|lacking|missing|excludes?|excluding|neither|zero|unable\s+to|fails?\s+to)\b"
-    r"(?!\s+(?:ac\b|pd\b|trigger\b|decoy\b))[^,;()\[\]]*?\bdc\b",
+    r"(?![-\s]+(?:ac\b|pd\b|trigger\b|decoy\b))[^,;()\[\]/]*?\bdc\b"
+    r")",
     re.IGNORECASE,
 )
 _NEGATED_DC_OUTPUT_RE = re.compile(
@@ -635,13 +672,19 @@ _AMP_RE = re.compile(
     rf"({_DEC_NUM})\s*-?\s*(mA|A)(?:MP(?:S|ERES?)?)?(?![A-Z])",
     re.IGNORECASE,
 )
-_GEAR_RATIO_RE = re.compile(
-    r"(?<!\d/)(?<![.\d])(?:"
-    r"1(?:\.0+)?\s*[:/]\s*(\d{2,4}(?:\.\d+)?)"
-    r"|(\d{2,4}(?:\.\d+)?)\s*:\s*1(?:\.0+)?"
-    r"|((?:345|191|147)(?:\.0+)?)\s*/\s*1(?:\.0+)?"
-    r")(?![.\d])(?!/\d)"
-    r"|\b(?:gear(?:\s+ratio)?|ratio)\s*[:=]?\s*(\d{2,4}(?:\.\d+)?)\s*/\s*1(?:\.0+)?(?![.\d])(?!/\d)",
+_WATT_RE = re.compile(
+    rf"({_DEC_NUM})\s*-?\s*(mW|W)(?:ATTS?)?(?:(?![A-Z0-9])|(?=\d+(?:[.,·]\d+)?\s*(?:V|m?A)\b))",
+    re.IGNORECASE,
+)
+_NEGATED_WATT_RE = re.compile(
+    rf"\b(?:not|no|never|without|w/o)\s+(?:(?:a|an|the|any)\s+)?{_DEC_NUM}\s*-?\s*(?:mW|W)(?:ATTS?)?(?![A-Z0-9])",
+    re.IGNORECASE,
+)
+_STANDBY_WATT_RE = re.compile(
+    rf"(?:"
+    rf"\b(?:no[-\s]*load|standby|idle|quiescent|off[-\s]*mode)\s+(?:power\s+|consumption\s+)?(?:(?:<=?|<|under|below)\s*)?{_DEC_NUM}\s*-?\s*(?:mW|W)(?:ATTS?)?(?![A-Z0-9])"
+    rf"|{_DEC_NUM}\s*-?\s*(?:mW|W)(?:ATTS?)?\s+(?:no[-\s]*load|standby|idle|quiescent|off[-\s]*mode)\b"
+    rf")",
     re.IGNORECASE,
 )
 _C_CODE_RE = re.compile(r"(?:(?<![A-Z0-9])|STS?3215[-_ ]?)(C\d{3})(?![A-Z0-9])")
@@ -690,7 +733,7 @@ _DRIVER_BOARD_REV_RE = re.compile(
     re.IGNORECASE,
 )
 _INCOMPATIBLE_DRIVER_BOARD_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:pca9685|pwm|esp32|arduino|pico|rp2040|stm32|raspberry\s+pi)(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])(?:pca9685|pwm|esp32|arduino|pico|rp2040|stm32|raspberry[\s_-]+pi)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _DRIVER_PSU_KIT_RE = re.compile(
@@ -1745,6 +1788,28 @@ def _strip_negated_voltages(text: str) -> str:
     return clean
 
 
+def _find_negated_dc_output(text: str) -> str | None:
+    """Return offending negated-DC output declaration (excluding benign non-5 V negations like 'not 12V DC')."""
+    norm = _normalize_electrical_text(_collapse_ws(text))
+    if "dc" not in norm.lower():
+        return None
+    for clause in _DC_CLAUSE_SPLIT_RE.split(norm):
+        if "dc" not in clause.lower():
+            continue
+        for pat in (_NEGATED_DC_OUTPUT_RE, _DC_NEG_BEFORE_RE):
+            match = pat.search(clause)
+            if match is None:
+                continue
+            frag = match.group(0)
+            dc_m = re.search(r"\bdc\b", frag, re.IGNORECASE)
+            before_dc = frag[: dc_m.start()] if dc_m is not None else ""
+            before_volts = _extract_volts(before_dc, allow_ambiguous_12v_sku=False) if before_dc else []
+            if before_volts and all(not math.isclose(v, 5.0, abs_tol=0.25) for v in before_volts):
+                continue
+            return frag
+    return None
+
+
 def _has_explicit_dc_output(text: str) -> bool:
     """Return True iff text declares positive (non-negated) DC output in any clause."""
     if "dc" not in text.lower():
@@ -1797,23 +1862,9 @@ def _strip_negated_pd_triggers(text: str) -> str:
     return "".join(out)
 
 
-def _format_ratio_denom(raw_denom: str) -> str:
-    """Normalize integer/decimal ratio denominators (e.g. '345.0' -> '345', '345.50' -> '345.5')."""
-    if "." in raw_denom:
-        whole, frac = raw_denom.split(".", 1)
-        frac_clean = frac.rstrip("0")
-        return f"{int(whole)}.{frac_clean}" if frac_clean else str(int(whole))
-    return str(int(raw_denom))
-
-
 def _extract_gear_ratios(text: str) -> list[str]:
     """Return normalized '1/NNN' gear ratios present in non-negated text."""
-    cleaned = _strip_negated_ratios(text)
-    ratios: list[str] = []
-    for fwd_denom, rev_colon, rev_slash, cued_slash in _GEAR_RATIO_RE.findall(cleaned):
-        denom = fwd_denom or rev_colon or rev_slash or cued_slash
-        ratios.append(f"1/{_format_ratio_denom(denom)}")
-    return ratios
+    return _bs_extract_gear_ratios(_strip_negated_ratios(text))
 
 
 def _parse_has_camera(raw: Any) -> bool:
@@ -1901,8 +1952,16 @@ _SAFE_VOLT_BANDS: tuple[tuple[float, float], ...] = (
 
 
 def _find_suspicious_non_ascii(text: str) -> str | None:
-    """Fail-closed defense in depth: detect residual non-ASCII letters/symbols near digits or mixed-script tokens."""
-    if not text or text.isascii():
+    """Fail-closed defense in depth: detect control/unassigned chars or residual non-ASCII letters/symbols."""
+    if not text:
+        return None
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat == "Cc" and ch not in "\t\n\r":
+            return f"control char {ch!r} (U+{ord(ch):04X})"
+        if cat == "Cn":
+            return f"unassigned char {ch!r} (U+{ord(ch):04X})"
+    if text.isascii():
         return None
     norm = _normalize_unicode_text(_collapse_ws(text))
     if norm.isascii():
@@ -1934,6 +1993,13 @@ def _find_suspicious_non_ascii(text: str) -> str | None:
             ):
                 return f"{ch!r} (U+{ord(ch):04X}) after digit"
     return None
+
+
+def _find_suspicious_url_chars(url: str) -> str | None:
+    """Check percent-decoded URL text for control, unassigned, or mixed-script non-ASCII chars."""
+    if not url:
+        return None
+    return _find_suspicious_non_ascii(_unquote_url(url))
 
 
 def _protect_protocol_tokens(match: re.Match[str]) -> str:
@@ -2316,7 +2382,7 @@ def normalize_gear_ratio(raw: str | None) -> str | None:
         return None
     m = _GEAR_RATIO_RE.fullmatch(text)
     if m is not None:
-        denom = m.group(1) or m.group(2) or m.group(3) or m.group(4)
+        denom = next((g for g in m.groups() if g), "")
         return f"1/{_format_ratio_denom(denom)}"
     return text.replace(":", "/").replace(" ", "") or None
 
@@ -3007,6 +3073,29 @@ def _find_ac_output(text: str) -> str | None:
         neutralized = _AC_BENIGN_WITH_DC_RE.sub(" ", neutralized)
     match = _AC_STANDALONE_TOKEN_RE.search(neutralized)
     return match.group(0) if match is not None else None
+
+
+def _extract_output_watts(text: str) -> list[float]:
+    """Extract rated output wattage in watts (propagating shared-unit lists like '10/25W')."""
+    clean = _STANDBY_WATT_RE.sub(
+        " {} ",
+        _NEGATED_WATT_RE.sub(" {} ", _normalize_electrical_text(_collapse_ws(text))),
+    )
+    out: list[float] = []
+    for match in _WATT_RE.finditer(clean):
+        val_raw = match.group(1)
+        is_mw = match.group(2).lower() == "mw"
+        for prev_raw in _extract_preceding_list_numbers(
+            clean,
+            match.start(),
+            max_int_digits=6 if is_mw else 4,
+            allow_thousands=is_mw,
+        ):
+            prev_val = _parse_decimal_number(prev_raw, allow_thousands=is_mw)
+            out.append(prev_val / 1000.0 if is_mw else prev_val)
+        val = _parse_decimal_number(val_raw, allow_thousands=is_mw)
+        out.append(val / 1000.0 if is_mw else val)
+    return out
 
 
 def _extract_amps(text: str) -> list[float]:
@@ -3754,7 +3843,10 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
             if _is_driver_board_row(item, part_number):
                 drv_text = _normalize_unicode_text(f"{part_number} {item}".strip())
                 drv_clean_pn = _normalize_unicode_text(_collapse_ws(part_number))
-                if (non_ascii_hit := _find_suspicious_non_ascii(f"{part_number} {item}")) is not None:
+                if (
+                    non_ascii_hit := _find_suspicious_non_ascii(f"{part_number} {item}")
+                    or _find_suspicious_url_chars(url)
+                ) is not None:
                     _add_issue(
                         bom_issues,
                         "ERROR",
@@ -3831,7 +3923,9 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                         )
                     )
                 )
-                incompat_drv_hit = _INCOMPATIBLE_DRIVER_BOARD_RE.search(drv_text)
+                incompat_drv_hit = _INCOMPATIBLE_DRIVER_BOARD_RE.search(drv_text) or (
+                    _INCOMPATIBLE_DRIVER_BOARD_RE.search(norm_drv_url) if norm_drv_url else None
+                )
                 if incompat_drv_hit is not None or not has_positive_drv_id:
                     reason = (
                         f"incompatible controller/PWM board token {incompat_drv_hit.group(0)!r}"
@@ -3905,7 +3999,10 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                         ),
                     )
                 combined = f"{part_number} {item}".strip()
-                if (non_ascii_hit := _find_suspicious_non_ascii(combined)) is not None:
+                if (
+                    non_ascii_hit := _find_suspicious_non_ascii(combined)
+                    or _find_suspicious_url_chars(url)
+                ) is not None:
                     _add_issue(
                         bom_issues,
                         "ERROR",
@@ -4081,7 +4178,10 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                     row_loc,
                     url=url,
                 )
-                if (non_ascii_hit := _find_suspicious_non_ascii(combined_power)) is not None:
+                if (
+                    non_ascii_hit := _find_suspicious_non_ascii(combined_power)
+                    or _find_suspicious_url_chars(url)
+                ) is not None:
                     row_bad = True
                     _add_issue(
                         bom_issues,
@@ -4098,14 +4198,17 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                 ac_output_hit = _find_ac_output(combined_power)
                 non_5v_found = [v for v in volts_found if not math.isclose(v, 5.0, abs_tol=0.25)]
                 amps_found = _extract_output_amps(clean_power)
+                watts_found = _extract_output_watts(clean_power)
                 norm_pwr_url = _normalize_url_for_scan(url)
                 url_non_5v: list[float] = []
                 url_ac_hit: str | None = None
+                url_watts: list[float] = []
                 if norm_pwr_url:
                     clean_pwr_url = _strip_ac_mains_voltages(_strip_negated_voltages(norm_pwr_url))
                     url_volts = _extract_volts(clean_pwr_url, allow_ambiguous_12v_sku=False)
                     url_non_5v = [v for v in url_volts if not math.isclose(v, 5.0, abs_tol=0.25)]
                     url_ac_hit = _find_ac_output(norm_pwr_url)
+                    url_watts = _extract_output_watts(clean_pwr_url)
                 if is_passive_power_acc:
                     pd_trigger_hit = _find_psu_pd_trigger_hazard(item, part_number, url, norm_pwr_url)
                     if non_5v_found or url_non_5v:
@@ -4152,6 +4255,9 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                 pd_trigger_hit = _find_psu_pd_trigger_hazard(
                     item, part_number, url, norm_pwr_url, reject_usbc_pd_supply=True
                 )
+                neg_dc_hit = _find_negated_dc_output(combined_power) or (
+                    _find_negated_dc_output(norm_pwr_url) if norm_pwr_url else None
+                )
                 if non_5v_found or url_non_5v:
                     row_bad = True
                     bad_list = volts_found if non_5v_found else url_non_5v
@@ -4176,6 +4282,18 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                         (
                             f"Power supply row {row_id!r} specifies AC output {bad_ac!r}; "
                             "SO-101 requires 5 V DC (never AC or 12 V / 24 V)."
+                        ),
+                    )
+                elif neg_dc_hit is not None:
+                    row_bad = True
+                    _add_issue(
+                        bom_issues,
+                        "ERROR",
+                        "WRONG_PSU_VOLTAGE",
+                        row_loc,
+                        (
+                            f"Power supply row {row_id!r} negates DC output ({neg_dc_hit!r}); "
+                            "SO-101 requires fixed 5 V DC output."
                         ),
                     )
                 elif not volts_found:
@@ -4220,6 +4338,24 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                             f"SO-101 arms require >= {REQUIRED_PSU_MIN_AMPS:g} A per 5 V supply."
                         ),
                     )
+                all_watts = watts_found + url_watts
+                if all_watts:
+                    psu_ref_v = max(volts_found) if (volts_found and not non_5v_found) else 5.0
+                    min_watts = min(all_watts)
+                    watt_amps = min_watts / psu_ref_v
+                    if watt_amps < REQUIRED_PSU_MIN_AMPS - 1e-9:
+                        row_bad = True
+                        _add_issue(
+                            bom_issues,
+                            "ERROR",
+                            "INSUFFICIENT_PSU_CURRENT",
+                            row_loc,
+                            (
+                                f"Power supply row {row_id!r} wattage rating {min_watts:g} W at "
+                                f"{psu_ref_v:g} V delivers only {watt_amps:.2f} A "
+                                f"(< {REQUIRED_PSU_MIN_AMPS:g} A required)."
+                            ),
+                        )
                 if row_bad:
                     seen_bad_psu = True
                 else:
@@ -4231,7 +4367,10 @@ def validate_bom_csv(bom_path: Path) -> ValidationReport:
                 # Universal guardrail: catch stray forbidden C-codes or non-5V/non-logic ratings
                 # even on wiring/accessory rows that do not trigger servo or PSU classification.
                 combined_other = f"{part_number} {item}".strip()
-                if (non_ascii_hit := _find_suspicious_non_ascii(combined_other)) is not None:
+                if (
+                    non_ascii_hit := _find_suspicious_non_ascii(combined_other)
+                    or _find_suspicious_url_chars(url)
+                ) is not None:
                     _add_issue(
                         bom_issues,
                         "ERROR",

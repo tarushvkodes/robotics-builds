@@ -3145,3 +3145,66 @@ def test_r25_exact_qp_vertical_load_share_and_phase_sample_immutability() -> Non
             tibia_torque_nm={},
         )
 
+
+def test_r26_equilibrated_qp_scale_invariance_boundary_tol_weak_duality_and_preflight_freeze() -> None:
+    # 1. NEON-R25-3 & CARBON-R25-3: scale- and rotation-invariant load sharing across extreme scales
+    #    (1e-12 to 1e100, zero OverflowError) and narrow stances.
+    for s in (1e-12, 1e-5, 1e-4, 1e-3, 1.0, 200.0, 2e6, 1e7, 1e52, 1e100):
+        tri = [(s, 0.0), (-0.5 * s, 0.8660254037844386 * s), (-0.5 * s, -0.8660254037844386 * s)]
+        tri_loads = hs.vertical_load_share(tri, (0.0, 0.0), 12.0)
+        assert all(f == pytest.approx(4.0, rel=1e-9) for f in tri_loads), (s, tri_loads)
+
+        feet4 = [(s, 0.0), (-0.5 * s, 0.8660254 * s), (-0.5 * s, -0.8660254 * s), (0.5 * s, 0.5 * s)]
+        loads4 = hs.vertical_load_share(feet4, (0.0, 0.0), 20.0)
+        assert [round(v, 3) for v in loads4] == [4.0, 4.845, 7.155, 4.0], (s, loads4)
+
+    narrow = [(-100.0, -0.01), (100.0, -0.01), (100.0, 0.01), (-100.0, 0.01)]
+    narrow_loads = hs.vertical_load_share(narrow, (0.0, 0.0), 10.0)
+    assert all(f == pytest.approx(2.5, abs=1e-9) for f in narrow_loads), narrow_loads
+
+    ang = 0.7
+    ct, st = math.cos(ang), math.sin(ang)
+    rot_narrow = [(x * ct - y * st, x * st + y * ct) for x, y in narrow]
+    rot_loads = hs.vertical_load_share(rot_narrow, (0.0, 0.0), 10.0)
+    assert all(f == pytest.approx(2.5, abs=1e-9) for f in rot_loads), rot_loads
+
+    # _solve3 equilibrates rows/columns cleanly without OverflowError at 1e150.
+    sol3 = hs._solve3(((4.0, 0.0, 0.0), (0.0, 4e150, 0.0), (0.0, 0.0, 4e150)), (8.0, 0.0, 0.0))
+    assert sol3 == pytest.approx((2.0, 0.0, 0.0))
+
+    # 2. NEON-R25-7: strictly outside-hull CoM (margin = -1e-4 mm on 100 mm hull) must raise ValueError.
+    tri_100 = [(100.0, 0.0), (-50.0, 86.60254), (-50.0, -86.60254)]
+    assert hs.stability_margin(tri_100, (-50.0001, 0.0)) < 0.0
+    with pytest.raises(ValueError, match="no non-negative static equilibrium"):
+        hs.vertical_load_share(tri_100, (-50.0001, 0.0), 10.0)
+
+    quad_100 = [(100.0, 0.0), (0.0, 50.0), (-50.0, 86.60254), (-50.0, -86.60254)]
+    with pytest.raises(ValueError, match="no non-negative static equilibrium"):
+        hs.vertical_load_share(quad_100, (-50.0001, 0.0), 10.0)
+
+    # Exact boundary edge still solves cleanly.
+    on_edge = hs.vertical_load_share(tri_100, (-50.0, 0.0), 10.0)
+    assert on_edge == pytest.approx([0.0, 5.0, 5.0], abs=1e-9)
+
+    # 3. NEON-R25-8: direct unit test pinning weak-duality early exit in _solve_load_share_qp_dual_newton.
+    ux_out = [-1.0, -0.4, 0.4, 1.0, 0.0]
+    uy_out = [0.1, 0.1, 0.1, 0.1, 1.0]
+    loads_wd, certified_infeasible = hs._solve_load_share_qp_dual_newton(
+        ux_out, uy_out, 10.0, 1e-8 * 10.0
+    )
+    assert loads_wd is None and certified_infeasible is True
+
+    # 4. NEON-R25-7: PreflightReport freezes gaits and findings tuples against caller mutation.
+    gaits_mut = ["tripod"]
+    findings_mut = [hs.Finding("PASS", "power", "rail", "ok")]
+    pr = hs.PreflightReport("demo", gaits_mut, findings_mut, {"a": 1.0})  # type: ignore[arg-type]
+    gaits_mut.append("MUTATED")
+    findings_mut.append(hs.Finding("FAIL", "x", "y", "z"))
+    assert isinstance(pr.gaits, tuple) and pr.gaits == ("tripod",)
+    assert isinstance(pr.findings, tuple) and len(pr.findings) == 1
+    with pytest.raises(TypeError):
+        hs.PreflightReport("demo", "tripod", (), {})  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        hs.PreflightReport("demo", ("tripod",), ["not-a-finding"], {})  # type: ignore[list-item]
+
+

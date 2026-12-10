@@ -237,6 +237,11 @@ def inline_targets(line: str) -> Iterator[str]:
         start = max(position, index + 2)
 
 
+def _normalize_anchor(text: str) -> str:
+    """Canonicalize an anchor or id for NFC/NFD- and case-insensitive matching."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
 def github_slug(heading: str) -> str:
     """The anchor GitHub generates for a Markdown heading."""
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", heading)
@@ -245,8 +250,13 @@ def github_slug(heading: str) -> str:
     text = re.sub(r"<[^>]+>", "", text)
     text = text.replace("`", "")
     text = re.sub(r"(?<!\w)[*_~]+|[*_~]+(?!\w)", "", text)
-    text = re.sub(r"[^\w\- ]", "", text.strip().lower())
-    return text.replace(" ", "-")
+    folded = _normalize_anchor(text.strip())
+    cleaned = "".join(
+        ch
+        for ch in folded
+        if ch in "- " or ch.isalnum() or unicodedata.category(ch) in {"Mn", "Mc", "Pc"}
+    )
+    return cleaned.replace(" ", "-")
 
 
 def markdown_anchors(text: str) -> set[str]:
@@ -274,7 +284,7 @@ def markdown_anchors(text: str) -> set[str]:
         ):
             add(previous.strip())
         for match in MD_ID_RE.finditer(line):
-            anchors.add((match.group(1) or match.group(2) or "").lower())
+            anchors.add(_normalize_anchor(match.group(1) or match.group(2) or ""))
         previous = line
     return anchors
 
@@ -517,52 +527,106 @@ class Report:
         }
 
 
+_SRCSET_DATA_NONB64_SEP_RE = re.compile(
+    r",(?=(?:(?:https?|ftp|wss?|data|blob):|//|/|\.\.?/|[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+|[A-Za-z0-9_-]+\.[A-Za-z0-9]+))",
+    re.IGNORECASE,
+)
+
+
+def _split_srcset_token(token: str) -> list[str]:
+    """Split a non-whitespace srcset URL token, preserving data: payloads while splitting unspaced candidates."""
+    out: list[str] = []
+    rem = token
+    while rem:
+        if rem.lower().startswith("data:"):
+            comma = rem.find(",")
+            if comma == -1:
+                out.append(rem)
+                break
+            header = rem[:comma]
+            payload = rem[comma + 1 :]
+            if not payload:
+                out.append(header)
+                break
+            if ";base64" in header.lower():
+                sep = payload.find(",")
+                if sep == -1:
+                    out.append(rem)
+                    break
+                out.append(f"{header},{payload[:sep]}")
+                rem = payload[sep + 1 :].lstrip(",")
+            else:
+                sep_m = _SRCSET_DATA_NONB64_SEP_RE.search(payload)
+                if sep_m is None:
+                    out.append(rem)
+                    break
+                out.append(f"{header},{payload[: sep_m.start()]}")
+                rem = payload[sep_m.start() + 1 :].lstrip(",")
+        else:
+            sep = rem.find(",")
+            if sep == -1:
+                out.append(rem)
+                break
+            head = rem[:sep]
+            if head:
+                out.append(head)
+            rem = rem[sep + 1 :].lstrip(",")
+    return out
+
+
 def _parse_srcset_urls(raw: str) -> list[str]:
-    """Extract candidate URLs from an HTML srcset / imagesrcset attribute (preserving data: URIs)."""
+    """Extract candidate URLs from an HTML srcset / imagesrcset attribute per WHATWG tokenization."""
     urls: list[str] = []
     pos = 0
     n = len(raw)
     while pos < n:
-        while pos < n and raw[pos] in " \t\r\n,":
+        while pos < n and raw[pos] in " \t\r\n\f,":
             pos += 1
         if pos >= n:
             break
-        if raw[pos:].lower().startswith("data:"):
-            comma = raw.find(",", pos)
-            if comma == -1:
-                end = n
-            else:
-                is_base64 = ";base64" in raw[pos:comma].lower()
-                tail = raw[comma + 1 :]
-                if is_base64:
-                    sep_m = re.search(r"[\s,]", tail)
-                else:
-                    sep_m = re.search(
-                        r"\s|,(?=\s|$|(?:https?:|//|/|\.\.?/|[A-Za-z0-9_-]+\.[A-Za-z0-9]+))",
-                        tail,
-                    )
-                end = (comma + 1 + sep_m.start()) if sep_m else n
-            urls.append(raw[pos:end].rstrip(","))
-            pos = end
-        else:
-            m = re.match(r"[^\s,]+", raw[pos:])
-            if m is None:
+        tok_end = pos
+        while tok_end < n and raw[tok_end] not in " \t\r\n\f":
+            tok_end += 1
+        token = raw[pos:tok_end]
+        had_trailing_comma = token.endswith(",")
+        stripped = token.rstrip(",")
+        if stripped:
+            urls.extend(_split_srcset_token(stripped))
+        pos = tok_end
+        if had_trailing_comma:
+            continue
+        depth = 0
+        while pos < n:
+            ch = raw[pos]
+            if ch == "(":
+                depth += 1
+            elif ch == ")" and depth > 0:
+                depth -= 1
+            elif ch == "," and depth == 0:
+                pos += 1
                 break
-            urls.append(m.group(0))
-            pos += m.end()
-        next_comma = raw.find(",", pos)
-        if next_comma == -1:
-            break
-        pos = next_comma + 1
+            pos += 1
     return urls
 
 
 _EQ_SPACE_PCT_RE = re.compile(r"\s*%")
-_EQ_PERCENT_WORD_RE = re.compile(r"\bper\s*cent\b", re.IGNORECASE)
-_EQ_THREE_QUARTERS_OF_RE = re.compile(r"(?<![A-Za-z0-9-])three[-\s]+quarters?\s+of\b", re.IGNORECASE)
-_EQ_TWO_QUARTERS_OF_RE = re.compile(r"(?<![A-Za-z0-9-])two[-\s]+quarters?\s+of\b", re.IGNORECASE)
-_EQ_HALF_OF_RE = re.compile(r"(?<![A-Za-z0-9-])(?:(?:one|a)[-\s]+)?half\s+of\b", re.IGNORECASE)
-_EQ_QUARTER_OF_RE = re.compile(r"(?<![A-Za-z0-9-])(?:(?:one|a)[-\s]+)?quarters?\s+of\b", re.IGNORECASE)
+_EQ_PERCENT_WORD_RE = re.compile(r"(?<![A-Za-z])per\s*cent\b", re.IGNORECASE)
+_EQ_THREE_QUARTERS_OF_RE = re.compile(
+    r"(?<![A-Za-z0-9/.-])(?:three[-\s]+quarters?|3\s*/\s*4)\s+of\b",
+    re.IGNORECASE,
+)
+_EQ_TWO_QUARTERS_OF_RE = re.compile(
+    r"(?<![A-Za-z0-9/.-])(?:two[-\s]+quarters?|2\s*/\s*4)\s+of\b",
+    re.IGNORECASE,
+)
+_EQ_HALF_OF_RE = re.compile(
+    r"(?<![A-Za-z0-9/.-])(?:(?:(?:one|a)[-\s]+)?half|1\s*/\s*2)\s+of\b",
+    re.IGNORECASE,
+)
+_EQ_QUARTER_OF_RE = re.compile(
+    r"(?<![A-Za-z0-9/.-])(?:(?:(?:one|a)[-\s]+)?quarters?|1\s*/\s*4)\s+of\b",
+    re.IGNORECASE,
+)
 
 
 def _canonicalize_equation_line(line: str) -> str:
@@ -954,7 +1018,7 @@ class Validator:
                 found = html_ids(text)
             else:
                 found = markdown_anchors(text)
-            self._anchors[path] = {anchor.lower() for anchor in found}
+            self._anchors[path] = {_normalize_anchor(anchor) for anchor in found}
         return self._anchors[path]
 
     def check_target(
@@ -1004,7 +1068,7 @@ class Validator:
             fragment
             and resolved.is_file()
             and resolved.suffix.lower() in ANCHOR_SUFFIXES
-            and unquote(fragment).lower() not in self.anchors(resolved)
+            and _normalize_anchor(unquote(fragment)) not in self.anchors(resolved)
         ):
             self.error(
                 check,

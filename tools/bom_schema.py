@@ -65,12 +65,16 @@ _UNICODE_CONFUSABLE_TRANS = str.maketrans(
         "\u2501": "-",  # BOX DRAWINGS HEAVY HORIZONTAL
         "\u23af": "-",  # HORIZONTAL LINE EXTENSION
         "\u30fc": "-",  # KATAKANA-HIRAGANA PROLONGED SOUND MARK
-        # Fraction / division slashes, ratio colons, and Braille blank
+        # Fraction / division slashes, ratio colons, tilde lookalikes, and Braille blank
         "\u2044": "/",  # FRACTION SLASH
         "\u2215": "/",  # DIVISION SLASH
         "\u29f8": "/",  # BIG SOLIDUS
         "\u2236": ":",  # RATIO
         "\u02d0": ":",  # MODIFIER LETTER TRIANGULAR COLON
+        "\u02dc": "~",  # SMALL TILDE
+        "\u2053": "~",  # SWUNG DASH
+        "\u223c": "~",  # TILDE OPERATOR
+        "\u223d": "~",  # REVERSED TILDE
         "\u2800": " ",  # BRAILLE PATTERN BLANK
         # Non-Cf Default_Ignorable Hangul fillers
         "\u115f": "",  # HANGUL CHOSEONG FILLER
@@ -548,20 +552,53 @@ def summarize_statuses(rows: Sequence[BomRow]) -> str:
     return ", ".join(parts)
 
 
+_ASCII_CTRL_STRIP_TRANS = str.maketrans(
+    "",
+    "",
+    "".join(chr(c) for c in range(0x20) if chr(c) not in "\t\n\r") + "\x7f",
+)
+
+GEAR_RATIO_RE = re.compile(
+    r"(?<!\d/)(?<![.\d])(?:"
+    r"1(?:\.0+)?\s*[:/]\s*(\d{2,4}(?:\.\d+)?)"
+    r"|(\d{2,4}(?:\.\d+)?)\s*:\s*1(?:\.0+)?"
+    r"|((?:345|191|147)(?:\.0+)?)\s*/\s*1(?:\.0+)?"
+    r")(?![.\d])(?!/\d)"
+    r"|\bgear\s+ratio\s*[:=]?\s*(\d{2,4}(?:\.\d+)?)(?:\s*[:/]\s*1(?:\.0+)?)?(?![A-Za-z.\d])(?![:/]\d)"
+    r"|\b(?:gear|ratio)\s*[:=]?\s*(\d{2,4}(?:\.\d+)?)\s*/\s*1(?:\.0+)?(?![.\d])(?!/\d)",
+    re.IGNORECASE,
+)
+
+
+def format_ratio_denom(raw_denom: str) -> str:
+    """Normalize integer/decimal ratio denominators (e.g. '345.0' -> '345', '345.50' -> '345.5')."""
+    if "." in raw_denom:
+        whole, frac = raw_denom.split(".", 1)
+        frac_clean = frac.rstrip("0")
+        return f"{int(whole)}.{frac_clean}" if frac_clean else str(int(whole))
+    return str(int(raw_denom))
+
+
+def extract_gear_ratios(text: str) -> list[str]:
+    """Return normalized '1/NNN' gear ratios present in text."""
+    ratios: list[str] = []
+    for groups in GEAR_RATIO_RE.findall(text):
+        denom = next((g for g in groups if g), "")
+        if denom:
+            ratios.append(f"1/{format_ratio_denom(denom)}")
+    return ratios
+
+
 def normalize_unicode_text(text: str) -> str:
-    """Canonicalize Unicode text: NFKD, drop Default_Ignorable/Cf/Mn/Mc/Me, map Pd/Zs/confusables."""
+    """Canonicalize Unicode text: strip non-ws Cc/Cf/Cn/Mn/Mc/Me, NFKD, map Pd/Zs/confusables."""
     if text.isascii():
-        return text
+        return text.translate(_ASCII_CTRL_STRIP_TRANS)
     folded = unicodedata.normalize("NFKD", text.translate(_UNICODE_CONFUSABLE_TRANS))
     out: list[str] = []
     for ch in folded:
         cat = unicodedata.category(ch)
-        if cat in {"Cf", "Mn", "Mc", "Me"}:
+        if cat in {"Cf", "Cn", "Mn", "Mc", "Me"} or (cat == "Cc" and ch not in "\t\n\r"):
             continue
-        if cat == "Cn":
-            cp = ord(ch)
-            if cp == 0x2065 or 0xFFF0 <= cp <= 0xFFF8 or 0xE0000 <= cp <= 0xE0FFF:
-                continue
         if cat == "Pd":
             out.append("-")
         elif cat == "Zs":

@@ -6888,3 +6888,120 @@ def test_r25_scoped_asin_driver_psu_identity_elec_lists_ac_pd_and_unicode_guards
         rep = _run_row(f"pd_bad_{idx}", 4, item=bad_pd, pn="PSU-5V-5A", url="https://example.com/psu", trap="")
         assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (bad_pd, rep.issues)
 
+
+def test_r26_dc_to_ac_negated_dc_driver_url_wattage_ctrl_cn_and_mutant_kills(
+    tmp_path: Path,
+) -> None:
+    base_rows = _load_repo_bom_rows()
+    bar = "(5.5x2.1mm center-positive barrel)"
+
+    def _run_row(tag: str, idx: int, **updates: str) -> vs.ValidationReport:
+        col_map = {"cat": 1, "item": 2, "pn": 3, "url": 8, "trap": 12}
+        rows = [list(r) for r in base_rows]
+        for key, val in updates.items():
+            rows[idx][col_map[key]] = val
+        return vs.validate_bom_csv(_write_bom_csv(tmp_path / f"r26_{tag}.csv", rows))
+
+    # 1. NEON-R25-1: DC-to-AC / DC-AC inverters and negated-DC PSUs fail with WRONG_PSU_VOLTAGE.
+    for idx, bad_psu in enumerate(
+        (
+            "5V 5A DC-to-AC Power Supply 5.5x2.1mm",
+            "5V 5A DC Power Supply (DC-to-AC Power Supply) 5.5x2.1mm",
+            "5V 5A DC to AC Power Supply 5.5x2.1mm",
+            "5V 5A DC->AC Power Supply 5.5x2.1mm",
+            "5V 5A DC=>AC Power Supply 5.5x2.1mm",
+            "5V 5A DC\u2192AC Power Supply 5.5x2.1mm",
+            "5V 5A DC-AC Power Supply 5.5x2.1mm",
+            "100-240V AC 50/60Hz 5V 5A Power Supply (not DC output) 5.5x2.1mm",
+            "Non-DC 5V 5A Power Supply 5.5x2.1mm",
+            "5V 5A Power Supply (not DC output) 5.5x2.1mm",
+        )
+    ):
+        rep = _run_row(f"ac_negdc_{idx}", 4, item=bad_psu, pn="PSU-5V-5A-5521", trap="")
+        assert not rep.ok and "WRONG_PSU_VOLTAGE" in {i.code for i in rep.issues}, (bad_psu, rep.issues)
+
+    assert vs._has_explicit_dc_output("5V 5A DC-to-AC Power Supply 5.5x2.1mm") is False
+    # Benign non-5 V DC negation still passes cleanly.
+    assert _run_row(
+        "ok_not_12v_dc",
+        4,
+        item=f"5V 5A DC Power Supply (not 12V DC) {bar}",
+        pn="PSU-5V-5A-5521",
+        trap="",
+    ).ok
+
+    # 2. NEON-R25-1 & OPUS-R25-3: incompatible driver-board tokens in item/pn (with positive ID) and URL.
+    #    Directly kills mutating _INCOMPATIBLE_DRIVER_BOARD_RE.search(...) -> None.
+    for idx, updates in enumerate(
+        (
+            {"item": "Waveshare Serial Bus Servo Driver Board (Bus Servo Adapter A) + ESP32 controller"},
+            {"item": "Waveshare Bus Servo Adapter (A) with PCA9685 PWM servo hat"},
+            {"pn": "WS-25514-PWM"},
+            {"url": "https://www.waveshare.com/servo-driver-with-esp32.htm"},
+            {"url": "https://www.adafruit.com/product/815-pca9685-pwm"},
+            {"url": "https://www.waveshare.com/bus-servo-adapter-raspberry-pi.htm"},
+        )
+    ):
+        rep = _run_row(f"drv_incompat_{idx}", 3, **updates)
+        assert not rep.ok, (updates, rep.issues)
+        assert any(
+            i.code == "SKU_VARIANT_CONFLICT" and "incompatible controller/PWM board token" in i.message
+            for i in rep.issues
+        ), (updates, rep.issues)
+
+    # 3. NEON-R25-8: _is_amazon_host ASIN guard kill (non-Amazon /dp/B0... MUST NOT be masked).
+    for idx, (r_idx, bad_url, exp_code) in enumerate(
+        (
+            (0, "https://evil.example/dp/B00000C047", "FORBIDDEN_12V_C047"),
+            (0, "https://amazon.com.evil.com/dp/B00000C047", "FORBIDDEN_12V_C047"),
+            (4, "https://evil.example/gp/product/B012V5521A", "WRONG_PSU_VOLTAGE"),
+        )
+    ):
+        rep = _run_row(f"non_amzn_dp_{idx}", r_idx, url=bad_url)
+        assert not rep.ok and exp_code in {i.code for i in rep.issues}, (bad_url, rep.issues)
+
+    # 4. OPUS-R25-4: PSU wattage rating cross-check (W / V >= REQUIRED_PSU_MIN_AMPS).
+    for idx, updates in enumerate(
+        (
+            {"item": f"5V 10W DC Power Supply {bar}"},
+            {"item": f"5V 5A 10W DC Power Supply {bar}"},
+            {"item": f"5V 5A 10W DC Power Supply {bar}", "pn": "PSU-5V-5521"},
+            {"item": f"5V 5A 20W DC Power Supply {bar}", "pn": "PSU-5V-5521"},
+            {"item": f"5V 5A 10000mW DC Power Supply {bar}", "pn": "PSU-5V-5521"},
+            {"url": "https://example.com/5v-5a-10w-dc-psu"},
+        )
+    ):
+        rep = _run_row(f"watt_bad_{idx}", 4, **updates)
+        assert not rep.ok and "INSUFFICIENT_PSU_CURRENT" in {i.code for i in rep.issues}, (
+            updates,
+            rep.issues,
+        )
+
+    for idx, ok_w_item in enumerate(
+        (
+            f"5V 5A 25W DC Power Supply {bar}",
+            f"5V 5A 25W DC Power Supply (<0.5W no-load standby, {bar[1:]}",
+        )
+    ):
+        rep = _run_row(f"watt_ok_{idx}", 4, item=ok_w_item)
+        assert rep.ok, (ok_w_item, rep.issues)
+
+    # 5. NEON-R25-2: ASCII Cc control chars, general Cn unassigned code points, and URL U+223C tilde.
+    for idx, (r_idx, updates) in enumerate(
+        (
+            (0, {"pn": "STS3215-C0\x0747"}),
+            (0, {"pn": "STS3215-C0\x1b47"}),
+            (0, {"pn": "STS3215-C0\u037847"}),
+            (0, {"url": "https://vendor.example/c0%0747"}),
+            (0, {"url": "https://vendor.example/c0%CD%B847"}),
+            (4, {"item": f"5V 5A DC PSU 12\x07V {bar}"}),
+            (4, {"item": f"5V 5A DC PSU 12\u0378V {bar}"}),
+            (4, {"url": "https://vendor.example/12%07v"}),
+            (4, {"url": "https://vendor.example/5v%E2%88%BC-5a-psu"}),
+            (0, {"url": "https://vendor.example/sts3215-c0%0701"}),
+        )
+    ):
+        rep = _run_row(f"ctrl_cn_tilde_{idx}", r_idx, **updates)
+        assert not rep.ok, (updates, rep.issues)
+
+

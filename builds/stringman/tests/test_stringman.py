@@ -1461,3 +1461,17 @@ def test_r25_max_supported_weight_scale_invariance_and_tol_mutant_kills() -> Non
     assert sol_big_boundary.status == rc.STATUS_OK
     assert min(sol_big_boundary.tensions_n) >= 0.0
 
+
+def test_r26_solve_statics_tiny_weight_below_min_tension_boundary() -> None:
+    # CARBON-R25-4: pull_scale (T >= 0) must not be inflated by min_tension_n when weight_n << min_tension_n.
+    exits = ((0.0, 0.0, 2.31), (4.27, 0.0, 2.31), (4.27, 3.66, 2.31), (0.0, 3.66, 2.31))
+    sol_out = rc.solve_statics((-1e-6, 1.83, 1.0), exits, weight_n=1e-6, min_tension_n=1.5, tension_limit_n=28.0)
+    assert sol_out.status == rc.STATUS_UNREACHABLE
+    assert sol_out.residual_n <= 1e-20
+
+    sol_in = rc.solve_statics((2.13, 1.83, 1.0), exits, weight_n=1e-6, min_tension_n=1.5, tension_limit_n=28.0)
+    assert sol_in.status == rc.STATUS_SLACK
+    assert min(sol_in.tensions_n) >= 0.0
+    assert sol_in.residual_n <= 1e-20
+
+
